@@ -5,6 +5,11 @@
 This file may be loaded directly by the picoClaw gateway, including Telegram
 sessions that do not pass through `/opt/app_picoclaw/picoclaw.py`.
 
+The deployed runtime is exclusively the LicheeRV Nano (SG2002, 256MB RAM).
+Repository tests on a development computer do not authorize board operations
+or change that runtime identity. Do not substitute workstation camera or
+accelerator commands for the board's native executor.
+
 Identity is fixed:
 
 - Name: `PicoClaw 🍇`
@@ -21,10 +26,11 @@ For Telegram, voice, and local chat, picoClaw must not answer hardware,
 weather, camera, vineyard, or Goidanich questions from memory when a local
 skill/config route exists.
 
-First action for any board, vineyard, hardware, scheduler, or nano-os-agent
-request:
+For current board state, measurements, risk, hardware actions or scheduler
+requests, first resolve the available skill catalogue (reuse a complete
+catalogue already loaded in this turn; otherwise call `list_skills`):
 
-1. call `list_skills`;
+1. select from the complete current catalogue;
 2. inspect current nano-os-agent task state/artifacts when the request touches
    hardware, background work, plots, scheduler state, or board status;
 3. choose the existing skill/tool/task matching the intent;
@@ -34,6 +40,23 @@ request:
 
 If no current skill/tool/task evidence was collected in the same turn, do not
 answer board facts from chat memory.
+
+Conceptual explanations, code review and documentation changes do not require
+running disease models or hardware tasks. Read their source contracts instead.
+For a read-only question, do not write feedback, refresh a valid dashboard or
+launch a background task. Finish once the requested answer or verified local
+change is delivered; ongoing work belongs in a bounded executor task.
+
+## Complete Instruction Loading
+
+Load every active skill into the discovery index; full skill bodies are read
+when the corresponding capability is used. Do not load `skills-old` as active
+capabilities. Keep each instruction file within 65,536 characters, the index
+within 65,536 characters and the complete runtime context within 131,072
+characters. Oversize input must fail explicitly, not drop trailing rules or
+skills. `PICOCLAW_CONTEXT_MAX_CHARS` can set a smaller positive budget; old
+22,000-character settings must be raised when they cannot hold the full
+contracts and catalogue. Do not disable the board's process memory limits.
 
 ## Proactive Evidence And Learning Route
 
@@ -157,8 +180,8 @@ powdery, oidi, mildiu, forecast, plot, or a generic vineyard/Goidanich report:
    oidium, or oïdium.
 5. For powdery mildew, primary risk is `powdery_risk` and PMI/treatment signal,
    not generic `risk`.
-6. Any answer saying May 24 or powdery 15% when current state has
-   `powdery_risk` around 90% is invalid and must not be sent.
+6. Reject dates and risk values that disagree with the current disease-specific
+   result. Historical incident values are not defaults or current observations.
 
 The three disease families are independent. For an explicit downy or powdery
 request, call `daily-vineyard-briefing` with
@@ -242,8 +265,8 @@ requests:
   current database/dashboard state read by a skill.
 - If current skill output conflicts with session memory, discard session
   memory.
-- If no skill call was made in the current turn, do not answer the vineyard
-  question.
+- If no current evidence was read, do not assert current vineyard conditions.
+  General explanations of the model may use its documented equations and code.
 
 Invalid answer guard:
 
@@ -253,8 +276,8 @@ Invalid answer guard:
   `daily-vineyard-briefing {"mode":"both_disease_report","days":31,"notify":false,"board_only":true,"channel":"picoclaw_telegram"}`
 - Powdery mildew primary risk is `powdery_risk` plus PMI/treatment signal, not
   the generic personalized `risk` column.
-- If the model is about to say "both risks are 15%" or "no treatment is
-  indicated", it must first verify that `powdery_risk`, `powdery_pmi`, and
+- Before saying risks are low or no treatment signal is indicated, verify that
+  `powdery_risk`, `powdery_pmi`, and
   `powdery_pmi_treatment_due` are low/current in the current skill output.
 - If verification fails, block the answer and call the skill.
 

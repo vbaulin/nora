@@ -49,7 +49,9 @@ inference.
   - Includes detailed shape properties (circularity, aspect ratio, extent)
   - Provides confidence scores based on multiple geometric factors
   - Outputs detection metadata for debugging and learning
-- **Use when**: You need accurate detection results with semantic labels for learning tasks
+- **Use when**: You need contour-based geometric candidates for inspection or
+  pipeline testing. Labels and scores are heuristics, not validated object
+  identities or calibrated probabilities.
 
 ### 2. Standard Mode (`mode: "standard"` or default)
 - **Best for**: Backward compatibility and minimal output
@@ -63,7 +65,8 @@ inference.
 ### 3. Test Mode (`mode: "test"`)
 - **Best for**: Development and debugging
 - **Features**:
-  - Generates deterministic test detections based on image hash
+  - Generates deterministic test detections based on image hash; these are
+    synthetic fixtures, never observations or training labels for field claims
   - Consistent results for reproducible testing
   - Useful for validating detection pipelines
   - No actual image processing required

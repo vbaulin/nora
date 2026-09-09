@@ -81,7 +81,10 @@ Output JSON:
 1. **Capture**: Take picture using maix.camera (320x240 RGB888)
 2. **Process**: Run YOLO inference with Maix Python `run_yolo`
 3. **Learn**: Analyze results, adjust parameters, log outcomes
-4. **Adapt**: Modify capture settings, confidence thresholds based on learning
+4. **Adapt**: Modify capture settings or thresholds within the requested experiment.
+   Increased confidence or a lower threshold does not establish improved
+   accuracy. Compare on held-out labeled observations before promoting a
+   detection capability; exclude deterministic test fixtures from that evidence.
 5. **Repeat**: Continue until objective met or max cycles reached
 
 ## Integration

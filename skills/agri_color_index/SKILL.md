@@ -11,7 +11,11 @@ requires_hardware: true
 Calculates color histograms and mean HSL values to track grape ripening.
 
 ### Logic
-Processes `/tmp/capture.jpg` to identify color clusters corresponding to sugar levels (e.g., transition from green to deep purple).
+Processes `/tmp/capture.jpg` for green and purple image fractions. The current
+`ripeness_estimate` is a color ratio, not measured sugar or Brix. Illumination,
+cultivar and camera settings can change it without a physiological change.
+Use repeated comparable images for color trends; a sugar or harvest claim
+requires independent field-matched measurements and validation.
 
 ### Outputs
 Returns a JSON object with `mean_hue`, `saturation_index`, and `ripeness_estimate`.

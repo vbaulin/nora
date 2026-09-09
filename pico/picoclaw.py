@@ -43,7 +43,13 @@ SKILL_DIRS = [
         "/root/nano-os-agent/skills",
     ).split(":") if p
 ]
-CONTEXT_MAX_CHARS = int(os.environ.get("PICOCLAW_CONTEXT_MAX_CHARS", "22000"))
+# Complete instructions within bounded buffers; never silently drop a tail.
+INSTRUCTION_MAX_CHARS = 65536
+SKILL_INDEX_MAX_CHARS = 65536
+CONTEXT_HARD_MAX_CHARS = 131072
+CONTEXT_MAX_CHARS = int(os.environ.get("PICOCLAW_CONTEXT_MAX_CHARS", str(CONTEXT_HARD_MAX_CHARS)))
+if not 0 < CONTEXT_MAX_CHARS <= CONTEXT_HARD_MAX_CHARS:
+    raise ValueError(f"PICOCLAW_CONTEXT_MAX_CHARS must be between 1 and {CONTEXT_HARD_MAX_CHARS}")
 DEBUG_CONTEXT_PATH = Path(os.environ.get("PICOCLAW_DEBUG_CONTEXT", "/tmp/picoclaw_loaded_context.md"))
 DEBUG_STARTUP_PATH = Path(os.environ.get("PICOCLAW_DEBUG_STARTUP", "/tmp/picoclaw_startup_diagnostics.json"))
 MAX_TOOL_CALLS = int(os.environ.get("PICOCLAW_MAX_TOOL_CALLS", "8"))
@@ -207,6 +213,31 @@ def _read_text(path: Path, limit: int = 8000) -> str:
         return ""
 
 
+def _read_instruction(path: Path) -> str:
+    try:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            text = handle.read(INSTRUCTION_MAX_CHARS + 1)
+    except OSError:
+        return ""
+    if len(text) > INSTRUCTION_MAX_CHARS:
+        raise ValueError(
+            f"Instruction file exceeds {INSTRUCTION_MAX_CHARS} characters: {path}. "
+            "Split task-specific details into references; no partial instructions were loaded."
+        )
+    return text
+
+
+def _append_complete_section(parts: list[str], text: str, limit: int, label: str,
+                             separator: str = "\n") -> None:
+    size = sum(map(len, parts)) + len(separator) * len(parts) + len(text)
+    if size > limit:
+        raise ValueError(
+            f"Complete {label} needs at least {size} characters; budget is {limit}. "
+            "No partial context will be sent. Check the configured budget and skill summaries."
+        )
+    parts.append(text)
+
+
 def _contract_candidates(path: Path) -> list[Path]:
     here = Path(__file__).resolve()
     return [
@@ -252,19 +283,21 @@ def _skill_markdown_files(skills_dir: Path) -> list[Path]:
     return files
 
 
-def _load_skill_index(limit: int = 12000) -> str:
+def _load_skill_index(limit: int = SKILL_INDEX_MAX_CHARS) -> str:
+    if not 0 < limit <= SKILL_INDEX_MAX_CHARS:
+        raise ValueError(f"Skill index budget must be between 1 and {SKILL_INDEX_MAX_CHARS}")
     entries = []
     seen = set()
     for skills_dir in SKILL_DIRS:
         if not skills_dir.exists():
-            entries.append(f"## Skill directory missing: {skills_dir}")
+            _append_complete_section(entries, f"## Skill directory missing: {skills_dir}", limit, "skill index")
             continue
         group = "picoClaw/orchestrator skills" if ".picoclaw" in str(skills_dir) else "nano-os-agent executor skills"
-        entries.append(f"## {group}: {skills_dir}")
+        _append_complete_section(entries, f"## {group}: {skills_dir}", limit, "skill index")
         for skill_md in _skill_markdown_files(skills_dir):
-            text = _read_text(skill_md, 2500)
+            text = _read_instruction(skill_md)
             name = _extract_frontmatter_value(text, "name") or skill_md.parent.name
-            key = (name, str(skill_md.parent))
+            key = (name, str(skill_md.parent.resolve()))
             if key in seen:
                 continue
             seen.add(key)
@@ -283,11 +316,12 @@ def _load_skill_index(limit: int = 12000) -> str:
                 if len(" ".join(lines)) > 350:
                     break
             summary = " ".join(lines)[:450]
-            entries.append(f"- {name}: command={command or '?'} input={input_format or '?'} path={skill_md.parent}\n  {summary}")
-    result = "\n".join(entries)
-    if len(result) > limit:
-        return result[:limit] + "\n...[skills truncated]\n"
-    return result
+            _append_complete_section(
+                entries,
+                f"- {name}: command={command or '?'} input={input_format or '?'} path={skill_md.parent}\n  {summary}",
+                limit, "skill index",
+            )
+    return "\n".join(entries)
 
 
 def _find_skill_dir(name: str) -> Path | None:
@@ -301,7 +335,7 @@ def _find_skill_dir(name: str) -> Path | None:
         if not skills_dir.exists():
             continue
         for skill_md in _skill_markdown_files(skills_dir):
-            text = _read_text(skill_md, 3000)
+            text = _read_instruction(skill_md)
             skill_name = _extract_frontmatter_value(text, "name") or skill_md.parent.name
             if skill_name == normalized or skill_md.parent.name == normalized:
                 return skill_md.parent
@@ -355,7 +389,7 @@ def _run_skill(skill_name: str, params: dict | None = None) -> dict:
         }
 
     skill_md = skill_dir / "SKILL.md"
-    metadata = _parse_frontmatter(_read_text(skill_md, 12000))
+    metadata = _parse_frontmatter(_read_instruction(skill_md))
     command = metadata.get("command") or "./run.sh"
     input_format = (metadata.get("input_format") or "stdin").lower()
     timeout_raw = metadata.get("timeout") or "60"
@@ -433,12 +467,13 @@ def _list_local_skills() -> dict:
     seen = set()
     for skills_dir in SKILL_DIRS:
         for skill_md in _skill_markdown_files(skills_dir):
-            text = _read_text(skill_md, 4000)
+            text = _read_instruction(skill_md)
             metadata = _parse_frontmatter(text)
             name = metadata.get("name") or skill_md.parent.name
-            if (name, str(skill_md.parent)) in seen:
+            key = (name, str(skill_md.parent.resolve()))
+            if key in seen:
                 continue
-            seen.add((name, str(skill_md.parent)))
+            seen.add(key)
             skills.append({
                 "name": name,
                 "path": str(skill_md.parent),
@@ -475,10 +510,11 @@ def _load_contract_context() -> str:
     loaded_paths = []
     for path in CONTRACT_PATHS:
         for candidate in _contract_candidates(path):
-            text = _read_text(candidate, 7000)
+            text = _read_instruction(candidate)
             if text:
                 loaded_paths.append(str(candidate))
-                chunks.append(f"## Loaded Contract: {candidate}\n{text}")
+                _append_complete_section(chunks, f"## Loaded Contract: {candidate}\n{text}",
+                                         CONTEXT_MAX_CHARS, "runtime context", "\n\n")
                 break
     chunks.insert(0, (
         "## Runtime Identity Audit\n"
@@ -487,11 +523,9 @@ def _load_contract_context() -> str:
         "Loaded contract files:\n"
         + "\n".join(f"- {path}" for path in loaded_paths)
     ))
-    chunks.append(f"## Loaded Skill Index\n{_load_skill_index()}")
-    context = "\n\n".join(chunks)
-    if len(context) > CONTEXT_MAX_CHARS:
-        return context[:CONTEXT_MAX_CHARS] + "\n...[context truncated]\n"
-    return context
+    _append_complete_section(chunks, f"## Loaded Skill Index\n{_load_skill_index()}",
+                             CONTEXT_MAX_CHARS, "runtime context", "\n\n")
+    return "\n\n".join(chunks)
 
 
 def write_startup_diagnostics() -> None:

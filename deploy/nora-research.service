@@ -1,0 +1,23 @@
+[Unit]
+Description=nora bounded autonomous research cycle
+Documentation=https://vbaulin.github.io/nora/
+
+[Service]
+Type=oneshot
+User=nora
+Group=nora
+WorkingDirectory=/opt/nora
+Environment=NORA_STATE_DIR=/opt/nora/state/research
+Environment=NORA_JOURNAL_DIRS=/opt/nora/monitors
+Environment=NORA_EVIDENCE_JOURNAL=/opt/nora/state/experiments.jsonl
+ExecStart=/usr/bin/python3 /opt/nora/skills/research_agent/run.py --mode=cycle --pack-dirs=/opt/nora/packs --max-seconds=20 --max-questions=3
+TimeoutStartSec=120
+KillMode=control-group
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/nora/state
+MemoryMax=64M
+CPUQuota=50%

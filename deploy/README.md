@@ -76,6 +76,47 @@ The unit runs unprivileged with a read-only root, a private `/tmp`, and no new
 privileges. It needs no device access, because a host without hardware skills
 needs none.
 
+## Unattended Research
+
+The executor service runs tasks. The following separate timer runs the
+research engine over their recorded measurements, even without PicoClaw or an
+application installed:
+
+```bash
+sudo install -d -o nora -g nora /opt/nora/state/research /opt/nora/monitors /opt/nora/packs
+sudo cp deploy/nora-research.service deploy/nora-research.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now nora-research.timer
+sudo systemctl start nora-research.service
+journalctl -u nora-research.service -n 20
+systemctl list-timers nora-research.timer
+```
+
+Every fifteen minutes, it attempts up to three questions with a 20-second
+cooperative analysis budget. A 120-second service timeout also stops a stuck
+child process. Systemd serializes this service, so a slow cycle does not create
+overlapping copies. Research state is retained in `/opt/nora/state/research`;
+new measurements belong in `/opt/nora/monitors`.
+
+Read the findings at any time:
+
+```bash
+sudo -u nora /usr/bin/python3 /opt/nora/skills/research_agent/run.py \
+  --mode=findings --state-dir=/opt/nora/state/research --pack-dirs=/opt/nora/packs
+```
+
+An empty packs directory runs only the generic analyses. Install a domain pack
+under `/opt/nora/packs/<application>/pack.py` to add scientific context. Results
+are structured local records; configure an application adapter when they
+should become human messages. No Telegram credentials, Supabase project, or
+Goidanich repository are required by this service.
+
+The BusyBox vineyard boards already schedule research through
+`vineyard_guard_tick.sh`. Do not add this timer or a second research task to
+those boards. On another non-systemd executor, use the bounded example in
+`tasks/029_autonomous_research_cycle.yaml`, adjusting its paths and setting
+`status: pending` when starting the study.
+
 ## Container
 
 ```bash

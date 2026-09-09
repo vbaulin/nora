@@ -1,12 +1,18 @@
 import datetime as dt
+import errno
 import importlib.util
+import io
 import json
 import os
+import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -618,6 +624,10 @@ class ProactiveFieldAgentTest(unittest.TestCase):
         self.assertEqual(first["status"], "success")
         self.assertEqual(second["status"], "skipped")
         self.assertEqual(len(list(outbox.glob("*.json"))), 1)
+        self.assertEqual(updated["status"], "pending")
+        self.assertEqual(updated["delivery_status"], "queued")
+        self.assertIsNone(updated["notified_at"])
+        self.assertIsNone(updated["delivered_at"])
 
     def test_notification_attaches_only_alert_disease_plot(self):
         self.write_complete_states()
@@ -641,7 +651,7 @@ class ProactiveFieldAgentTest(unittest.TestCase):
         outbox.mkdir()
         daily = outbox / "daily.json"
         daily.write_text(json.dumps({
-            "status": "pending",
+            "status": "sent",
             "created_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "dispatch_role": "three_disease_daily_overview",
             "alert_diseases": ["powdery_mildew"],
@@ -800,13 +810,150 @@ class ProactiveFieldAgentTest(unittest.TestCase):
             "verdict": "material_unresolved",
             "sample_size": 65,
             "confidence": 0.8,
-            "options": [{"id": "deeper_analysis", "cost": "none"}],
+            "options": [
+                {"id": "deeper_analysis", "cost": "none"},
+                {"id": "forecast_from_relationship", "cost": "none"},
+            ],
         }
         with mock.patch.object(MODULE, "research_findings", return_value=[finding]), \
                 mock.patch.object(MODULE.investigations, "render_anomaly") as render:
             candidates = MODULE.research_candidates(connection, profile, self.params())
         self.assertEqual(candidates, [])
         render.assert_not_called()
+
+    def research_database(self):
+        import engine
+        directory = self.root / "research"
+        connection = engine.connect(str(directory))
+        self.addCleanup(connection.close)
+        return engine, connection, {"research_state_dir": str(directory)}
+
+    def store_delivery_finding(self, engine, connection, **overrides):
+        return engine.store_finding(connection, {
+            "subject": "vineyard:field_1",
+            "analysis": "source_disagreement",
+            "verdict": "material_unresolved",
+            "sample_size": 48,
+            "confidence": 0.8,
+            "options": [{"id": "observe_at_next_event", "cost": "none"}],
+            **overrides,
+        })
+
+    def test_research_delivery_filters_before_limiting(self):
+        engine, connection, params = self.research_database()
+        wanted = self.store_delivery_finding(engine, connection, scope="wanted")
+        for index in range(24):
+            self.store_delivery_finding(
+                engine, connection, scope=str(index), analysis="threshold_materiality",
+            )
+        self.assertEqual(
+            [item["id"] for item in MODULE.research_findings(params, limit=1)],
+            [wanted["id"]],
+        )
+
+    def test_research_delivery_skips_computation_and_closed_findings(self):
+        engine, connection, params = self.research_database()
+        wanted = self.store_delivery_finding(engine, connection, scope="wanted")
+        for index in range(24):
+            finding = self.store_delivery_finding(
+                engine, connection, scope=str(index),
+                options=[{"id": "deeper_analysis"}, {"id": "forecast_from_relationship"}],
+            )
+            if index % 2:
+                engine.mark_finding(connection, finding["id"], "accepted")
+        self.assertEqual(
+            [item["id"] for item in MODULE.research_findings(params, limit=1)],
+            [wanted["id"]],
+        )
+
+    def test_research_delivery_filters_field_before_limiting(self):
+        engine, connection, params = self.research_database()
+        wanted = self.store_delivery_finding(engine, connection, scope="wanted")
+        board = self.store_delivery_finding(engine, connection, subject="board")
+        for index in range(8):
+            self.store_delivery_finding(
+                engine, connection, scope=str(index), subject="vineyard:field_2",
+            )
+        self.assertEqual(
+            [item["id"] for item in MODULE.research_findings(
+                params, limit=1, field_id="field_1", include_board_wide=False,
+            )], [wanted["id"]],
+        )
+        self.assertEqual(
+            [item["id"] for item in MODULE.research_findings(
+                params, limit=2, field_id="field_1", include_board_wide=True,
+            )], [board["id"], wanted["id"]],
+        )
+
+    def delivery_proposal(self, connection, finding, completed=False):
+        proposal = MODULE.create_proposal(connection, {
+            "field_id": "field_1", "kind": "research:" + finding["analysis"],
+            "target": "farmer", "priority": MODULE.RESEARCH_NOTIFICATION_PRIORITY,
+            "title": "Field comparison", "message": "A field observation is needed.",
+            "rationale": "Stored comparison.", "confidence": 0.8,
+            "evidence": MODULE.research_proposal_evidence(
+                finding, MODULE.farmer_actionable_research_options(finding["options"]),
+            ),
+            "requires_confirmation": True, "cooldown_days": 0,
+        })
+        if completed:
+            MODULE.mark_proposal_notified(connection, proposal["id"], completed=True)
+        return proposal
+
+    def test_research_delivery_advances_past_already_proposed_findings(self):
+        engine, research, params = self.research_database()
+        connection = self.connection()
+        profile = MODULE.field_profiles(str(self.repo))[0]
+        wanted = self.store_delivery_finding(engine, research, scope="wanted")
+        for index in range(8):
+            finding = self.store_delivery_finding(engine, research, scope=str(index))
+            self.delivery_proposal(connection, finding, completed=True)
+        candidates = MODULE.research_candidates(connection, profile, params)
+        self.assertEqual([item["research_finding_id"] for item in candidates], [wanted["id"]])
+
+    def test_research_delivery_advances_past_a_cooling_down_analysis(self):
+        engine, research, params = self.research_database()
+        connection = self.connection()
+        profile = MODULE.field_profiles(str(self.repo))[0]
+        wanted = self.store_delivery_finding(engine, research, analysis="data_gap")
+        for index in range(8):
+            finding = self.store_delivery_finding(engine, research, scope=str(index))
+            if index == 0:
+                self.delivery_proposal(connection, finding)
+        candidates = MODULE.research_candidates(connection, profile, params)
+        self.assertEqual([item["research_finding_id"] for item in candidates], [wanted["id"]])
+
+    def test_research_delivery_does_not_permanently_exclude_a_changed_finding(self):
+        engine, research, params = self.research_database()
+        connection = self.connection()
+        profile = MODULE.field_profiles(str(self.repo))[0]
+        finding = self.store_delivery_finding(engine, research)
+        self.delivery_proposal(connection, finding, completed=True)
+        self.assertEqual(MODULE.research_candidates(connection, profile, params), [])
+        updated = self.store_delivery_finding(engine, research, sample_size=60)
+        self.assertEqual(updated["id"], finding["id"])
+        candidates = MODULE.research_candidates(connection, profile, params)
+        self.assertEqual([item["research_finding_id"] for item in candidates], [finding["id"]])
+        self.assertIsNotNone(MODULE.create_proposal(connection, candidates[0]))
+
+    def test_research_delivery_does_not_publish_internal_results(self):
+        engine, connection, params = self.research_database()
+        for verdict in ("not_material", "resolved_local", "insufficient_data"):
+            self.store_delivery_finding(engine, connection, verdict=verdict)
+        self.assertEqual(MODULE.research_findings(params), [])
+
+    def test_research_delivery_reads_without_engine_schema_writes(self):
+        engine, connection, params = self.research_database()
+        wanted = self.store_delivery_finding(engine, connection)
+        database = Path(params["research_state_dir"]) / "research.db"
+        before = database.read_bytes()
+        with mock.patch.object(engine, "connect", side_effect=AssertionError("write connection")):
+            found = MODULE.research_findings(params)
+        self.assertEqual([item["id"] for item in found], [wanted["id"]])
+        self.assertEqual(before, database.read_bytes())
+        missing = self.root / "missing_research"
+        self.assertEqual(MODULE.research_findings({"research_state_dir": str(missing)}), [])
+        self.assertFalse(missing.exists())
 
     def season_condition_report(self, field_id="field_1", field_name="Camp Nord"):
         today = dt.datetime.now(dt.timezone.utc).date()
@@ -901,7 +1048,7 @@ class ProactiveFieldAgentTest(unittest.TestCase):
         self.assertIn("mateix període de l'any passat", message)
         self.assertIn("Evolució mensual", message)
         self.assertIn("agost", message)
-        self.assertIn("fins al dia", message)
+        self.assertIn(f"Dades observades fins al {report['end']}.", message)
         self.assertNotIn("no pot", message)
         self.assertNotIn("no substitueix", message)
         self.assertNotIn("perquè no hi ha", message)
@@ -950,7 +1097,387 @@ class ProactiveFieldAgentTest(unittest.TestCase):
         self.assertEqual(package["dispatch_role"], "proactive_field_condition")
         self.assertNotIn("Ref:", package["message"])
         stored = MODULE.proposal_by_id(connection, proposal["id"])
+        self.assertEqual(stored["status"], "pending")
+        self.assertIsNone(stored["delivered_at"])
+        sender = MODULE.delivery_sender()
+        with mock.patch.object(sender, "call_telegram", return_value={"ok": True, "result": {"message_id": 1}}):
+            sender.send_payload_to_recipients(str(next(outbox.glob("*.json"))), "token", ["1"])
+        stored = MODULE.proposal_by_id(connection, proposal["id"])
         self.assertEqual(stored["status"], "completed")
+        self.assertEqual(stored["delivery_status"], "delivered")
+        self.assertIsNotNone(stored["delivered_at"])
+        self.assertIsNone(MODULE.next_proposal(connection, only_unnotified=True))
+
+    def receipt_delivery(self, media=False):
+        engine, research, params = self.research_database()
+        self.store_delivery_finding(engine, research)
+        connection = self.connection()
+        profile = MODULE.field_profiles(str(self.repo))[0]
+        proposal = MODULE.create_proposal(connection, MODULE.research_candidates(connection, profile, params)[0])
+        attachments = []
+        if media:
+            source = self.root / "source.png"
+            source.write_bytes(b"test-image")
+            attachments = [{"type": "photo", "path": str(source)}]
+        outbox = self.root / "outbox"
+        with mock.patch.dict(os.environ, {"PICOCLAW_OUTBOX": str(outbox)}), \
+                mock.patch.object(MODULE, "proposal_media", return_value=attachments):
+            result = MODULE.notify_proposal(connection, proposal, str(self.state))
+        self.assertEqual(result["delivery_status"], "queued")
+        return connection, proposal, result["outbox"]["outbox_json"], params
+
+    def test_receipt_recovery_after_tmpfs_loss_preserves_payload_and_media(self):
+        connection, proposal, path, params = self.receipt_delivery(media=True)
+        sender = MODULE.delivery_sender()
+        original = sender.load_payload(path)
+        shutil.rmtree(self.root / "outbox")
+        (self.root / "source.png").unlink()
+        result = MODULE.reconcile_deliveries(connection, params)
+        self.assertEqual(result["restored"], [proposal["id"]])
+        self.assertEqual(original, sender.load_payload(path))
+        self.assertTrue(Path(original["media"][0]["path"]).is_file())
+        with mock.patch.object(sender, "call_telegram", return_value={"ok": True}) as call:
+            sender.send_payload_to_recipients(path, "token", ["1"])
+            sender.send_payload_to_recipients(path, "token", ["1"])
+        self.assertEqual(call.call_count, 2)  # one photo and one text, once each
+        self.assertEqual(MODULE.proposal_by_id(connection, proposal["id"])["delivery_status"], "delivered")
+
+    def test_receipts_survive_partial_recipient_failure_and_stale_error_snapshot(self):
+        connection, proposal, path, params = self.receipt_delivery()
+        sender = MODULE.delivery_sender()
+        stale = sender.load_payload(path)
+        with mock.patch.object(sender, "call_telegram", side_effect=[
+            {"ok": True, "result": {"message_id": 11}},
+            {"ok": False, "error_code": 429, "parameters": {"retry_after": 900}},
+        ]):
+            with self.assertRaises(RuntimeError):
+                sender.send_payload_to_recipients(path, "token", ["1", "2"])
+        sender.record_send_error(path, stale, "stale caller snapshot")
+        payload = sender.load_payload(path)
+        self.assertEqual(payload["delivered_chat_ids"], ["1"])
+        self.assertEqual(payload["telegram_parts_by_chat"]["1"]["text"]["status"], "acknowledged")
+        self.assertIsNone(MODULE.proposal_by_id(connection, proposal["id"])["notified_at"])
+        with mock.patch.object(sender, "call_telegram") as call:
+            sender.send_payload_to_recipients(path, "token", ["1", "2"])
+            call.assert_not_called()
+        payload["next_attempt_at"] = 0
+        sender.save_payload(path, payload)
+        shutil.rmtree(self.root / "outbox")
+        MODULE.reconcile_deliveries(connection, params)
+        with mock.patch.object(sender, "call_telegram", return_value={"ok": True}) as call:
+            sender.send_payload_to_recipients(path, "token", ["1", "2", "3"])
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(call.call_args.args[2]["chat_id"], "2")
+        self.assertEqual(sender.load_payload(path)["delivered_chat_ids"], ["1", "2"])
+
+    def test_photo_receipt_prevents_duplicate_photo_when_followup_text_retries(self):
+        _, _, path, _ = self.receipt_delivery(media=True)
+        sender = MODULE.delivery_sender()
+        with mock.patch.object(sender, "call_telegram", side_effect=[
+            {"ok": True, "result": {"message_id": 1}}, {"ok": False, "error_code": 429},
+        ]):
+            with self.assertRaises(RuntimeError):
+                sender.send_payload_to_recipients(path, "token", ["1"])
+        payload = sender.load_payload(path)
+        payload["next_attempt_at"] = 0
+        sender.save_payload(path, payload)
+        with mock.patch.object(sender, "call_telegram", return_value={"ok": True}) as call:
+            sender.send_payload_to_recipients(path, "token", ["1"])
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(call.call_args.args[1], "sendMessage")
+
+    def test_uncertain_receipt_is_held_without_automatic_resend(self):
+        _, _, path, _ = self.receipt_delivery()
+        sender = MODULE.delivery_sender()
+        with mock.patch.object(sender, "call_telegram", side_effect=TimeoutError("lost response")) as call:
+            with self.assertRaises(RuntimeError):
+                sender.send_payload_to_recipients(path, "token", ["1"])
+            sender.send_payload_to_recipients(path, "token", ["1"])
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(sender.load_payload(path)["status"], "delivery_uncertain")
+
+    def test_pre_send_network_errors_retry_with_backoff_without_repeating_acknowledged_chat(self):
+        connection, proposal, path, params = self.receipt_delivery()
+        sender = MODULE.delivery_sender()
+        errors = [
+            socket.gaierror(socket.EAI_AGAIN, "temporary DNS failure"),
+            ConnectionRefusedError(errno.ECONNREFUSED, "connection refused"),
+            OSError(errno.ENETUNREACH, "network unreachable"),
+            OSError(errno.EHOSTUNREACH, "host unreachable"),
+        ]
+        for index, error in enumerate(errors):
+            with self.subTest(error=type(error).__name__, errno=error.errno):
+                responses = [urllib.error.URLError(error)]
+                if index == 0:
+                    responses.insert(0, {"ok": True, "result": {"message_id": 31}})
+                with mock.patch.object(sender, "call_telegram", side_effect=responses) as call:
+                    with self.assertRaises(RuntimeError):
+                        sender.send_payload_to_recipients(path, "token", ["1", "2"])
+                    sender.send_payload_to_recipients(path, "token", ["1", "2"])
+                self.assertEqual(call.call_count, len(responses))
+                self.assertEqual(call.call_args.args[2]["chat_id"], "2")
+                payload = sender.load_payload(path)
+                self.assertEqual(payload["status"], "pending")
+                self.assertEqual(payload["delivered_chat_ids"], ["1"])
+                self.assertEqual(payload["telegram_parts_by_chat"]["2"]["text"]["status"], "not_sent")
+                self.assertGreater(payload["next_attempt_at"], sender.time.time())
+                self.assertEqual(list(sender.iter_pending(str(Path(path).parent))), [])
+                payload["next_attempt_at"] = 0
+                sender.save_payload(path, payload)
+        shutil.rmtree(Path(path).parent)
+        MODULE.reconcile_deliveries(connection, params)
+        with mock.patch.object(sender, "call_telegram", return_value={"ok": True}) as call:
+            sender.send_payload_to_recipients(path, "token", ["1", "2"])
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(call.call_args.args[2]["chat_id"], "2")
+        self.assertEqual(MODULE.proposal_by_id(connection, proposal["id"])["delivery_status"], "delivered")
+
+    def test_uncertain_recipient_does_not_block_others_or_their_later_retries(self):
+        connection, proposal, path, params = self.receipt_delivery()
+        sender = MODULE.delivery_sender()
+        with mock.patch.object(sender, "call_telegram", side_effect=[
+            urllib.error.URLError(TimeoutError("read timed out")),
+            {"ok": False, "error_code": 429},
+            {"ok": True, "result": {"message_id": 33}},
+        ]) as call:
+            with self.assertRaises(RuntimeError):
+                sender.send_payload_to_recipients(path, "token", ["1", "2", "3"])
+        self.assertEqual(call.call_count, 3)
+        payload = sender.load_payload(path)
+        self.assertEqual(payload["status"], "pending")
+        self.assertEqual(payload["delivered_chat_ids"], ["3"])
+        payload["next_attempt_at"] = 0
+        sender.save_payload(path, payload)
+        shutil.rmtree(Path(path).parent)
+        MODULE.reconcile_deliveries(connection, params)
+        with mock.patch.object(sender, "call_telegram", return_value={"ok": True}) as call:
+            with self.assertRaises(RuntimeError):
+                sender.send_payload_to_recipients(path, "token", ["1", "2", "3"])
+            sender.send_payload_to_recipients(path, "token", ["1", "2", "3"])
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(call.call_args.args[2]["chat_id"], "2")
+        payload = sender.load_payload(path)
+        self.assertEqual(payload["status"], "delivery_uncertain")
+        self.assertEqual(payload["delivered_chat_ids"], ["2", "3"])
+        self.assertIsNone(MODULE.proposal_by_id(connection, proposal["id"])["delivered_at"])
+
+    def test_notification_selection_skips_queued_and_terminal_deliveries(self):
+        connection, queued, _, _ = self.receipt_delivery()
+        terminal = MODULE.create_proposal(connection, {
+            "field_id": "field_1", "kind": "terminal", "priority": 99,
+            "title": "Terminal", "message": "Terminal", "rationale": "fixture",
+        })
+        connection.execute(
+            "UPDATE proposals SET delivery_status='delivery_failed' WHERE id=?", (terminal["id"],),
+        )
+        connection.commit()
+        self.assertIsNone(MODULE.next_proposal(connection, only_unnotified=True))
+        fresh = MODULE.create_proposal(connection, {
+            "field_id": "field_1", "kind": "new_finding", "priority": 69,
+            "title": "New finding", "message": "New evidence", "rationale": "fixture",
+        })
+        self.assertLess(fresh["priority"], queued["priority"])
+        selected = MODULE.next_proposal(connection, only_unnotified=True)
+        self.assertEqual(selected["id"], fresh["id"])
+
+    def test_sender_dry_run_neither_sends_nor_acknowledges(self):
+        connection, proposal, path, _ = self.receipt_delivery()
+        sender = MODULE.delivery_sender()
+        original = sender.load_payload(path)
+        with mock.patch.object(sender, "call_telegram") as call:
+            sender.send_payload_to_recipients(path, "token", ["1"], dry_run=True)
+        call.assert_not_called()
+        self.assertEqual(sender.load_payload(path), original)
+        self.assertIsNone(MODULE.proposal_by_id(connection, proposal["id"])["delivered_at"])
+
+    def test_sender_cli_does_not_count_cancelled_proposal_as_sent(self):
+        connection, proposal, path, params = self.receipt_delivery()
+        MODULE.mode_decision(connection, {**params, "proposal_id": proposal["id"], "decision": "rejected"})
+        sender = MODULE.delivery_sender()
+        output = io.StringIO()
+        with mock.patch.object(sender, "call_telegram") as call, \
+                mock.patch.object(sys, "stdout", output), \
+                mock.patch.object(sys, "argv", [
+                    "sender", "--once", "--outbox", str(Path(path).parent),
+                    "--token", "test-token", "--chat-id", "1", "--no-config-recipients",
+                ]):
+            self.assertEqual(sender.main(), 0)
+        call.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue())["sent"], 0)
+
+    def test_crash_with_inflight_receipt_never_blindly_repeats_http_request(self):
+        _, _, path, _ = self.receipt_delivery()
+        sender = MODULE.delivery_sender()
+        payload = sender.load_payload(path)
+        payload["telegram_parts_by_chat"] = {"1": {"text": {"status": "inflight"}}}
+        sender.save_payload(path, payload)
+        with mock.patch.object(sender, "call_telegram") as call:
+            with self.assertRaises(RuntimeError):
+                sender.send_payload_to_recipients(path, "token", ["1"])
+        call.assert_not_called()
+        self.assertEqual(sender.load_payload(path)["status"], "delivery_uncertain")
+
+    def test_concurrent_senders_share_receipt_lock(self):
+        _, _, path, _ = self.receipt_delivery()
+        sender = MODULE.delivery_sender()
+        entered, release = threading.Event(), threading.Event()
+        failures = []
+
+        def http(*args, **kwargs):
+            entered.set()
+            release.wait(3)
+            return {"ok": True}
+
+        def send():
+            try:
+                sender.send_payload_to_recipients(path, "token", ["1"])
+            except Exception as exc:
+                failures.append(str(exc))
+
+        with mock.patch.object(sender, "call_telegram", side_effect=http) as call:
+            first = threading.Thread(target=send)
+            second = threading.Thread(target=send)
+            first.start()
+            self.assertTrue(entered.wait(3))
+            second.start()
+            release.set()
+            first.join(5)
+            second.join(5)
+            self.assertFalse(first.is_alive() or second.is_alive())
+        self.assertEqual(failures, [])
+        self.assertEqual(call.call_count, 1)
+
+    def test_durable_receipt_reconciles_after_proposal_database_update_failure(self):
+        connection, proposal, path, params = self.receipt_delivery()
+        sender = MODULE.delivery_sender()
+        with mock.patch.object(sender, "call_telegram", return_value={"ok": True}), \
+                mock.patch.object(sender, "reconcile_proposal_receipt", side_effect=sqlite3.OperationalError("busy")):
+            with self.assertRaises(sqlite3.OperationalError):
+                sender.send_payload_to_recipients(path, "token", ["1"])
+        self.assertEqual(sender.load_payload(path)["status"], "sent")
+        self.assertIsNone(MODULE.proposal_by_id(connection, proposal["id"])["delivered_at"])
+        MODULE.reconcile_deliveries(connection, params)
+        self.assertIsNotNone(MODULE.proposal_by_id(connection, proposal["id"])["delivered_at"])
+
+    def test_expired_payload_retries_only_unchanged_actionable_evidence(self):
+        connection, proposal, path, params = self.receipt_delivery()
+        sender = MODULE.delivery_sender()
+        payload = sender.load_payload(path)
+        payload["delivery"]["expires_at"] = 0
+        sender.save_payload(path, payload)
+        with mock.patch.object(sender, "call_telegram") as call:
+            sender.send_payload_to_recipients(path, "token", ["1"])
+        call.assert_not_called()
+        self.assertEqual(sender.load_payload(path)["status"], "expired")
+        MODULE.reconcile_deliveries(connection, params)
+        payload = sender.load_payload(path)
+        self.assertEqual(payload["status"], "pending")
+        self.assertEqual(payload["delivery"]["expiry_renewals"], 1)
+        with sqlite3.connect(Path(params["research_state_dir"]) / "research.db") as research:
+            research.execute("UPDATE findings SET status='accepted'")
+        payload["delivery"]["expires_at"] = 0
+        sender.save_payload(path, payload)
+        MODULE.reconcile_deliveries(connection, params)
+        stored = MODULE.proposal_by_id(connection, proposal["id"])
+        self.assertEqual(stored["delivery_status"], "expired")
+        self.assertIsNone(stored["delivered_at"])
+
+    def test_expiry_renewal_limit_is_terminal_without_claiming_delivery(self):
+        connection, proposal, path, params = self.receipt_delivery()
+        sender = MODULE.delivery_sender()
+        payload = sender.load_payload(path)
+        payload["delivery"].update(expires_at=0, expiry_renewals=2)
+        sender.save_payload(path, payload)
+        MODULE.reconcile_deliveries(connection, params)
+        self.assertEqual(sender.load_payload(path)["status"], "expired")
+        with mock.patch.object(sender, "save_payload") as save, \
+                mock.patch.object(sender, "call_telegram") as call:
+            MODULE.reconcile_deliveries(connection, params)
+            sender.send_payload_to_recipients(path, "token", ["1"])
+        save.assert_not_called()
+        call.assert_not_called()
+        stored = MODULE.proposal_by_id(connection, proposal["id"])
+        self.assertEqual(stored["delivery_status"], "expired")
+        self.assertIsNone(stored["notified_at"])
+        self.assertIsNone(stored["delivered_at"])
+
+    def test_expiry_does_not_retimestamp_date_specific_condition_result(self):
+        connection, proposal, path, params = self.receipt_delivery()
+        connection.execute(
+            "UPDATE proposals SET kind='field_condition_result' WHERE id=?", (proposal["id"],),
+        )
+        connection.commit()
+        sender = MODULE.delivery_sender()
+        payload = sender.load_payload(path)
+        payload["delivery"]["expires_at"] = 0
+        sender.save_payload(path, payload)
+        MODULE.reconcile_deliveries(connection, params)
+        self.assertEqual(sender.load_payload(path)["status"], "expired")
+        self.assertIsNone(MODULE.proposal_by_id(connection, proposal["id"])["delivered_at"])
+
+    def test_http_rate_limit_rejection_retries_without_losing_receipts(self):
+        _, _, path, _ = self.receipt_delivery()
+        sender = MODULE.delivery_sender()
+        response = io.BytesIO(json.dumps({
+            "ok": False, "error_code": 429, "parameters": {"retry_after": 1200},
+        }).encode())
+        error = urllib.error.HTTPError("https://example.invalid", 429, "limited", {}, response)
+        with mock.patch.object(sender, "call_telegram", side_effect=error):
+            with self.assertRaises(RuntimeError):
+                sender.send_payload_to_recipients(path, "token", ["1"])
+        payload = sender.load_payload(path)
+        self.assertEqual(payload["status"], "pending")
+        self.assertEqual(payload["telegram_parts_by_chat"]["1"]["text"]["status"], "rejected")
+        self.assertGreater(payload["next_attempt_at"], sender.time.time() + 1190)
+
+    def test_resolved_proposal_cancels_queued_delivery(self):
+        connection, proposal, path, params = self.receipt_delivery()
+        MODULE.mode_decision(connection, {**params, "proposal_id": proposal["id"], "decision": "rejected"})
+        sender = MODULE.delivery_sender()
+        with mock.patch.object(sender, "call_telegram") as call:
+            sender.send_payload_to_recipients(path, "token", ["1"])
+        call.assert_not_called()
+        self.assertEqual(sender.load_payload(path)["status"], "cancelled")
+        self.assertEqual(MODULE.proposal_by_id(connection, proposal["id"])["status"], "rejected")
+
+    def test_explicit_deferral_reactivates_once_after_due_date(self):
+        connection, proposal, path, params = self.receipt_delivery()
+        sender = MODULE.delivery_sender()
+        with mock.patch.object(sender, "call_telegram", return_value={"ok": True}):
+            sender.send_payload_to_recipients(path, "token", ["1"])
+        MODULE.mode_decision(connection, {**params, "proposal_id": proposal["id"], "decision": "deferred"})
+        self.assertEqual(MODULE.reconcile_deliveries(connection, params)["reactivated"], [])
+        connection.execute("UPDATE proposals SET cooldown_until='2000-01-01' WHERE id=?", (proposal["id"],))
+        connection.commit()
+        self.assertEqual(MODULE.reconcile_deliveries(connection, params)["reactivated"], [proposal["id"]])
+        self.assertEqual(MODULE.reconcile_deliveries(connection, params)["reactivated"], [])
+        current = MODULE.proposal_by_id(connection, proposal["id"])
+        self.assertEqual(current["delivery_generation"], 1)
+        self.assertIsNone(current["outbox_path"])
+        self.assertIsNotNone(MODULE.next_proposal(connection, only_unnotified=True))
+
+    def test_legacy_notified_at_migration_neither_invents_receipts_nor_resends(self):
+        connection = self.connection()
+        ids = []
+        for status in ("notified", "completed", "rejected", "deferred"):
+            proposal = MODULE.create_proposal(connection, {
+                "field_id": "field_1", "kind": status, "priority": 70,
+                "title": status, "message": status, "rationale": "legacy",
+            })
+            connection.execute(
+                "UPDATE proposals SET status=?, notified_at='2026-01-01', cooldown_until='2000-01-01' WHERE id=?",
+                (status, proposal["id"]),
+            )
+            ids.append(proposal["id"])
+        connection.commit()
+        connection.close()
+        connection = self.connection()
+        MODULE.reconcile_deliveries(connection, {})
+        for identifier in ids:
+            proposal = MODULE.proposal_by_id(connection, identifier)
+            self.assertEqual(proposal["delivery_status"], "legacy_unverified")
+            self.assertIsNone(proposal["delivered_at"])
+            self.assertIsNone(proposal["outbox_path"])
         self.assertIsNone(MODULE.next_proposal(connection, only_unnotified=True))
 
     def test_field_condition_bulletin_has_a_bounded_delivery_interval(self):
@@ -1138,6 +1665,26 @@ class ProactiveFieldAgentTest(unittest.TestCase):
         )
         self.assertIn("tavily", result["checks"]["search_providers"])
         self.assertNotIn("never-return-this-value", json.dumps(result))
+
+
+class DeliveryHelperVersionTest(unittest.TestCase):
+    def test_old_repo_helper_does_not_hide_updated_workspace_sender(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo_scripts = root / "repo/scripts"
+            workspace_scripts = root / "home/workspace/scripts"
+            repo_scripts.mkdir(parents=True)
+            workspace_scripts.mkdir(parents=True)
+            (repo_scripts / "telegram_outbox_sender.py").write_text("def send_payload(): pass\n")
+            updated = workspace_scripts / "telegram_outbox_sender.py"
+            updated.write_text("\n".join(
+                f"def {name}(*args): pass" for name in
+                ("delivery_lock", "load_payload", "save_payload", "reconcile_proposal_receipt")
+            ))
+            with mock.patch.dict(sys.modules), mock.patch.dict(os.environ, {"PICOCLAW_HOME": str(root / "home")}), \
+                    mock.patch.object(MODULE, "_SKILL_DIR", str(root / "repo/skills/proactive_field_agent")):
+                sys.modules.pop("proactive_delivery_sender", None)
+                self.assertEqual(Path(MODULE.delivery_sender().__file__), updated)
 
 
 if __name__ == "__main__":

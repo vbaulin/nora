@@ -1,15 +1,24 @@
-# Tutorial: Build a Scientific Observer That Can Follow Up
+# Tutorial: Build an Autonomous Research Orchestrator
 
 This tutorial turns one measurement into a self-running scientific workflow.
 You will collect observations, investigate the resulting time series, create a
 useful question from new evidence, and connect the answer to the next
 experiment.
 
+The core uses local files and needs no farming application, Goidanich checkout,
+Supabase account, or Telegram bot. Connect these only when an application calls
+for them. A completed local cycle produces structured findings; an application
+adapter explains relevant results to its users.
+
 You can complete the data sections on a laptop. A LicheeRV Nano or another
 Linux host is needed only when you connect a physical instrument.
 
 The longer, chaptered version is available at
 [vbaulin.github.io/nora](https://vbaulin.github.io/nora/).
+
+For ongoing investigation after the examples, enable the
+[unattended research service](../deploy/README.md#unattended-research). Merely
+installing a research skill does not activate its schedule.
 
 ## What You Are Building
 

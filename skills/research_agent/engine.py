@@ -57,6 +57,7 @@ SOURCE_OPERATOR = "operator"
 DEFAULT_BUDGET = {
     "max_questions": 3,
     "max_seconds": 20.0,
+    "max_scan_seconds": 5.0,
     "max_files": 12,
     "max_lines": 400,
     # An open question is one the board could not close. Re-deriving the same
@@ -315,6 +316,8 @@ def cycle_needed(connection, signature, idle_recheck_seconds=IDLE_RECHECK_SECOND
     stored = meta_get(connection, "evidence_signature")
     if stored != signature:
         return True, "evidence changed since the last cycle"
+    if has_uninvestigated_questions(connection):
+        return True, "never-run questions are waiting for investigation"
     last = parse_moment(meta_get(connection, "last_cycle_at"))
     if last is None:
         return True, "no previous cycle"
@@ -446,17 +449,46 @@ def question_by_id(connection, question_id):
     return question_dict(row) if row else None
 
 
+def has_uninvestigated_questions(connection):
+    return connection.execute(
+        "SELECT 1 FROM questions WHERE status=? AND runs=0 "
+        "AND last_run_at IS NULL LIMIT 1",
+        (QUESTION_OPEN,),
+    ).fetchone() is not None
+
+
 def due_questions(connection, limit=3, min_interval_seconds=0):
-    """Open questions, least recently investigated first.
+    """Due questions, reserving one slot for the oldest untested signal.
 
     A question may set its own `min_interval_seconds` when it is expensive to
     answer — one backed by a skill that reads a season of weather has no
     business running every hour.
     """
-    rows = list_questions(connection, status=QUESTION_OPEN, limit=limit * 4)
+    limit = max(0, int(limit))
+    if not limit:
+        return []
     now = utcnow()
     ready = []
+    exploratory = connection.execute(
+        "SELECT * FROM questions WHERE status=? AND source=? AND runs=0 "
+        "AND last_run_at IS NULL ORDER BY id LIMIT 1",
+        (QUESTION_OPEN, SOURCE_SIGNAL),
+    ).fetchone()
+    if exploratory is not None:
+        ready.append(question_dict(exploratory))
+        if len(ready) == limit:
+            return ready
+    # Stream past cooling-down rows instead of limiting before eligibility is
+    # checked. Only the selected rows need to remain in memory on the board.
+    rows = connection.execute(
+        "SELECT * FROM questions WHERE status=? "
+        "ORDER BY priority DESC, COALESCE(last_run_at,'') ASC, id ASC",
+        (QUESTION_OPEN,),
+    )
     for row in rows:
+        if exploratory is not None and row["id"] == exploratory["id"]:
+            continue
+        row = question_dict(row)
         interval = as_float(
             (row.get("params") or {}).get("min_interval_seconds"),
             float(min_interval_seconds or 0),
@@ -1252,6 +1284,7 @@ def run_question(connection, question, registry, context):
     """Run one question's analysis and store the finding."""
     analysis = registry.get(question["analysis"])
     if not analysis:
+        mark_question(connection, question["id"], ran=True)
         return {
             "question_id": question["id"],
             "error": f"unknown analysis: {question['analysis']}",
@@ -1299,92 +1332,129 @@ def run_question(connection, question, registry, context):
 
 
 def cycle(connection, registry, context, budget=None, scanners=(), journal_path=None,
-          signature=None, idle_recheck_seconds=IDLE_RECHECK_SECONDS):
-    """One idle research cycle: look for questions, then answer a few.
+          signature=None, idle_recheck_seconds=IDLE_RECHECK_SECONDS, reconcile=None):
+    """Reconcile contracts, answer due work, then scan within the remaining budget.
 
     The cycle is budgeted in questions and wall-clock seconds so that it can be
     scheduled often on a board whose real job is sampling. When the evidence has
-    not changed it returns immediately, having written nothing: an hourly
-    schedule on a quiet board should cost no flash at all.
+    not changed and no never-run backlog remains, it returns without writes.
+    An hourly schedule on a quiet board should cost no flash at all.
     """
     limits = dict(DEFAULT_BUDGET)
     limits.update(budget or {})
-    if signature is not None:
+    skip_reason = None
+    if limits["max_questions"] <= 0 or limits["max_seconds"] <= 0:
+        skip_reason = "no investigation budget"
+    elif signature is not None:
         needed, reason = cycle_needed(
             connection, signature, idle_recheck_seconds, context.get("now"),
         )
         if not needed:
-            return {
-                "skipped": True, "reason": reason, "raised": [], "seen": 0,
-                "investigated": [], "reportable": [], "autonomous_follow_ups": [],
-                "elapsed_seconds": 0.0,
-                "budget": limits, "wrote": False,
-            }
+            skip_reason = reason
+    if skip_reason:
+        return {
+            "skipped": True, "reason": skip_reason, "raised": [], "seen": 0,
+            "investigated": [], "reportable": [], "autonomous_follow_ups": [],
+            "elapsed_seconds": 0.0,
+            "budget": limits, "wrote": False,
+        }
     started = time.monotonic()
-    # Reweight before raising anything, so this cycle's new questions already
-    # reflect what has been worth asking here.
-    refresh_policy(connection)
+    deadline = started + float(limits["max_seconds"])
+    context = dict(context, limits={
+        **(context.get("limits") or {}), **limits,
+        "deadline_monotonic": deadline,
+    })
+    had_backlog = has_uninvestigated_questions(connection)
+    # Contract changes can retire queued work. Reconcile before selecting it,
+    # independently of the expensive discovery scans deferred during backlog.
+    if reconcile is not None and (
+        signature is None or meta_get(connection, "evidence_signature") != signature
+    ):
+        reconcile(connection, context, context["limits"])
     raised = []
-    for scanner in scanners:
-        if time.monotonic() - started > limits["max_seconds"]:
-            break
-        try:
-            raised.extend(scanner(connection, context, limits) or [])
-        except Exception as exc:
-            raised.append({"scanner": getattr(scanner, "__name__", "scanner"), "error": str(exc)})
     investigated = []
     reportable = []
     autonomous_follow_ups = []
+    attempted = set()
+
+    def investigate(questions):
+        pending = [(question, None) for question in questions]
+        while pending and len(investigated) < int(limits["max_questions"]):
+            if time.monotonic() >= deadline:
+                break
+            question, follow_up_of = pending.pop(0)
+            if question["id"] in attempted:
+                continue
+            attempted.add(question["id"])
+            record = run_question(connection, question, registry, context)
+            if follow_up_of is not None:
+                record["autonomous_follow_up_of"] = follow_up_of
+            investigated.append(record)
+            if record.get("id"):
+                journal_finding(journal_path, record)
+            if can_autonomously_deepen(question, record):
+                stored = record_decision(
+                    connection,
+                    record["id"],
+                    "accepted",
+                    option_id=DEEPER_ANALYSIS_OPTION,
+                    note="The board widened this analysis automatically before involving a person.",
+                    source="autonomous_research",
+                )
+                follow_up = (stored or {}).get("follow_up_question") or {}
+                if follow_up.get("id"):
+                    autonomous_follow_ups.append({
+                        "finding_id": record["id"],
+                        "question_id": follow_up["id"],
+                        "analysis": follow_up.get("analysis"),
+                    })
+                    wider_question = question_by_id(connection, follow_up["id"])
+                    if wider_question:
+                        # Follow-ups share the question budget and cannot take
+                        # the slots already allocated to other due questions.
+                        pending.append((wider_question, record["id"]))
+                continue
+            if (
+                record.get("verdict") in REPORTABLE_VERDICTS
+                and record.get("id")
+                and not autonomous_only_finding(record)
+            ):
+                reportable.append(record)
+
+    # Existing work runs before any scanner can consume the wall-clock budget.
     ready = due_questions(
         connection, limit=int(limits["max_questions"]),
         min_interval_seconds=float(limits.get("min_interval_seconds") or 0),
     )
-    for question in ready:
-        if time.monotonic() - started > limits["max_seconds"]:
-            break
-        record = run_question(connection, question, registry, context)
-        investigated.append(record)
-        if record.get("id"):
-            journal_finding(journal_path, record)
-        if can_autonomously_deepen(question, record):
-            stored = record_decision(
-                connection,
-                record["id"],
-                "accepted",
-                option_id=DEEPER_ANALYSIS_OPTION,
-                note="The board widened this analysis automatically before involving a person.",
-                source="autonomous_research",
-            )
-            follow_up = (stored or {}).get("follow_up_question") or {}
-            if follow_up.get("id"):
-                autonomous_follow_ups.append({
-                    "finding_id": record["id"],
-                    "question_id": follow_up["id"],
-                    "analysis": follow_up.get("analysis"),
-                })
-                if time.monotonic() - started <= limits["max_seconds"]:
-                    wider_question = question_by_id(connection, follow_up["id"])
-                    if wider_question:
-                        wider_record = run_question(
-                            connection, wider_question, registry, context,
-                        )
-                        wider_record["autonomous_follow_up_of"] = record["id"]
-                        investigated.append(wider_record)
-                        if wider_record.get("id"):
-                            journal_finding(journal_path, wider_record)
-                        if (
-                            wider_record.get("verdict") in REPORTABLE_VERDICTS
-                            and wider_record.get("id")
-                            and not autonomous_only_finding(wider_record)
-                        ):
-                            reportable.append(wider_record)
-            continue
-        if (
-            record.get("verdict") in REPORTABLE_VERDICTS
-            and record.get("id")
-            and not autonomous_only_finding(record)
-        ):
-            reportable.append(record)
+    investigate(ready)
+    scanners_run = 0
+    if not had_backlog and time.monotonic() < deadline:
+        refresh_policy(connection)
+        scan_deadline = min(
+            deadline,
+            time.monotonic() + max(0.0, min(
+                float(limits["max_scan_seconds"]), float(limits["max_seconds"]) / 4,
+            )),
+        )
+        for scanner in scanners:
+            remaining = scan_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            scan_limits = dict(context["limits"], max_seconds=remaining,
+                               deadline_monotonic=scan_deadline)
+            scan_context = dict(context, limits=scan_limits)
+            try:
+                raised.extend(scanner(connection, scan_context, scan_limits) or [])
+            except Exception as exc:
+                raised.append({"scanner": getattr(scanner, "__name__", "scanner"), "error": str(exc)})
+            scanners_run += 1
+        # Scanners are cooperative callbacks. If one overruns, its new questions
+        # become backlog and run before scanning on the next invocation.
+        if len(investigated) < int(limits["max_questions"]):
+            investigate(due_questions(
+                connection, limit=int(limits["max_questions"]),
+                min_interval_seconds=float(limits.get("min_interval_seconds") or 0),
+            ))
     if signature is not None:
         meta_set(connection, "evidence_signature", signature)
         meta_set(connection, "last_cycle_at", iso_now())
@@ -1399,6 +1469,8 @@ def cycle(connection, registry, context, budget=None, scanners=(), journal_path=
         "investigated": investigated,
         "reportable": reportable,
         "autonomous_follow_ups": autonomous_follow_ups,
+        "scanners_run": scanners_run,
+        "scan_deferred": had_backlog,
         "elapsed_seconds": round(time.monotonic() - started, 3),
         "budget": limits,
         "skipped": False,

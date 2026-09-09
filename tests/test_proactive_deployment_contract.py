@@ -26,7 +26,7 @@ class ProactiveDeploymentContractTest(unittest.TestCase):
         """A board with a whole day of idle time should use more than an hour of it."""
         tick = (ROOT / "scripts" / "vineyard_guard_tick.sh").read_text(encoding="utf-8")
         self.assertIn("run_interval()", tick)
-        self.assertIn("run_interval research 3600", tick)
+        self.assertIn("run_interval research 900", tick)
         # The research cycle must not compete with a duty or catch-up run.
         window = tick.index("run_interval research")
         guard = tick[:window]

@@ -9,25 +9,39 @@
   <a href="docs/applications/automatic-lab-experiments.md"><img alt="Application examples" src="https://img.shields.io/badge/examples-field_%2B_lab-173e2a?style=flat-square"></a>
 </p>
 
-# A small computer that can run an experiment, notice what changed, and investigate why
+# nora: Autonomous Scientific Research Orchestrator
 
-**nora** gives cameras, sensors, scientific models, and small edge computers a
-shared way to work. You describe what to observe and what a valid result looks
-like. Nora performs the measurements, keeps the images and numbers, looks for
-patterns while the instrument is idle, and contacts a person when a decision
-needs human knowledge.
+**Give an experiment a persistent research companion.** Nora connects
+instruments, observations, analysis tools, and human knowledge into a working
+research loop. It runs a measurement sequence, examines the resulting data,
+generates candidate questions, and investigates them while you are away.
+Measurements, findings, images, and follow-up experiments stay together.
 
-The result is more than remote monitoring. A Nora installation can:
+The aim is a laboratory that keeps learning between visits: a microscope that
+tracks a changing sample, an environmental station that studies its own
+history, or a fermentation monitor that compares successive batches. The
+same executor and research engine serve each application. **No Goidanich
+checkout, farming configuration, Supabase account, or Telegram bot is needed
+to run the core.**
 
-- keep an experiment running for hours, weeks, or a growing season without an
-  LLM supervising every sample;
-- discover that a signal shifted, saturated, disappeared, or began to precede
-  another observation;
-- connect a finding to the exact measurements and artifacts that produced it;
-- learn a new sensor or analysis method through tested, reusable skills;
-- ask one specific question through chat or Telegram, then incorporate the
-  confirmed answer into the next investigation; and
-- run on a 256 MB RISC-V board, a laptop, or a cloud VM.
+- **Execute experiments:** repeat measurements, capture artifacts, check each
+  step, retry failures, and record the outcome.
+- **Generate research questions:** discover numeric channels and candidate
+  relationships from journals and supported database tables, rather than
+  requiring a hand-written question for every pair of measurements.
+- **Investigate autonomously:** compare periods, examine changes, test time
+  lags, and widen eligible studies without asking permission to do more
+  computation.
+- **Build a memory of the experiment:** retain methods, samples, findings,
+  rejected leads, and confirmed observations for subsequent work.
+- **Extend the instrument:** let PicoClaw draft a skill, then validate and
+  promote it through the executor before unattended use.
+- **Communicate results:** an application adapter turns relevant evidence
+  into a concise explanation or a specific question through chat or Telegram.
+
+The executor is Go; the research engine uses standard-library Python. Run data
+studies on a laptop or server, or connect physical instruments on the 256 MB
+LicheeRV Nano reference board.
 
 [Start the guided tutorial](https://vbaulin.github.io/nora/) or
 [run the sixty-second data experiment](#try-the-research-engine-in-sixty-seconds).
@@ -38,9 +52,9 @@ The result is more than remote monitoring. A Nora installation can:
 |---|---|
 | **Experiment runner** | YAML experiments with ordered steps, time limits, retries, expected results, and local repetition. |
 | **Instrument skills** | Reusable camera, audio, I2C, ADC, GPIO, NPU, environmental sensing, and analysis capabilities. |
-| **Local research engine** | Bounded analyses that inspect journals for shifts, disagreements, gaps, saturation, lead-lag relationships, and failed assumptions. |
+| **Local research engine** | Automatic channel discovery, a persistent question queue, and bounded studies of shifts, disagreements, gaps, saturation, and lead-lag relationships. |
 | **Evidence notebook** | Timestamped measurements, images, task outcomes, model identity, and human corrections that remain connected to their source. |
-| **Proactive companion** | A sparse observe-investigate-ask loop for chat or Telegram. It can start a conversation from new evidence instead of waiting for a prompt. |
+| **Proactive companion** | Application-specific results and focused questions through chat or Telegram. Local computation continues without asking the user to approve every analysis. |
 | **Skill workshop** | Draft, validate, test, promote, and later recheck a newly learned hardware or software capability. |
 | **Web control surface** | PicoClaw pages for chat, models, runtime health, tasks, skills, journals, and rendered artifacts. |
 | **Application examples** | Microscope imaging, fermentation, machine health, environmental observation, dataset construction, and Vineyard Guard. |
@@ -62,15 +76,32 @@ Nora addresses four practical constraints.
 | **Connectivity and data ownership vary** | Measurements and raw media can remain on the instrument. Network services are optional additions rather than prerequisites for the local loop. |
 | **Generative explanations are not measurements** | Hardware work is executed by a deterministic runtime. Claims remain linked to current files, structured results, and explicit checks. |
 
-This design is useful in community laboratories, rural monitoring, teaching,
-small research groups, long-running field studies, and other settings where
-attention and connectivity are limited. It does not replace a scientist,
-technician, grower, or safety controller. It extends their reach by preparing
-better evidence and asking narrower questions.
+For a small laboratory, this means repeatable measurements beyond staffed
+hours. For a field study, it means continuity between visits and a record that
+survives a lost connection. For teaching, the experimental question, procedure,
+data, and conclusion can be examined together. These are practical ways to
+make scientific automation accessible to groups with limited equipment and
+specialist time.
 
 ## What Autonomy Looks Like
 
-Imagine a microscope recording crystal growth every ten minutes.
+The implemented research loop has six parts:
+
+1. **Observe.** A task or existing data source supplies timestamped measurements.
+2. **Discover.** The engine inventories channels and proposes studies from
+   their values, identities, and temporal structure.
+3. **Investigate.** A bounded cycle tests queued questions. Untested discoveries
+   receive a reserved slot alongside recurring checks.
+4. **Continue.** Eligible unresolved studies expand automatically. Finished
+   questions and refusals remain in memory, while new evidence can reopen work.
+5. **Explain.** The application selects findings with a concrete consequence
+   and gives them names, units, context, and an appropriate delivery channel.
+6. **Learn.** A confirmed observation or approved experiment supplies the next
+   evidence, and useful capabilities become reusable skills.
+
+Here is an **illustrative microscope workflow**, requiring a camera and a
+validated image-analysis skill. It shows how an application can connect the
+research engine to a new experiment:
 
 ```text
 09:00  A task captures an image and records focus, illumination, and edge speed.
@@ -84,9 +115,13 @@ Imagine a microscope recording crystal growth every ten minutes.
 17:35  Images, measurements, and the task outcome are available for review.
 ```
 
-No language model held the camera loop. No threshold crossing was silently
-turned into a scientific fact. The machine did the repetitive work; the person
-made the consequential choice.
+The executor handles the camera loop. The research engine handles the local
+comparisons. The person approves a changed physical experiment, not whether
+the software should examine data it already has.
+
+A new domain contributes its data sources, units, interpretation, and any specialist
+analysis it needs. Candidate relationships are tested associations; following
+them with controlled experiments is a separate, explicit step.
 
 <p align="center">
   <img src="assets/readme/research-loop.svg" width="100%" alt="Stored signals become locally tested questions, findings, and selective human decisions">
@@ -122,7 +157,7 @@ open("/tmp/nora-demo/monitors/light_probe.jsonl", "w").write(
 )
 PY
 
-printf '%s' '{"mode":"cycle","state_dir":"/tmp/nora-demo/state","journal_dirs":"/tmp/nora-demo/monitors"}' \
+printf '%s' '{"mode":"cycle","state_dir":"/tmp/nora-demo/state","journal_dirs":"/tmp/nora-demo/monitors","pack_dirs":[]}' \
   | ./skills/research_agent/run.sh
 ```
 
@@ -142,8 +177,17 @@ that pattern without a rule naming `lux`:
 }
 ```
 
-The temperature channel varies normally, so it produces no finding. Silence
-is a normal result when the evidence does not support an interruption.
+Read the stored results independently of any application or messaging service:
+
+```bash
+printf '%s' '{"mode":"findings","state_dir":"/tmp/nora-demo/state","pack_dirs":[]}' \
+  | ./skills/research_agent/run.sh
+```
+
+This command runs one bounded cycle. For unattended operation, use the
+[recurring research service](deploy/README.md#unattended-research), or activate
+the [bounded executor task](tasks/029_autonomous_research_cycle.yaml) in a
+board deployment. Installing a skill alone does not schedule it.
 
 ## Connect It to the Physical World
 
@@ -260,11 +304,13 @@ and confirmed observations. The board refreshes its evidence daily, sends one
 concise summary, attaches disease-specific plots when attention is needed, and
 asks the grower for information the models cannot observe.
 
-The same local records also support broader research questions: how nighttime
-humidity relates to disease signals, whether weather patterns precede changes
-in fruit measurements, which alerts agree with inspection, and when a missing
-measurement prevents a useful conclusion. Nearby boards can exchange selected
-model information while their raw field history remains under local control.
+The same local records support weather and fruit-measurement studies,
+field-operation history, and checks of disease-model assumptions. Relationship
+discovery uses observed channels; forecasts and simulated model outputs are
+kept separate from measured responses. Confirmed grower observations enter
+that history. The climate skill also
+provides seasonal statistics and matched recent-period comparisons. Nearby
+boards can exchange selected model information while retaining local records.
 
 Vineyard Guard is an application, not Nora's definition. The disease-model
 source and deployment data can remain in a separate repository while the
@@ -273,19 +319,24 @@ executor, research engine, and reusable hardware skills remain general.
 Read [the Vineyard Guard example](VINEYARD_GUARD.md) or the
 [application chapter](docs/proactive-agent/08-vineyard-guard.md).
 
-## What Nora Will Not Pretend to Know
+## From a Finding to the Next Experiment
 
-- A model forecast is not a confirmed physical event.
-- A sequence in time does not prove that one event caused the next.
-- A failed or partial experiment is not rewritten as success.
-- A web search result does not become an operating instruction.
-- A proposed operation is not recorded as completed.
-- A numerical sugar, harvest, disease, or quality estimate requires a model
-  that was validated for that field and measurement process.
+A useful result includes the measured change, the comparison that established
+it, and what to examine next. Nora stores the underlying method, sample count,
+time window, and source artifacts so a study can be repeated as evidence grows.
+Human observations and experimental outcomes become new inputs, rather than
+disappearing into chat history.
 
-These are ordinary scientific distinctions expressed in software. They let an
-autonomous system do more useful work without making stronger claims than its
-data support.
+The generic engine writes structured findings. PicoClaw supplies language and
+tool routing; an application adapter determines which results warrant a
+message and how to explain them. Vineyard Guard includes that farmer-facing
+adapter. A microscopy or laboratory installation supplies its own equivalent,
+using the same task, skill, and finding interfaces.
+
+Literature search is available through the proactive application skills.
+Retrieved sources remain attached to the local question. Automatic discovery
+in the core is performed by the installed analyses, not by treating a search
+snippet as an experimental result.
 
 ## Documentation
 
@@ -311,14 +362,14 @@ data support.
 | [`docs/`](docs) | Tutorials, applications, and deployment guides. |
 | [`scripts/`](scripts) | Provisioning, board synchronization, scheduling, and maintenance. |
 
-## Current Limits
+## Deployment Footprint
 
 The reference board has 256 MB RAM, with part of that memory reserved for the
 camera and NPU. Skills therefore use bounded processes and compact local
 journals. Hardware support depends on the board image and connected devices.
-Application-specific models still require application-specific validation and
-labelled outcomes. Nora provides the experimental machinery; it does not make
-every attached model scientifically valid.
+Choose a sampling interval and research budget appropriate to the instrument.
+Application models and physical procedures carry their own validation tests;
+the executor keeps those tests, versions, and outcomes with the experiment.
 
 The README visual system follows
 [beautify-github-readme](https://github.com/oil-oil/beautify-github-readme).

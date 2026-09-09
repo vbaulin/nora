@@ -648,15 +648,20 @@ def mode_research(args):
                 "subject": item.get("subject"),
                 "analysis": item.get("analysis"),
                 "verdict": item.get("verdict"),
+                **({"error": item["error"]} if item.get("error") else {}),
             }
             for item in payload.get("investigated") or []
         ],
         "reportable": len(payload.get("reportable") or []),
         "elapsed_seconds": payload.get("elapsed_seconds"),
+        "pack_errors": payload.get("pack_errors") or [],
+        "scan_deferred": bool(payload.get("scan_deferred")),
     }
-    print("Research cycle completed.")
+    studies = payload.get("investigated") or []
+    failed = bool(summary["pack_errors"]) or bool(studies and all(item.get("error") for item in studies))
+    print("Research cycle needs retry." if failed else "Research cycle completed.")
     print(json.dumps(summary, ensure_ascii=False))
-    return 0
+    return 1 if failed else 0
 
 
 def main():

@@ -1,0 +1,10 @@
+[Unit]
+Description=Investigate new evidence and queued questions every fifteen minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=15min
+Unit=nora-research.service
+
+[Install]
+WantedBy=timers.target

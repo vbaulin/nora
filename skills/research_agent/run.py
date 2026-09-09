@@ -87,7 +87,7 @@ def pack_directories(params):
     all it takes to register its analyses.
     """
     explicit = params.get("pack_dirs")
-    if explicit:
+    if explicit is not None:
         return as_list(explicit, ())
     skills_root = Path(_SKILL_DIR).parent
     candidates = [str(skills_root)]
@@ -159,7 +159,7 @@ def collect_scanners(packs):
 def budget_from(params):
     budget = dict(engine.DEFAULT_BUDGET)
     for key, caster in (
-        ("max_questions", int), ("max_seconds", float),
+        ("max_questions", int), ("max_seconds", float), ("max_scan_seconds", float),
         ("max_files", int), ("max_lines", int),
         ("min_interval_seconds", float),
     ):
@@ -233,12 +233,15 @@ def pack_questions(connection, packs, context):
 
 
 def evidence_paths(packs, context, limits):
-    """Every file a cycle would read, for the change check."""
+    """Evidence and analysis contracts whose changes invalidate a quiet cycle."""
     paths = [
         str(path) for path in
         analyses.journal_paths(context.get("journal_dirs"), int(limits.get("max_files") or 12))
     ]
+    paths.extend(str(Path(_SKILL_DIR) / name) for name in ("engine.py", "analyses.py"))
     for pack in packs:
+        if pack.get("path"):
+            paths.append(str(pack["path"]))
         declared = pack.get("evidence_paths")
         if callable(declared):
             try:
@@ -272,24 +275,30 @@ def mode_cycle(connection, params):
         )
     except (TypeError, ValueError):
         idle_recheck = float(engine.IDLE_RECHECK_SECONDS)
-    needed, reason = engine.cycle_needed(connection, signature, idle_recheck, context["now"])
-    if not needed:
-        return {
-            "status": "skipped",
-            "mode": "cycle",
-            "reason": reason,
-            "wrote": False,
-            "packs": [pack["name"] for pack in packs],
-        }
-    declared = builtin_questions(connection, context) + pack_questions(connection, packs, context)
+    declared = []
+
+    def declare_questions(connection, context, limits):
+        declared.extend(builtin_questions(connection, context))
+        declared.extend(pack_questions(connection, packs, context))
+        return []
+
     result = engine.cycle(
         connection, registry, context,
         budget=limits,
         scanners=collect_scanners(packs),
+        reconcile=declare_questions,
         journal_path=params.get("evidence_journal", DEFAULT_EVIDENCE_JOURNAL),
         signature=signature,
         idle_recheck_seconds=idle_recheck,
     )
+    if result.get("skipped"):
+        return {
+            "status": "skipped",
+            "mode": "cycle",
+            "reason": result["reason"],
+            "wrote": False,
+            "packs": [pack["name"] for pack in packs],
+        }
     return {
         "status": "success",
         "mode": "cycle",
@@ -305,6 +314,8 @@ def mode_cycle(connection, params):
         ],
         "reportable": [engine.compact_finding(item) for item in result["reportable"]],
         "autonomous_follow_ups": result.get("autonomous_follow_ups") or [],
+        "scanners_run": result["scanners_run"],
+        "scan_deferred": result["scan_deferred"],
         "elapsed_seconds": result["elapsed_seconds"],
         "safety": (
             "Findings are evidence about stored data. No action was taken and no "

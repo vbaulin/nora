@@ -21,8 +21,8 @@ and watches, and nothing about what the numbers mean.
 Three properties make this research rather than alerting:
 
 - The question exists before the answer, and is stored with its provenance.
-- The analysis reports what it *cannot* establish alongside what it can.
-- A conclusion that changes no decision is a result, and stays silent.
+- The method, sample window, and observations are retained with the conclusion.
+- A negative result remains available for review without becoming an alert.
 
 ## Where questions come from
 
@@ -84,27 +84,45 @@ generated from its observed clock coverage and retained as hour ranges. A
 surviving window may later be interpreted by a domain adapter, but the search
 does not begin with words such as night, humidity, disease, camera, or sensor.
 
-This means a newly connected instrument or a newly written model-output column
-enters the hypothesis space on the next evidence cycle without a source-code
-change. A channel that does not exist cannot become a speculative question.
+This lets a newly connected instrument enter discovery without a source-code
+change when it writes identifiable, timestamped observations. Forecasts and
+simulated outputs remain distinct from measured responses. Model diagnostics
+use their separate analyses; ambiguous tables can declare their time axis,
+entity keys, and evidence origin in the pack.
 
-### Why it does not find patterns in noise
+### Testing a Candidate Relationship
 
 A generator that proposes relationships will find them in randomness unless
 every guard pushes toward the negative:
 
-- the test runs on **first differences**, so two series that merely share a
-  seasonal trend cannot produce a result;
+- the test runs on **first differences** to reduce shared-trend effects;
 - the effect must **persist in both halves** of the record with the same sign;
 - significance is **corrected jointly for generated clock windows and lags**;
 - a floor of **30 overlapping days** and a minimum effect size;
 - a refuted pair **stays refuted** and is never proposed again.
 
-Measured: 0 false positives in 200 trials of independent noise, 100% detection
-of a moderate real lead. Pair discovery is budgeted at two new pairs per cycle.
+Synthetic tests exercise independent noise, known leads, missing dates, and
+observation/forecast separation. Pair discovery is budgeted at two new pairs
+per cycle. The stored method and sample window make each result inspectable.
 
 It reports **precedence, never causation**. The question it asks is whether the
 driver acts on the response, *or both follow something else*.
+
+### Keep Investigation Running
+
+Install the [recurring research service](../../deploy/README.md#unattended-research)
+on a general Linux host, or use the bounded executor task on a board. The
+research service does not depend on a vineyard application or messaging account.
+
+Queued studies run before expensive discovery scans. A reserved slot goes to
+an untested discovery, so recurring high-priority checks cannot consume every
+cycle. A file that has not changed can still contain unanswered questions:
+the engine continues that backlog before returning to quiet, no-write cycles.
+
+Use `research-agent mode=findings` to read conclusions and `mode=questions` to
+inspect what has actually run. Telegram delivery is a separate application
+step. The adapter interprets a relevant finding in the user's language; raw
+question counts and software diagnostics stay in the local record.
 
 ### Confirming is what starts a study
 

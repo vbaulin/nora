@@ -5,8 +5,8 @@
   # A sampling board is idle almost all the time. This task spends a few of
   # those seconds every quarter hour reading the journals the other tasks
   # wrote, raising questions from what changed, and answering the oldest ones.
-  # The engine sends nothing directly. Technical findings remain in evidence
-  # memory; an adapter exposes only a concrete decision requiring human input.
+  # The engine records findings; an application adapter interprets and delivers
+  # useful results or a concrete question requiring human input.
   steps:
     - id: research_cycle
       action: call_skill
@@ -19,8 +19,6 @@
         evidence_journal: /root/nano-os-agent/experiments.jsonl
         max_questions: 3
         max_seconds: 20
-      expect:
-        status: success
       timeout: 60
       on_fail: continue
       repeat:

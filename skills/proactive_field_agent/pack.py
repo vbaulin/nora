@@ -19,6 +19,7 @@ import json
 import os
 import re
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Mirrors black_rot.INFECTION_THRESHOLD and WETNESS_RH_THRESHOLD in Goidanich.
@@ -39,8 +40,8 @@ def state_dir(context):
     return str(incoming.get("state_dir") or DEFAULT_STATE_DIR)
 
 
-def configured_fields(repo):
-    """Read field ids and names without requiring a YAML parser on the board."""
+def configured_records(repo):
+    """Use the same parsed field records for discovery and coordinates."""
     path = Path(repo) / "agent_config.yaml"
     try:
         text = path.read_text(encoding="utf-8")
@@ -48,29 +49,13 @@ def configured_fields(repo):
         return []
     try:  # the test and desktop configurations are JSON-compatible
         parsed = json.loads(text)
-        fields = parsed.get("fields") or []
-        return [
-            {
-                "id": str(item["id"]),
-                "name": str(item.get("name") or item["id"]),
-                "variety": str(item.get("variety") or (item.get("metadata") or {}).get("variety") or ""),
-            }
-            for item in fields if isinstance(item, dict) and item.get("id")
-        ]
+        return parsed.get("fields") or []
     except ValueError:
         pass
     try:
         import yaml
         parsed = yaml.safe_load(text) or {}
-        fields = parsed.get("fields") or []
-        return [
-            {
-                "id": str(item["id"]),
-                "name": str(item.get("name") or item["id"]),
-                "variety": str(item.get("variety") or (item.get("metadata") or {}).get("variety") or ""),
-            }
-            for item in fields if isinstance(item, dict) and item.get("id")
-        ]
+        return parsed.get("fields") or []
     except Exception:
         pass
     fields = []
@@ -79,6 +64,17 @@ def configured_fields(repo):
         if identifier:
             fields.append({"id": identifier, "name": identifier})
     return fields
+
+
+def configured_fields(repo):
+    return [
+        {
+            "id": str(item["id"]),
+            "name": str(item.get("name") or item["id"]),
+            "variety": str(item.get("variety") or (item.get("metadata") or {}).get("variety") or ""),
+        }
+        for item in configured_records(repo) if isinstance(item, dict) and item.get("id")
+    ]
 
 
 def black_rot_source(repo, field_id, columns, label=None):
@@ -96,12 +92,8 @@ def black_rot_source(repo, field_id, columns, label=None):
 
 
 def field_coordinates(repo, field_id):
-    """Coordinates for one field, when the configuration is JSON-compatible."""
-    try:
-        parsed = json.loads((Path(repo) / "agent_config.yaml").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    for item in parsed.get("fields") or []:
+    """Coordinates from JSON or the YAML used by deployed boards."""
+    for item in configured_records(repo):
         if isinstance(item, dict) and str(item.get("id")) == field_id:
             coordinates = item.get("coordinates") or {}
             latitude = coordinates.get("latitude")
@@ -197,6 +189,14 @@ def declare_questions(context):
                     # The report dates its season rather than naming a year.
                     "period_key": "end",
                     "period_slice": 4,
+                    "current_period": str((context.get("now") or datetime.now(timezone.utc)).year),
+                    "match_period_start_key": "start",
+                    "require_coverage": True,
+                    "min_coverage_pct": 80,
+                    "coverage_key": (
+                        "coverage.precipitation_pct" if label == "rainfall"
+                        else "coverage.temperature_pct"
+                    ),
                     "min_interval_seconds": 7 * 24 * 3600,
                     "min_baseline": 3,
                     "open_question": (
@@ -251,6 +251,7 @@ def declare_questions(context):
             "analysis": "threshold_materiality",
             "priority": 60,
             "params": {
+                "min_interval_seconds": 6 * 3600,
                 "source": black_rot_source(repo, field_id, [
                     "infection_index", "potential_infection_index", "measured_wet_hours",
                 ]),

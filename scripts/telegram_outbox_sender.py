@@ -7,16 +7,22 @@ exactly the declared Telegram payload.
 
 import argparse
 import datetime as dt
+import errno
+import fcntl
 import json
 import mimetypes
 import os
 import re
+import socket
+import sqlite3
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from contextlib import contextmanager
+from pathlib import Path
 
 
 def split_recipient_values(value):
@@ -133,18 +139,164 @@ def call_telegram_json(token, method, payload, timeout=30):
 
 def load_payload(path):
     with open(path, "r", encoding="utf-8") as handle:
-        return json.load(handle)
+        payload = json.load(handle)
+    durable = (payload.get("delivery") or {}).get("durable_path")
+    if durable and os.path.abspath(durable) != os.path.abspath(path):
+        with open(durable, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    return payload
 
 
 def save_payload(path, payload):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2)
-    os.replace(tmp, path)
+    durable = (payload.get("delivery") or {}).get("durable_path")
+    destinations = [durable, str(path)] if durable else [str(path)]
+    for destination in dict.fromkeys(destinations):
+        os.makedirs(os.path.dirname(os.path.abspath(destination)), exist_ok=True)
+        tmp = destination + f".{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, destination)
+        directory = os.open(os.path.dirname(os.path.abspath(destination)), os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
+@contextmanager
+def delivery_lock(path):
+    payload = load_payload(path)
+    lock_path = (payload.get("delivery") or {}).get("durable_path") or str(path)
+    with open(lock_path + ".lock", "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def proposal_delivery_current(payload):
+    delivery = payload.get("delivery") or {}
+    if not delivery:
+        return True
+    database = Path(delivery["proposal_db"]).resolve().as_uri() + "?mode=rw"
+    with sqlite3.connect(database, uri=True) as connection:
+        row = connection.execute(
+            "SELECT status, outbox_path FROM proposals WHERE id=?",
+            (delivery["proposal_id"],),
+        ).fetchone()
+    return bool(row and row[0] == "pending" and row[1] == delivery["durable_path"])
+
+
+def reconcile_proposal_receipt(payload):
+    delivery = payload.get("delivery") or {}
+    if not delivery:
+        return
+    status = payload.get("status")
+    recipients = payload.get("recipient_chat_ids") or []
+    delivered = set(payload.get("delivered_chat_ids") or [])
+    complete = status == "sent" and bool(recipients) and set(recipients) <= delivered
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    database = Path(delivery["proposal_db"]).resolve().as_uri() + "?mode=rw"
+    with sqlite3.connect(database, uri=True) as connection:
+        connection.execute("PRAGMA synchronous=FULL")
+        if complete:
+            connection.execute(
+                "UPDATE proposals SET delivery_status='delivered', delivered_at=?, notified_at=?, "
+                "status=CASE WHEN requires_confirmation=1 THEN 'notified' ELSE 'completed' END, "
+                "updated_at=? WHERE id=? AND outbox_path=? AND status='pending'",
+                (now, now, now, delivery["proposal_id"], delivery["durable_path"]),
+            )
+        elif status != "sent":
+            connection.execute(
+                "UPDATE proposals SET delivery_status=?, updated_at=? "
+                "WHERE id=? AND outbox_path=? AND status='pending' AND delivery_status<>?",
+                (status, now, delivery["proposal_id"], delivery["durable_path"], status),
+            )
+
+
+def delivery_due(payload):
+    return float(payload.get("next_attempt_at") or 0) <= time.time()
+
+
+def failed_before_send(error):
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    return isinstance(reason, (socket.gaierror, ConnectionRefusedError)) or (
+        isinstance(reason, OSError)
+        and reason.errno in {errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH}
+    )
+
+
+def delivery_retry_status(payload):
+    parts_by_chat = payload.get("telegram_parts_by_chat") or {}
+    held = {"inflight", "uncertain", "permanent_error"}
+    recipients = set(payload.get("recipient_chat_ids") or [])
+    outstanding = recipients - set(payload.get("delivered_chat_ids") or [])
+    retryable = not recipients or any(
+        not held.intersection(part.get("status") for part in parts_by_chat.get(chat, {}).values())
+        for chat in outstanding
+    )
+    states = {part.get("status") for parts in parts_by_chat.values() for part in parts.values()}
+    if not retryable or payload.get("send_attempts", 0) >= 8:
+        if states & {"inflight", "uncertain"}:
+            return "delivery_uncertain"
+        if "permanent_error" in states or payload.get("send_attempts", 0) >= 8:
+            return "delivery_failed"
+    return "pending"
+
+
+def delivery_part(path, token, chat_id, part, method, fields, files, timeout):
+    payload = load_payload(path)
+    if not payload.get("delivery"):
+        return call_telegram(token, method, fields, files, timeout=timeout)
+    receipts = payload.setdefault("telegram_parts_by_chat", {}).setdefault(str(chat_id), {})
+    previous = receipts.get(part) or {}
+    if previous.get("status") == "acknowledged":
+        return previous["result"]
+    if previous.get("status") in {"inflight", "uncertain", "permanent_error"}:
+        raise RuntimeError("delivery part requires review; it will not be resent automatically")
+    if not proposal_delivery_current(payload):
+        raise RuntimeError("proposal is no longer pending")
+    receipts[part] = {"status": "inflight", "method": method}
+    save_payload(path, payload)
+    try:
+        result = call_telegram(token, method, fields, files, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        # An explicit Telegram rejection is distinguishable from a lost reply.
+        try:
+            result = json.loads(exc.read().decode("utf-8"))
+        except (ValueError, OSError):
+            result = {}
+        if result.get("ok") is not False or exc.code >= 500:
+            receipts[part]["status"] = "uncertain"
+            save_payload(path, payload)
+            raise
+    except Exception as exc:
+        receipts[part]["status"] = "not_sent" if failed_before_send(exc) else "uncertain"
+        save_payload(path, payload)
+        raise
+    if result.get("ok") is True:
+        receipts[part] = {"status": "acknowledged", "method": method, "result": result}
+        save_payload(path, payload)
+        return result
+    code = int(result.get("error_code") or 0)
+    receipts[part] = {
+        "status": "rejected" if code == 429 else "permanent_error",
+        "method": method, "result": result,
+    }
+    if code == 429:
+        retry_after = max(300, int((result.get("parameters") or {}).get("retry_after") or 0))
+        payload["next_attempt_at"] = time.time() + retry_after
+    save_payload(path, payload)
+    raise RuntimeError(f"Telegram rejected delivery part (code {code})")
 
 
 def send_payload(path, token, chat_id, dry_run=False, timeout=90, save_status=True):
     payload = load_payload(path)
+    if payload.get("delivery") and save_status and not dry_run:
+        return send_payload_to_recipients(path, token, [chat_id], timeout=timeout)
     telegram = payload.get("telegram") or {}
     method = telegram.get("method") or ("sendPhoto" if payload.get("photo_path") else "sendMessage")
     caption = telegram.get("caption") or payload.get("message") or ""
@@ -185,7 +337,7 @@ def send_payload(path, token, chat_id, dry_run=False, timeout=90, save_status=Tr
         if dry_run:
             result = {"ok": True, "dry_run": True, "method": "sendMediaGroup", "media_count": len(group)}
         else:
-            result = call_telegram(token, "sendMediaGroup", fields, files, timeout=timeout)
+            result = delivery_part(path, token, chat_id, "media", "sendMediaGroup", fields, files, timeout)
         results.append(result)
         if text_after_photo:
             fields = {"chat_id": chat_id, "text": text_after_photo}
@@ -194,7 +346,7 @@ def send_payload(path, token, chat_id, dry_run=False, timeout=90, save_status=Tr
             if dry_run:
                 followup = {"ok": True, "dry_run": True, "method": "sendMessage", "text_after_photo": True}
             else:
-                followup = call_telegram(token, "sendMessage", fields, timeout=timeout)
+                followup = delivery_part(path, token, chat_id, "text", "sendMessage", fields, None, timeout)
             results.append(followup)
     elif method == "sendPhoto":
         if not photo:
@@ -207,7 +359,7 @@ def send_payload(path, token, chat_id, dry_run=False, timeout=90, save_status=Tr
         if dry_run:
             result = {"ok": True, "dry_run": True, "method": "sendPhoto", "photo": photo}
         else:
-            result = call_telegram(token, "sendPhoto", fields, {"photo": photo}, timeout=timeout)
+            result = delivery_part(path, token, chat_id, "media", "sendPhoto", fields, {"photo": photo}, timeout)
         results.append(result)
         if text_after_photo and text_after_photo != caption:
             fields = {"chat_id": chat_id, "text": text_after_photo}
@@ -216,7 +368,7 @@ def send_payload(path, token, chat_id, dry_run=False, timeout=90, save_status=Tr
             if dry_run:
                 followup = {"ok": True, "dry_run": True, "method": "sendMessage", "text_after_photo": True}
             else:
-                followup = call_telegram(token, "sendMessage", fields, timeout=timeout)
+                followup = delivery_part(path, token, chat_id, "text", "sendMessage", fields, None, timeout)
             results.append(followup)
     else:
         text = telegram.get("text") or payload.get("message") or caption
@@ -226,10 +378,11 @@ def send_payload(path, token, chat_id, dry_run=False, timeout=90, save_status=Tr
         if dry_run:
             result = {"ok": True, "dry_run": True, "method": "sendMessage"}
         else:
-            result = call_telegram(token, "sendMessage", fields, timeout=timeout)
+            result = delivery_part(path, token, chat_id, "text", "sendMessage", fields, None, timeout)
         results.append(result)
 
     if not dry_run and save_status:
+        payload = load_payload(path)
         payload["status"] = "sent" if all(result.get("ok") for result in results) else "error"
         payload["telegram_result"] = results[0] if len(results) == 1 else results
         save_payload(path, payload)
@@ -239,22 +392,58 @@ def send_payload(path, token, chat_id, dry_run=False, timeout=90, save_status=Tr
 
 
 def send_payload_to_recipients(path, token, recipients, dry_run=False, timeout=90):
+    if dry_run:
+        return _send_payload_to_recipients(path, token, recipients, True, timeout)
+    with delivery_lock(path):
+        payload = load_payload(path)
+        if payload.get("status") == "sent":
+            reconcile_proposal_receipt(payload)
+            return payload
+        if payload.get("status") != "pending" or not delivery_due(payload):
+            return payload
+        if payload.get("delivery"):
+            if not proposal_delivery_current(payload):
+                payload["status"] = "cancelled"
+            elif time.time() >= float(payload["delivery"]["expires_at"]):
+                payload["status"] = "expired"
+            if payload["status"] != "pending":
+                save_payload(path, payload)
+                reconcile_proposal_receipt(payload)
+                return payload
+        try:
+            result = _send_payload_to_recipients(path, token, recipients, False, timeout)
+        except Exception as exc:
+            record_send_error(path, None, exc)
+            raise
+        reconcile_proposal_receipt(result)
+        return result
+
+
+def _send_payload_to_recipients(path, token, recipients, dry_run=False, timeout=90):
     payload = load_payload(path)
+    if payload.get("delivery"):
+        if not payload.get("recipient_chat_ids"):
+            if not recipients:
+                raise RuntimeError("no Telegram recipients configured")
+            payload["recipient_chat_ids"] = list(dict.fromkeys(str(item) for item in recipients))
+            if not dry_run:
+                save_payload(path, payload)
+        recipients = payload["recipient_chat_ids"]
     delivered = {str(value) for value in payload.get("delivered_chat_ids") or []}
     delivery_results = list(payload.get("telegram_results_by_chat") or [])
     attempted = []
+    failures = []
     for chat_id in recipients:
         chat_id = str(chat_id)
         if chat_id in delivered:
             continue
-        result_payload = send_payload(
-            path,
-            token,
-            chat_id,
-            dry_run=dry_run,
-            timeout=timeout,
-            save_status=False,
-        )
+        try:
+            result_payload = send_payload(
+                path, token, chat_id, dry_run=dry_run, timeout=timeout, save_status=False,
+            )
+        except Exception as exc:
+            failures.append(str(exc))
+            continue
         attempted.append(chat_id)
         if dry_run:
             continue
@@ -263,7 +452,8 @@ def send_payload_to_recipients(path, token, recipients, dry_run=False, timeout=9
         if not telegram_results or not all(
             isinstance(result, dict) and result.get("ok") is True for result in telegram_results
         ):
-            raise RuntimeError(f"Telegram rejected scheduled delivery to chat {chat_id}")
+            failures.append(f"Telegram rejected scheduled delivery to chat {chat_id}")
+            continue
         delivered.add(chat_id)
         delivery_results.append({"chat_id": chat_id, "result": telegram_result})
         payload = load_payload(path)
@@ -271,6 +461,8 @@ def send_payload_to_recipients(path, token, recipients, dry_run=False, timeout=9
         payload["delivered_chat_ids"] = sorted(delivered)
         payload["telegram_results_by_chat"] = delivery_results
         save_payload(path, payload)
+    if failures:
+        raise RuntimeError("; ".join(failures))
     if dry_run:
         payload["dry_run_recipients"] = attempted
         return payload
@@ -284,12 +476,21 @@ def send_payload_to_recipients(path, token, recipients, dry_run=False, timeout=9
 
 
 def record_send_error(path, payload, error):
-    payload = dict(payload or load_payload(path))
+    # Reload: the caller's snapshot predates acknowledgements from earlier chats.
+    payload = load_payload(path)
+    if payload.get("status") == "sent":
+        return
     payload["status"] = "pending"
     payload["send_attempts"] = int(payload.get("send_attempts") or 0) + 1
     payload["last_error"] = str(error)
     payload["last_attempt_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    payload["next_attempt_at"] = max(
+        float(payload.get("next_attempt_at") or 0),
+        time.time() + min(21600, 300 * 2 ** min(payload["send_attempts"] - 1, 7)),
+    )
+    payload["status"] = delivery_retry_status(payload)
     save_payload(path, payload)
+    reconcile_proposal_receipt(payload)
 
 
 def payload_created_timestamp(path, payload):
@@ -336,11 +537,11 @@ def iter_pending(outbox):
             payload = load_payload(path)
         except Exception:
             continue
-        if payload.get("status") == "pending":
+        if payload.get("status") == "pending" and delivery_due(payload):
             yield path
 
 
-def pending_payloads(outbox):
+def pending_payloads(outbox, due_only=False):
     rows = []
     for name in sorted(
         (name for name in os.listdir(outbox) if name.endswith(".json")),
@@ -352,7 +553,7 @@ def pending_payloads(outbox):
             payload = load_payload(path)
         except Exception:
             continue
-        if payload.get("status") == "pending":
+        if payload.get("status") == "pending" and (not due_only or delivery_due(payload)):
             rows.append((path, payload))
     return rows
 
@@ -366,13 +567,18 @@ def delivery_group_of(payload):
 
 
 def mark_skipped_by_gateway(path, payload, reason):
-    payload["status"] = "skipped_by_gateway"
-    payload["gateway_reason"] = reason
-    save_payload(path, payload)
+    with delivery_lock(path):
+        payload = load_payload(path)
+        if payload.get("status") != "pending":
+            return
+        payload["status"] = "expired" if payload.get("delivery") else "skipped_by_gateway"
+        payload["gateway_reason"] = reason
+        save_payload(path, payload)
+        reconcile_proposal_receipt(payload)
 
 
 def select_gateway_batch(outbox):
-    pending = pending_payloads(outbox)
+    pending = pending_payloads(outbox, due_only=True)
     if not pending:
         return [], []
     grouped = [(path, payload) for path, payload in pending if delivery_group_of(payload)]
@@ -488,22 +694,22 @@ def main():
                 skipped.append({"path": path, "reason": reason})
         for path, _payload in selected:
             try:
-                sent.append(send_payload_to_recipients(
+                result = send_payload_to_recipients(
                     path, args.token, recipients, args.dry_run, timeout=args.timeout
-                ))
+                )
+                if args.dry_run or result.get("status") == "sent":
+                    sent.append(result)
             except Exception as exc:
-                if not args.dry_run:
-                    record_send_error(path, _payload, exc)
                 errors.append({"path": path, "error": str(exc)})
     else:
         for path in iter_pending(args.outbox):
             try:
-                sent.append(send_payload_to_recipients(
+                result = send_payload_to_recipients(
                     path, args.token, recipients, args.dry_run, timeout=args.timeout
-                ))
+                )
+                if args.dry_run or result.get("status") == "sent":
+                    sent.append(result)
             except Exception as exc:
-                if not args.dry_run:
-                    record_send_error(path, None, exc)
                 errors.append({"path": path, "error": str(exc)})
     print(json.dumps({
         "ok": not errors,

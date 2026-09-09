@@ -109,8 +109,10 @@ signals and human feedback
 
 ## Modes
 
-- `cycle`: one budgeted idle cycle. Scan for new questions, investigate the
-  oldest few, journal the findings. This is the mode a schedule should call.
+- `cycle`: one budgeted idle cycle. Investigate due questions before costly
+  discovery scans and journal the findings. Reserve an exploratory slot for
+  an untested signal. This is the mode a schedule should call; an unchanged
+  source does not postpone questions that have never been tested.
 - `scan`: raise questions from journals and feedback without investigating.
 - `catalog`: list inferred channel metadata, entity partitions and adaptive
   clock-window eligibility without returning measurement values.
@@ -130,12 +132,12 @@ signals and human feedback
 
 ## Verdicts
 
-| Verdict | Meaning | Human-action queue | Result bulletin |
+| Verdict | Meaning | Human-action queue | Stored result |
 | --- | --- | --- | --- |
-| `material_unresolved` | Real, decision-relevant, and not answerable from local evidence | Yes, after autonomous deepening | Only when the remaining step is local computation |
-| `not_material` | Real, but it changed no decision | No | May be summarized once as a negative result |
-| `resolved_local` | Already answered by evidence the board holds | No | May be summarized once |
-| `insufficient_data` | The analysis could not conclude | No | May be counted as an explicit data limitation |
+| `material_unresolved` | A tested candidate with an unresolved interpretation | Only with a concrete human contribution, after local deepening | Method, evidence, and next options |
+| `not_material` | The candidate did not meet the analysis criteria | No | Negative result for later review |
+| `resolved_local` | Answered by evidence the board holds | No | Local conclusion and its evidence |
+| `insufficient_data` | The analysis could not conclude | No | Missing inputs and coverage |
 
 An analysis that cannot run is an internal gap. It is never converted into a
 request for hardware, budget, or attention.
@@ -149,8 +151,9 @@ priority. The narrow conclusion and the wide one are stored separately, so a
 pattern that only appears at one scale stays visible as such.
 
 An adapter must remove `deeper_analysis` from farmer-facing choices. If no other
-option remains, it sends no question. The completed result may enter the next
-informational bulletin. A person is asked to act only when the wider analysis
+option remains, it sends no question. An application may render a completed
+study when it has a concrete domain consequence, not a technical queue summary.
+A person is asked to act only when the wider analysis
 leaves a concrete observation or decision that cannot be supplied by the board.
 
 ## From understanding to anticipation
@@ -258,8 +261,7 @@ test it without a pack naming that relationship.
 That is also where an autonomous researcher starts finding patterns in noise,
 so every guard exists to make a negative result the easy outcome:
 
-- the test runs on **first differences**, so two series that merely share a
-  seasonal trend cannot produce a result;
+- the test uses **first differences** to reduce effects from shared trends;
 - the effect must **persist in both halves** of the record with the same sign;
 - the significance level is **corrected jointly for inferred clock windows and
   lags**, so trying more views of the record does not buy a result;
@@ -267,10 +269,16 @@ so every guard exists to make a negative result the easy outcome:
 - a pair answered `not_material` **stays answered**, so a refuted relationship
   is never re-proposed.
 
-Measured on synthetic series: 0 false positives in 200 trials of independent
-noise, and 100% detection of a moderate real lead. It reports **precedence,
-never causation** — a driver that leads a response may share a cause with it or
-proxy for it, and the finding says so.
+The tests include independent noise, known leads, irregular sampling, and
+forecast/observation separation. A tested association is a candidate for a
+subsequent study, not proof of causation. Inspect its sample window and method
+with `mode=findings` before choosing the next experiment.
+
+For a deployment without application packs, pass `pack_dirs: []`. Run a cycle
+from the executor or the `deploy/nora-research.timer` service for recurring
+research. Installing this skill or starting the executor alone does not
+activate the template task. Local findings are available through `findings`;
+an application adapter supplies human interpretation and delivery.
 
 Pair discovery is budgeted with `max_new_pairs` (default two per cycle). A pack
 normally exposes a database without declaring variables:

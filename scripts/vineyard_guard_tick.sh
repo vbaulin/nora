@@ -10,13 +10,13 @@ export USER=root
 export PICOCLAW_HOME=/root/.picoclaw
 export TZ='CET-1CEST,M3.5.0,M10.5.0/3'
 
-BASE=/root/.picoclaw/workspace
+BASE=${PICOCLAW_WORKSPACE:-/root/.picoclaw/workspace}
 SCRIPT="$BASE/scripts/vineyard_guard_cron.py"
 STATE_DIR="$BASE/goidanich/results"
-LOG=/tmp/vineyard_guard_cron.log
+LOG=${VINEYARD_CRON_LOG:-/tmp/vineyard_guard_cron.log}
 SENDER="$BASE/scripts/telegram_outbox_sender.py"
-TELEGRAM_ENV=/root/.picoclaw/telegram.env
-OUTBOX=/tmp/picoclaw_outbox
+TELEGRAM_ENV=${TELEGRAM_ENV_FILE:-/root/.picoclaw/telegram.env}
+OUTBOX=${PICOCLAW_OUTBOX_DIR:-/tmp/picoclaw_outbox}
 
 mkdir -p "$STATE_DIR"
 
@@ -30,6 +30,23 @@ local_minute="${local_minute#0}"
 [ -n "$local_minute" ] || local_minute=0
 local_minute_of_day=$((local_hour * 60 + local_minute))
 
+lock_is_live() {
+    lock="$1"
+    [ -d "$lock" ] || return 1
+    owner="$(cat "$lock/pid" 2>/dev/null || true)"
+    case "$owner" in
+        ''|*[!0-9]*)
+            # mkdir precedes writing the PID. Give that owner time to publish
+            # it; an ownerless lock left by a crash expires after one minute.
+            modified="$(stat -c %Y "$lock" 2>/dev/null || stat -f %m "$lock" 2>/dev/null || echo 0)"
+            case "$modified" in ''|*[!0-9]*) return 0 ;; esac
+            age=$(( $(date +%s) - modified ))
+            [ "$age" -ge 0 ] && [ "$age" -lt 60 ]
+            ;;
+        *) kill -0 "$owner" 2>/dev/null ;;
+    esac
+}
+
 acquire_lock() {
     lock="$1"
     if mkdir "$lock" 2>/dev/null; then
@@ -39,11 +56,7 @@ acquire_lock() {
 
     # Recover only locks whose owner no longer exists. This handles a prior
     # interrupted tick without allowing two live schedulers into one task.
-    owner="$(cat "$lock/pid" 2>/dev/null || true)"
-    case "$owner" in
-        ''|*[!0-9]*) owner=0 ;;
-    esac
-    if [ "$owner" -gt 0 ] && kill -0 "$owner" 2>/dev/null; then
+    if lock_is_live "$lock"; then
         return 1
     fi
     rm -f "$lock/pid"
@@ -101,7 +114,7 @@ retry_due() {
         ''|*[!0-9]*) return 0 ;;
     esac
     now="$(date +%s)"
-    [ "$((now - last))" -ge "$interval" ]
+    [ "$now" -lt "$last" ] || [ "$((now - last))" -ge "$interval" ]
 }
 
 # Duties above happen once a day at a fixed time. run_interval is for work that
@@ -119,13 +132,15 @@ run_interval() {
         case "$last" in
             ''|*[!0-9]*) last=0 ;;
         esac
-        if [ "$((now - last))" -lt "$interval" ]; then
+        if [ "$now" -ge "$last" ] && [ "$((now - last))" -lt "$interval" ]; then
             return 0
         fi
     fi
+    retry_due "$task" 300 || return 0
     if ! acquire_lock "$lock"; then
         return 0
     fi
+    date +%s > "$STATE_DIR/.cron_${task}.attempt"
     {
         echo "=== $(date -Iseconds) ${task} start ==="
         if "$@"; then
@@ -144,11 +159,12 @@ run_interval() {
 
 task_locked() {
     task="$1"
-    [ -d "$STATE_DIR/.cron_${task}.lock" ]
+    # A dead owner's directory must reach acquire_lock so it can be recovered.
+    lock_is_live "$STATE_DIR/.cron_${task}.lock"
 }
 
 daily_pipeline_locked() {
-    for task in refresh alert proactive proactive_evening; do
+    for task in refresh alert proactive proactive_evening research; do
         if task_locked "$task"; then
             return 0
         fi
@@ -170,8 +186,18 @@ send_pending() {
     . "$TELEGRAM_ENV"
     export TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID TELEGRAM_CHAT_IDS
     export PICOCLAW_CONFIG PICOCLAW_TELEGRAM_INCLUDE_ALLOW_FROM
-    "$SENDER" --once >> "$LOG" 2>&1 || true
+    "$SENDER" --once --outbox "$OUTBOX" >> "$LOG" 2>&1 || true
 }
+
+# Serialize ticks, including delivery, while allowing the next invocation to
+# recover after an interrupted process. Per-duty locks retain compatibility
+# with a tick that was already running when this version was installed.
+TICK_LOCK="$STATE_DIR/.cron_tick.lock"
+if ! acquire_lock "$TICK_LOCK"; then
+    exit 0
+fi
+trap 'release_lock "$TICK_LOCK"' 0
+tick_status=0
 
 # Each duty remains eligible after its nominal start time. The daily stamps
 # make this idempotent, while retry markers prevent a persistent fault from
@@ -183,36 +209,36 @@ if daily_pipeline_locked; then
 elif [ "$local_minute_of_day" -ge 475 ] && [ "$local_minute_of_day" -lt 480 ] \
         && ! done_stamp supabase && retry_due supabase 900; then
     daily_task_ran=1
-    run_once supabase "$SCRIPT" supabase
+    run_once supabase "$SCRIPT" supabase || tick_status=$?
 elif [ "$local_minute_of_day" -ge 480 ] \
         && ! done_stamp refresh && ! task_locked supabase \
         && retry_due refresh 900; then
     daily_task_ran=1
-    run_once refresh "$SCRIPT" refresh
+    run_once refresh "$SCRIPT" refresh || tick_status=$?
 elif [ "$local_minute_of_day" -ge 495 ] \
         && done_stamp refresh && ! task_locked refresh \
         && ! done_stamp alert && retry_due alert 300; then
     daily_task_ran=1
-    run_once alert "$SCRIPT" alert
+    run_once alert "$SCRIPT" alert || tick_status=$?
 elif [ "$local_minute_of_day" -ge 515 ] \
         && done_stamp alert && ! task_locked alert \
         && ! done_stamp proactive && retry_due proactive 900; then
     daily_task_ran=1
-    run_once proactive "$SCRIPT" proactive --research
+    run_once proactive "$SCRIPT" proactive --research || tick_status=$?
 elif [ "$local_minute_of_day" -ge 475 ] \
         && ! done_stamp supabase && retry_due supabase 900; then
     daily_task_ran=1
-    run_once supabase "$SCRIPT" supabase
+    run_once supabase "$SCRIPT" supabase || tick_status=$?
 elif task_locked supabase; then
     daily_task_ran=1
 elif [ "$local_minute_of_day" -ge 1020 ] \
         && ! done_stamp proactive_evening && retry_due proactive_evening 900; then
     daily_task_ran=1
-    run_once proactive_evening "$SCRIPT" proactive
+    run_once proactive_evening "$SCRIPT" proactive || tick_status=$?
 fi
 
 # The scheduled duties occupy about an hour of the day. The rest of it is spent
-# researching evidence the board already holds: one budgeted cycle per hour,
+# researching evidence the board already holds: one budgeted cycle per 15 minutes,
 # never inside a duty window, and never sending anything itself.
 if [ "$daily_task_ran" -eq 0 ]; then
     case "$local_hm" in
@@ -220,11 +246,11 @@ if [ "$daily_task_ran" -eq 0 ]; then
             :
             ;;
         *)
-            run_interval research 3600 "$SCRIPT" research
+            run_interval research 900 "$SCRIPT" research || tick_status=$?
             ;;
     esac
 fi
 
 send_pending
 
-exit 0
+exit "$tick_status"

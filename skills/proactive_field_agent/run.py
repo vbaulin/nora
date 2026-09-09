@@ -10,6 +10,7 @@ import datetime as dt
 import hashlib
 import html
 import ipaddress
+import importlib.util
 import json
 import os
 import re
@@ -37,7 +38,7 @@ import investigations  # noqa: E402  (requires the sys.path bootstrap above)
 
 DEFAULT_REPO = "/root/.picoclaw/workspace/goidanich"
 DEFAULT_STATE_DIR = "/root/.picoclaw/workspace/proactive_field"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DEFAULT_NOTIFICATION_THRESHOLD = 70
 # A material research finding is already filtered by the research engine and
 # the adapter. Once it becomes a farmer-facing proposal, placing it below the
@@ -299,6 +300,20 @@ def connect_db(state_dir):
         """
     )
     investigations.ensure_tables(connection)
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(proposals)")}
+    for name, definition in {
+        "queued_at": "TEXT", "delivered_at": "TEXT", "outbox_path": "TEXT",
+        "delivery_status": "TEXT NOT NULL DEFAULT ''",
+        "delivery_generation": "INTEGER NOT NULL DEFAULT 0",
+    }.items():
+        if name not in columns:
+            connection.execute(f"ALTER TABLE proposals ADD COLUMN {name} {definition}")
+    # Old notified_at meant enqueue, not receipt. Do not invent a receipt or
+    # resend historical proposals whose delivery can no longer be established.
+    connection.execute(
+        "UPDATE proposals SET delivery_status='legacy_unverified' "
+        "WHERE notified_at IS NOT NULL AND delivery_status=''",
+    )
     # Schema v4 repairs proposals created by the earlier priority mismatch.
     # The update is idempotent and deliberately limited to unsent research
     # findings; declined, completed, or already-delivered records are untouched.
@@ -1712,7 +1727,9 @@ def investigation_candidates(connection, profile, records):
 
 
 RESEARCH_KIND_PREFIX = "research:"
-AUTONOMOUS_RESEARCH_OPTIONS = frozenset({"deeper_analysis"})
+AUTONOMOUS_RESEARCH_OPTIONS = frozenset({
+    "deeper_analysis", "forecast_from_relationship",
+})
 
 
 def farmer_actionable_research_options(options):
@@ -1746,7 +1763,8 @@ def deliverable_finding(finding):
     return str(finding.get("analysis") or "") not in ADAPTER_COVERED_ANALYSES
 
 
-def research_findings(params, limit=5):
+def research_findings(params, limit=5, *, field_id=None, include_board_wide=True,
+                      excluded_evidence=(), excluded_analyses=()):
     """Open findings the general engine wants a person to see.
 
     Subjects the vineyard adapter already covers are left out: the pack asks
@@ -1758,26 +1776,57 @@ def research_findings(params, limit=5):
         or os.environ.get("NORA_STATE_DIR")
         or "/root/.picoclaw/workspace/research"
     )
-    if not Path(state_dir, "research.db").exists():
+    database = Path(state_dir, "research.db")
+    if not database.exists() or limit <= 0:
         return []
     try:
         import engine as research_engine
     except ImportError:
         return []
     try:
-        connection = research_engine.connect(state_dir)
+        connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+        connection.row_factory = sqlite3.Row
         try:
-            findings = [
-                item for item in research_engine.list_findings(
-                    connection, verdict=research_engine.VERDICT_MATERIAL, limit=limit * 4,
-                )
-                if item.get("status") == "open" and deliverable_finding(item)
-            ]
+            clauses = ["status='open'", "verdict=?"]
+            values = [research_engine.VERDICT_MATERIAL]
+            if field_id is not None:
+                subject_clause = "subject=?"
+                if include_board_wide:
+                    subject_clause = "(" + subject_clause + " OR substr(subject,1,9)!='vineyard:')"
+                clauses.append(subject_clause)
+                values.append(research_subject(field_id))
+            represented = set(excluded_evidence)
+            excluded_kinds = set(excluded_analyses)
+            findings = []
+            # Stream until the eligible batch is full. A SQL limit before these
+            # gates lets covered, computation-only or already-proposed rows
+            # permanently hide the rest of the delivery queue.
+            rows = connection.execute(
+                "SELECT * FROM findings WHERE " + " AND ".join(clauses)
+                + " ORDER BY updated_at DESC, id DESC", values,
+            )
+            for row in rows:
+                if row["analysis"] in excluded_kinds:
+                    continue
+                try:
+                    item = research_engine.finding_dict(row)
+                except (TypeError, ValueError):
+                    continue
+                if not deliverable_finding(item):
+                    continue
+                options = farmer_actionable_research_options(item.get("options"))
+                if not options:
+                    continue
+                if digest(research_proposal_evidence(item, options)) in represented:
+                    continue
+                findings.append(item)
+                if len(findings) >= limit:
+                    break
         finally:
             connection.close()
     except Exception:
         return []
-    return findings[:limit]
+    return findings
 
 
 def display_measurement(value, digits=1):
@@ -2257,13 +2306,47 @@ def field_condition_result_candidate(connection, profiles, params):
     }
 
 
+def research_proposal_evidence(finding, options):
+    return [{
+        "research_finding_id": finding.get("id"),
+        "subject": finding.get("subject"),
+        "analysis": finding.get("analysis"),
+        "verdict": finding.get("verdict"),
+        "method": finding.get("method"),
+        "sample_size": finding.get("sample_size"),
+        "options": [option.get("id") for option in options],
+        "option_costs": sorted({option.get("cost") for option in options if option.get("cost")}),
+        "limitations": finding.get("limitations") or [],
+    }]
+
+
 def research_candidates(connection, profile, params, include_board_wide=False):
     """Turn engine findings into one confirmable message each."""
     language = profile["language"]
     name = profile["name"]
     field_subject = research_subject(profile["field_id"])
     candidates = []
-    for finding in research_findings(params):
+    represented = set()
+    blocked_analyses = set()
+    checked_kinds = set()
+    for row in connection.execute(
+        "SELECT kind, evidence_json FROM proposals WHERE field_id=? AND kind LIKE 'research:%'",
+        (profile["field_id"],),
+    ):
+        if row["kind"] not in checked_kinds:
+            if cooldown_exists(connection, profile["field_id"], row["kind"]):
+                blocked_analyses.add(row["kind"][len(RESEARCH_KIND_PREFIX):])
+            checked_kinds.add(row["kind"])
+        try:
+            evidence = json.loads(row["evidence_json"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(evidence, list):
+            represented.add(digest(evidence))
+    for finding in research_findings(
+        params, field_id=profile["field_id"], include_board_wide=include_board_wide,
+        excluded_evidence=represented, excluded_analyses=blocked_analyses,
+    ):
         subject = str(finding.get("subject") or "")
         if subject.startswith("vineyard:"):
             if subject != field_subject:
@@ -2289,19 +2372,7 @@ def research_candidates(connection, profile, params, include_board_wide=False):
                 "The research engine found a pattern in the board's own record that it "
                 "could not settle from local evidence."
             ),
-            "evidence": [{
-                "research_finding_id": finding.get("id"),
-                "subject": finding.get("subject"),
-                "analysis": finding.get("analysis"),
-                "verdict": finding.get("verdict"),
-                "method": finding.get("method"),
-                "sample_size": finding.get("sample_size"),
-                "options": [option.get("id") for option in options],
-                "option_costs": sorted({
-                    option.get("cost") for option in options if option.get("cost")
-                }),
-                "limitations": finding.get("limitations") or [],
-            }],
+            "evidence": research_proposal_evidence(finding, options),
             "confidence": float(finding.get("confidence") or 0.5),
             "requires_confirmation": True,
             "cooldown_days": 14,
@@ -2493,7 +2564,10 @@ def next_proposal(connection, field_id=None, include_system=False, only_unnotifi
     if not include_system:
         clauses.append("target='farmer'")
     if only_unnotified:
+        clauses.append("status='pending'")
         clauses.append("notified_at IS NULL")
+        clauses.append("outbox_path IS NULL")
+        clauses.append("delivery_status=''")
     row = connection.execute(
         "SELECT * FROM proposals WHERE " + " AND ".join(clauses) +
         " ORDER BY priority DESC, created_at ASC LIMIT 1",
@@ -3079,7 +3153,7 @@ def recent_daily_notification_cover(proposal, outbox_dir):
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if payload.get("status") not in {"pending", "sent"}:
+        if payload.get("status") != "sent":
             continue
         if notification_meta(payload, "dispatch_role") not in roles:
             continue
@@ -3096,11 +3170,171 @@ def recent_daily_notification_cover(proposal, outbox_dir):
     return None
 
 
+def delivery_sender():
+    cached = sys.modules.get("proactive_delivery_sender")
+    if cached is not None:
+        return cached
+    roots = [
+        Path(_SKILL_DIR).parents[1] / "scripts",
+        Path(os.environ.get("PICOCLAW_HOME", "/root/.picoclaw")) / "workspace" / "scripts",
+    ]
+    for root in roots:
+        path = root / "telegram_outbox_sender.py"
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("proactive_delivery_sender", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            if not all(callable(getattr(module, name, None)) for name in (
+                "delivery_lock", "load_payload", "save_payload", "reconcile_proposal_receipt",
+            )):
+                continue
+            sys.modules[spec.name] = module
+            return module
+    raise RuntimeError("receipt-aware Telegram sender is not installed; update the scheduler scripts with this skill")
+
+
+def proposal_retry_appropriate(connection, proposal, params):
+    """Revalidate stored evidence only; never refresh a disease model for delivery."""
+    kind = proposal["kind"]
+    if kind.startswith(RESEARCH_KIND_PREFIX):
+        database = Path(
+            params.get("research_state_dir") or os.environ.get("NORA_STATE_DIR")
+            or "/root/.picoclaw/workspace/research"
+        ) / "research.db"
+        try:
+            import engine
+            with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as research:
+                research.row_factory = sqlite3.Row
+                row = research.execute(
+                    "SELECT * FROM findings WHERE id=?", (proposal_research_finding_id(proposal),),
+                ).fetchone()
+                if not row:
+                    return False
+                finding = engine.finding_dict(row)
+                if finding.get("question_id"):
+                    newer = research.execute(
+                        "SELECT id FROM findings WHERE question_id=? AND updated_at>? LIMIT 1",
+                        (finding["question_id"], finding["updated_at"]),
+                    ).fetchone()
+                    if newer:
+                        return False
+            options = farmer_actionable_research_options(finding.get("options"))
+            return bool(
+                finding["status"] in {"open", "deferred"}
+                and finding["verdict"] == "material_unresolved" and options
+                and research_proposal_evidence(finding, options) == proposal["evidence"]
+            )
+        except (OSError, sqlite3.Error, ValueError, ImportError):
+            return False
+    if kind == "operation_follow_up":
+        source = proposal_source_operation(proposal)
+        operations = field_operations(connection, proposal["field_id"])
+        operation = next((item for item in operations if source and item["event_id"] == source["event_id"]), None)
+        return bool(operation and not operation_outcome_after(operations, operation))
+    if kind.startswith(INVESTIGATION_KIND_PREFIX) and not kind.endswith(":closure"):
+        record = proposal_investigation(connection, proposal)
+        if not record or record.get("verdict") != investigations.VERDICT_MATERIAL:
+            return False
+        latest = investigations.list_investigations(connection, proposal["field_id"], record["topic"], 1)
+        return bool(latest and latest[0]["id"] == record["id"])
+    # Date-specific alerts and climate summaries require a newly generated
+    # proposal, not a fresh timestamp on an old message.
+    return False
+
+
+def reconcile_deliveries(connection, params):
+    sender = delivery_sender()
+    now = utcnow()
+    restored, delivered, expired, reactivated = [], [], [], []
+    rows = connection.execute(
+        "SELECT * FROM proposals WHERE outbox_path IS NOT NULL AND "
+        "(status='pending' OR delivery_status IN ('queued','pending','deferred'))",
+    ).fetchall()
+    for row in rows:
+        proposal = proposal_dict(row)
+        path = proposal["outbox_path"]
+        if not Path(path).is_file():
+            connection.execute(
+                "UPDATE proposals SET delivery_status='delivery_missing' WHERE id=?", (proposal["id"],),
+            )
+            connection.commit()
+            continue
+        with sender.delivery_lock(path):
+            payload = sender.load_payload(path)
+            if payload.get("status") == "sent":
+                sender.reconcile_proposal_receipt(payload)
+                delivered.append(proposal["id"])
+                continue
+            if proposal["status"] != "pending":
+                if payload.get("status") != "cancelled":
+                    payload["status"] = "cancelled"
+                    sender.save_payload(payload["delivery"]["dispatch_path"], payload)
+                if proposal["delivery_status"] != "deferred":
+                    connection.execute(
+                        "UPDATE proposals SET delivery_status='cancelled' WHERE id=?", (proposal["id"],),
+                    )
+                    connection.commit()
+                continue
+            if payload.get("status") not in {"pending", "expired"}:
+                sender.reconcile_proposal_receipt(payload)
+                continue
+            delivery = payload["delivery"]
+            if now.timestamp() >= delivery["expires_at"] or payload["status"] == "expired":
+                retry_status = sender.delivery_retry_status(payload)
+                if retry_status != "pending":
+                    payload["status"] = retry_status
+                elif (
+                    delivery.get("expiry_renewals", 0) < 2
+                    and payload.get("send_attempts", 0) < 8
+                    and (now - parse_datetime(proposal["created_at"])).total_seconds() <= 7 * 86400
+                    and proposal_retry_appropriate(connection, proposal, params)
+                ):
+                    delivery["expires_at"] = now.timestamp() + 18 * 3600
+                    delivery["expiry_renewals"] = delivery.get("expiry_renewals", 0) + 1
+                    payload["created_at"] = now.isoformat()
+                    payload["status"] = "pending"
+                else:
+                    payload["status"] = "expired"
+                    connection.execute(
+                        "UPDATE proposals SET status='completed', delivery_status='expired', updated_at=? WHERE id=?",
+                        (now.isoformat(), proposal["id"]),
+                    )
+                    connection.commit()
+                    expired.append(proposal["id"])
+                sender.save_payload(delivery["dispatch_path"], payload)
+                sender.reconcile_proposal_receipt(payload)
+            elif not Path(delivery["dispatch_path"]).exists():
+                sender.save_payload(delivery["dispatch_path"], payload)
+                restored.append(proposal["id"])
+    # Only deferrals recorded under the receipt-aware protocol authorize a new
+    # reminder. Legacy notified_at rows remain untouched.
+    for row in connection.execute(
+        "SELECT * FROM proposals WHERE status='deferred' AND delivery_status='deferred' AND cooldown_until<=?",
+        (now.isoformat(),),
+    ).fetchall():
+        proposal = proposal_dict(row)
+        if proposal_retry_appropriate(connection, proposal, params):
+            connection.execute(
+                "UPDATE proposals SET status='pending', delivery_status='', outbox_path=NULL, "
+                "queued_at=NULL, delivered_at=NULL, notified_at=NULL, delivery_generation=delivery_generation+1, "
+                "updated_at=? WHERE id=?", (now.isoformat(), proposal["id"]),
+            )
+            reactivated.append(proposal["id"])
+        else:
+            connection.execute(
+                "UPDATE proposals SET status='completed', delivery_status='expired', updated_at=? WHERE id=?",
+                (now.isoformat(), proposal["id"]),
+            )
+    connection.commit()
+    return {"restored": restored, "delivered": delivered, "expired": expired, "reactivated": reactivated}
+
+
 def mark_proposal_notified(connection, proposal_id, completed=False):
     now = iso_now()
     connection.execute(
-        "UPDATE proposals SET status=?, notified_at=?, updated_at=? WHERE id=?",
-        ("completed" if completed else "notified", now, now, proposal_id),
+        "UPDATE proposals SET status=?, notified_at=?, delivered_at=?, "
+        "delivery_status='delivered', updated_at=? WHERE id=?",
+        ("completed" if completed else "notified", now, now, now, proposal_id),
     )
     connection.commit()
 
@@ -3109,20 +3343,41 @@ def notify_proposal(
     connection, proposal, state_dir,
     threshold=DEFAULT_NOTIFICATION_THRESHOLD,
 ):
+    sender = delivery_sender()
+    Path(state_dir).mkdir(parents=True, exist_ok=True)
+    with open(Path(state_dir) / "delivery.lock", "a") as lock:
+        sender.fcntl.flock(lock, sender.fcntl.LOCK_EX)
+        try:
+            return queue_proposal(connection, proposal, state_dir, threshold, sender)
+        finally:
+            sender.fcntl.flock(lock, sender.fcntl.LOCK_UN)
+
+
+def queue_proposal(connection, proposal, state_dir, threshold, sender):
     if not proposal:
         return {"status": "skipped", "reason": "no pending proposal"}
+    proposal = proposal_by_id(connection, proposal["id"])
+    if not proposal or proposal["status"] != "pending":
+        return {"status": "skipped", "reason": "proposal is not pending"}
     if proposal["target"] != "farmer":
         return {"status": "skipped", "reason": "proposal is internal"}
     if proposal["priority"] < threshold:
         return {"status": "skipped", "reason": f"priority below notification threshold {threshold}"}
     if proposal.get("notified_at"):
         return {"status": "skipped", "reason": "proposal already notified"}
+    if proposal.get("outbox_path"):
+        return {"status": "skipped", "reason": "proposal already queued", "delivery_status": proposal["delivery_status"]}
     outbox_dir = os.environ.get("PICOCLAW_OUTBOX", "/tmp/picoclaw_outbox")
     covered_by = recent_daily_notification_cover(proposal, outbox_dir)
     if covered_by:
         mark_proposal_notified(
             connection, proposal["id"], completed=not proposal["requires_confirmation"],
         )
+        connection.execute(
+            "UPDATE proposals SET delivery_status='covered', delivered_at=NULL WHERE id=?",
+            (proposal["id"],),
+        )
+        connection.commit()
         return {
             "status": "skipped_covered",
             "reason": "today's disease briefing already covers this field and signal",
@@ -3137,6 +3392,7 @@ def notify_proposal(
         message += f"\n\nRef: PF-{proposal['id']}"
     media = proposal_media(proposal)
     alert_diseases = proposal_alert_diseases(proposal)
+    durable_dir = Path(state_dir).resolve() / "delivery" / f"proposal_{proposal['id']}_{proposal['delivery_generation']}"
     payload = {
         "title": proposal["title"], "message": message,
         "caption": proposal["title"], "channel": "picoclaw_telegram",
@@ -3154,7 +3410,7 @@ def notify_proposal(
         ),
         "field": proposal.get("field_id"),
         "alert_diseases": alert_diseases,
-        "outbox_dir": outbox_dir,
+        "outbox_dir": str(durable_dir),
         "dedupe_minutes": 1440,
         "meta": {
             "proposal_id": proposal["id"], "proposal_kind": proposal["kind"],
@@ -3171,10 +3427,34 @@ def notify_proposal(
     except ValueError:
         result = {"raw_stdout": proc.stdout.decode("utf-8", "replace")}
     if proc.returncode == 0 and result.get("status") in {"success", "skipped_duplicate"}:
-        mark_proposal_notified(
-            connection, proposal["id"], completed=not proposal["requires_confirmation"],
+        durable_path = str(Path(result["outbox_json"]).resolve())
+        package = sender.load_payload(durable_path)
+        dispatch_path = str(Path(outbox_dir).resolve() / f"proactive_{proposal['id']}_{proposal['delivery_generation']}.json")
+        package["delivery"] = {
+            "version": 1,
+            "durable_path": durable_path,
+            "dispatch_path": dispatch_path,
+            "proposal_db": str(Path(state_dir).resolve() / "proactive_field.db"),
+            "proposal_id": proposal["id"],
+            "expires_at": utcnow().timestamp() + 18 * 3600,
+            "expiry_renewals": 0,
+        }
+        for item in package.get("media") or []:
+            if item.get("path") and Path(item["path"]).exists():
+                with open(item["path"], "rb") as handle:
+                    os.fsync(handle.fileno())
+        sender.save_payload(durable_path, package)
+        connection.execute("PRAGMA synchronous=FULL")
+        connection.execute(
+            "UPDATE proposals SET outbox_path=?, queued_at=?, delivery_status='queued' WHERE id=?",
+            (durable_path, iso_now(), proposal["id"]),
         )
-        return {"status": result.get("status"), "proposal_id": proposal["id"], "outbox": result}
+        connection.commit()
+        sender.save_payload(dispatch_path, package)
+        return {
+            "status": "success", "delivery_status": "queued", "proposal_id": proposal["id"],
+            "outbox": {**result, "outbox_json": dispatch_path, "durable_json": durable_path},
+        }
     trace(state_dir, "notification_error", {"proposal_id": proposal["id"], "stderr": proc.stderr.decode("utf-8", "replace")})
     return {"status": "error", "proposal_id": proposal["id"], "stderr": proc.stderr.decode("utf-8", "replace"), "result": result}
 
@@ -3289,6 +3569,7 @@ def mode_observe(connection, params, create=False):
         profile["field_id"]: run_field_investigations(connection, profile, repo_path)
         for profile in profiles
     }
+    delivery = reconcile_deliveries(connection, params) if create else {}
     proposals = (
         generate_proposals(connection, profiles, investigation_records, params)
         if create else []
@@ -3314,6 +3595,7 @@ def mode_observe(connection, params, create=False):
         },
         "investigations": compact_investigations(investigation_records),
         "proposals": proposals,
+        "delivery": delivery,
         "pending_proposal": next_proposal(connection, selected_field),
         "research_request": pending_research(connection, selected_field),
     }
@@ -3473,8 +3755,9 @@ def mode_decision(connection, params):
         # unless new evidence changes the underlying finding.
         cooldown = (utcnow() + dt.timedelta(days=REJECTED_COOLDOWN_DAYS)).isoformat()
     connection.execute(
-        "UPDATE proposals SET status=?, cooldown_until=?, updated_at=? WHERE id=?",
-        (new_status, cooldown, now, proposal["id"]),
+        "UPDATE proposals SET status=?, cooldown_until=?, updated_at=?, "
+        "delivery_status=CASE WHEN ?='deferred' THEN 'deferred' ELSE delivery_status END WHERE id=?",
+        (new_status, cooldown, now, decision, proposal["id"]),
     )
     investigation_id = proposal_investigation_id(proposal)
     if investigation_id and decision in {"accepted", "rejected"}:

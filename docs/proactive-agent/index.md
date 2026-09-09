@@ -1,11 +1,11 @@
 ---
-title: Build a Scientific Observer That Works Between Visits
-summary: Give a camera, sensor, model, or dataset a local experiment loop that measures, investigates, and asks for human judgment when it matters.
+title: Build an Autonomous Research Orchestrator
+summary: Connect experiments, observations, automatic investigations, and useful results with nora.
 order: 0
 eyebrow: nora tutorial
 ---
 
-# Build a Scientific Observer That Works Between Visits
+# Build an Autonomous Research Orchestrator
 
 Suppose you need to follow a sample for three days, a fermentation for two
 weeks, a machine through hundreds of cycles, or a vineyard through a growing
@@ -26,8 +26,10 @@ By the end, your observer will be able to:
 - turn a confirmed reply into structured scientific context; and
 - learn a new sensor or analysis method through validation and repeated tests.
 
-The same code runs on a small RISC-V board, a laptop, or a cloud VM. Physical
-instruments are optional for the first three chapters.
+The executor and research engine run on a small RISC-V board, a laptop, or a
+cloud VM. Start with your own files: physical instruments, Telegram, Supabase,
+and Goidanich are optional. Application chapters add domain-specific meaning
+and communication after the general research loop is working.
 
 ## Begin with a Research Situation
 
@@ -97,7 +99,7 @@ open("/tmp/nora-demo/monitors/light_probe.jsonl", "w").write(
 )
 PY
 
-printf '%s' '{"mode":"cycle","state_dir":"/tmp/nora-demo/state","journal_dirs":"/tmp/nora-demo/monitors"}' \
+printf '%s' '{"mode":"cycle","state_dir":"/tmp/nora-demo/state","journal_dirs":"/tmp/nora-demo/monitors","pack_dirs":[]}' \
   | ./skills/research_agent/run.sh
 ```
 
@@ -121,6 +123,16 @@ Nobody supplied a rule about `lux`. Nora inspected the timestamped numeric
 channels and selected an analysis that matched the observed shape. The
 temperature values did not support a finding, so the engine said nothing about
 them.
+
+Read the saved studies with `mode=findings`. Keep the loop running with the
+[unattended research service](../../deploy/README.md#unattended-research).
+Each cycle studies a bounded part of the queue, including an untested
+discovery. Computation-only follow-ups happen locally; a person is involved
+when an observation, interpretation, or changed physical procedure needs them.
+
+The generic engine returns structured findings. A human-facing application
+adds its own explanation and delivery rules; the vineyard chapter demonstrates
+that layer through Telegram.
 
 ## Why a Small Local Observer Changes the Cost of Research
 

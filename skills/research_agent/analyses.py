@@ -19,6 +19,7 @@ import re
 import sqlite3
 import statistics
 import subprocess
+import time
 from pathlib import Path
 
 import engine
@@ -77,24 +78,18 @@ DEFAULT_TIME_KEYS = (
 
 
 def record_moment(record, time_key=None):
-    for key in ([time_key] if time_key else []) + list(DEFAULT_TIME_KEYS):
+    for key in ([time_key] if time_key else DEFAULT_TIME_KEYS):
         if not key:
             continue
         value = pluck(record, key)
         moment = engine.parse_moment(value) if value is not None else None
         if moment:
             return moment
-        if value is not None:
-            day = str(value)[:10]
-            try:
-                return dt.datetime.fromisoformat(day).replace(tzinfo=dt.timezone.utc)
-            except ValueError:
-                continue
     return None
 
 
 def read_sqlite(path, table, columns, time_column=None, limit=2000, where=None,
-                where_values=()):
+                where_values=(), not_after=None):
     """Read selected columns from a local table, with identifier validation."""
     names = [name for name in ([time_column] if time_column else []) + list(columns) if name]
     for name in [table] + names:
@@ -112,6 +107,8 @@ def read_sqlite(path, table, columns, time_column=None, limit=2000, where=None,
         if not selected:
             return []
         query = f"SELECT {', '.join(selected)} FROM {table}"
+        predicates = []
+        bindings = list(where_values)
         if where:
             clauses = [item.strip() for item in re.split(r"\s+AND\s+", where, flags=re.I)]
             if not clauses or any(
@@ -119,11 +116,20 @@ def read_sqlite(path, table, columns, time_column=None, limit=2000, where=None,
                 for item in clauses
             ):
                 raise ValueError(f"unsafe filter: {where}")
-            query += f" WHERE {where}"
+            predicates.append(where)
+        if not_after is not None:
+            if not time_column or time_column not in available:
+                return []
+            predicates.append(f"julianday({time_column}) <= julianday(?)")
+            bindings.append(str(not_after))
+        if predicates:
+            query += " WHERE " + " AND ".join(predicates)
         if time_column and time_column in available:
-            query += f" ORDER BY {time_column}"
+            query += f" ORDER BY {time_column} DESC"
         query += " LIMIT ?"
-        rows = connection.execute(query, list(where_values) + [int(limit)]).fetchall()
+        rows = connection.execute(query, bindings + [max(0, int(limit))]).fetchall()
+        if time_column and time_column in available:
+            rows.reverse()
     finally:
         connection.close()
     return [dict(row) for row in rows]
@@ -205,40 +211,58 @@ def load_records(source, limits=None):
     """
     limits = limits or {}
     source = source or {}
+    deadline = limits.get("deadline_monotonic")
+
+    def remaining_timeout(requested):
+        if deadline is None:
+            return float(requested)
+        remaining = float(deadline) - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("research evidence budget exhausted")
+        return min(float(requested), remaining)
+
+    remaining_timeout(60)
     refresh = source.get("refresh")
+    refresh_error = None
     if isinstance(refresh, dict):
         try:
             load_records(refresh, limits)
-        except Exception:
-            # A stale baseline is still a baseline; a failed refresh must not
-            # take the analysis down with it.
-            pass
+        except Exception as exc:
+            remaining_timeout(60)
+            refresh_error = f"{type(exc).__name__}: {exc}"[:300]
     kind = str(source.get("kind") or "journal")
     if kind == "skill":
         payload = run_skill(
             source.get("name"), source.get("params") or {},
-            timeout=source.get("timeout") or 60,
+            timeout=remaining_timeout(source.get("timeout") or 60),
         )
+        if isinstance(payload, dict) and payload.get("status") in {"error", "failed"}:
+            raise ValueError(f"evidence skill failed: {payload.get('error') or payload['status']}")
         records = pluck(payload, source["records_path"]) if source.get("records_path") else payload
         if isinstance(records, dict):
-            return [records]
-        return [item for item in (records or []) if isinstance(item, dict)]
-    if kind == "glob":
-        return read_json_files(source.get("pattern") or "", int(source.get("limit") or 40))
-    if kind == "journal":
-        return read_journal(
+            records = [records]
+        records = [item for item in (records or []) if isinstance(item, dict)]
+    elif kind == "glob":
+        records = read_json_files(source.get("pattern") or "", int(source.get("limit") or 40))
+    elif kind == "journal":
+        records = read_journal(
             source.get("path"),
             max_lines=int(source.get("max_lines") or limits.get("max_lines") or 400),
         )
-    if kind == "sqlite":
-        return read_sqlite(
+    elif kind == "sqlite":
+        records = read_sqlite(
             source.get("path"), source.get("table"), source.get("columns") or [],
             time_column=source.get("time_column"), limit=int(source.get("limit") or 2000),
             where=source.get("where"), where_values=source.get("where_values") or (),
+            not_after=source.get("not_after"),
         )
-    if kind == "inline":
-        return list(source.get("records") or [])
-    raise ValueError(f"unsupported source kind: {kind}")
+    elif kind == "inline":
+        records = list(source.get("records") or [])
+    else:
+        raise ValueError(f"unsupported source kind: {kind}")
+    if refresh_error:
+        records = [dict(item, _research_refresh_error=refresh_error) for item in records]
+    return records
 
 
 def numeric_series(records, key, time_key=None):
@@ -1094,12 +1118,50 @@ def spearman(left, right):
 
 
 def correlation_p_value(rho, count):
-    """Two-sided p-value via Fisher's z. Adequate for the sample floor used here."""
+    """Approximate two-sided Fisher tail, given an effective sample size."""
     if rho is None or count < 6:
         return 1.0
     bounded = max(-0.999999, min(0.999999, rho))
     z = math.atanh(bounded) * math.sqrt(count - 3)
     return math.erfc(abs(z) / math.sqrt(2.0))
+
+
+def serial_effective_sample_size(left, right, days):
+    """Conservative rank-autocorrelation penalty over at most 30 calendar lags.
+
+    Absolute products cannot cancel positive variance inflation. The twofold
+    floor also covers the dependence introduced by differencing white noise.
+    This remains an approximation, not an exact test for arbitrary processes.
+    """
+    count = len(days)
+    ordinals = [dt.date.fromisoformat(day).toordinal() for day in days]
+    positions = {day: index for index, day in enumerate(ordinals)}
+    centred = []
+    for values in (left, right):
+        ranks = rank(values)
+        centre = sum(ranks) / count
+        centred.append([value - centre for value in ranks])
+    squares = [sum(value * value for value in values) for values in centred]
+    inflation = 1.0
+    for lag in range(1, min(30, count // 4) + 1):
+        pairs = [(index, positions[day - lag]) for index, day in enumerate(ordinals)
+                 if day - lag in positions]
+        autocorrelations = [
+            sum(values[i] * values[j] for i, j in pairs) / spread if spread else 0.0
+            for values, spread in zip(centred, squares)
+        ]
+        inflation += 2.0 * abs(autocorrelations[0] * autocorrelations[1])
+    return count / max(2.0, inflation)
+
+
+def daily_differences(daily):
+    """One-day changes only; missing dates never become longer increments."""
+    changes = {}
+    for day, value in daily.items():
+        previous = (dt.date.fromisoformat(day) - dt.timedelta(days=1)).isoformat()
+        if previous in daily:
+            changes[day] = value - daily[previous]
+    return changes
 
 
 def difference(series):
@@ -1124,7 +1186,7 @@ def daily_window_series(records, key, time_key=None, hours=None, statistic="mean
     for record in records:
         moment = record_moment(record, time_key)
         value = engine.as_float(pluck(record, key))
-        if moment is None or value is None:
+        if moment is None or value is None or not math.isfinite(value):
             continue
         hour = moment.hour
         inside = (hour >= start_hour or hour <= end_hour) if wraps else (
@@ -1153,14 +1215,70 @@ def daily_series(records, key, time_key=None, statistic="mean"):
 
 def load_daily(ctx, spec):
     """Build a day -> value map from a declared series specification."""
-    records = load_records(spec.get("source") or {}, ctx.get("limits"))
+    records = observed_records(ctx, spec)
+    time_key = spec.get("time_key") or (spec.get("source") or {}).get("time_column")
     hours = spec.get("hours")
     statistic = spec.get("statistic") or "mean"
     if hours:
-        return daily_window_series(
-            records, spec.get("key"), spec.get("time_key"), tuple(hours), statistic,
+        daily = daily_window_series(
+            records, spec.get("key"), time_key, tuple(hours), statistic,
         )
-    return daily_series(records, spec.get("key"), spec.get("time_key"), statistic)
+    else:
+        daily = daily_series(records, spec.get("key"), time_key, statistic)
+    today = (ctx.get("now") or engine.utcnow()).date().isoformat()
+    return {day: value for day, value in daily.items() if day <= today}
+
+
+OBSERVATION_KINDS = {"observed", "observation", "measured", "measurement"}
+NON_OBSERVATION_KINDS = {"forecast", "predicted", "prediction", "modelled", "modeled",
+                         "simulated", "simulation", "projection"}
+PROVENANCE_COLUMNS = ("provenance", "evidence_kind", "source", "is_forecast", "is_prediction")
+
+
+def source_provenance(source):
+    explicit = source.get("provenance") or source.get("evidence_kind")
+    if explicit:
+        return str(explicit).lower()
+    tokens = set(re.split(r"[^a-z]+", str(source.get("table") or "").lower()))
+    if tokens & {"forecast", "forecasts", "projection", "projections"}:
+        return "forecast"
+    if tokens & {"prediction", "predictions", "simulation", "simulations"}:
+        return "modelled"
+    return "observed"
+
+
+def observed_records(ctx, spec):
+    """Read eligible observations, retaining row-level provenance for filtering."""
+    source = dict(spec.get("source") or {})
+    if source_provenance(source) not in OBSERVATION_KINDS:
+        return []
+    now = ctx.get("now") or engine.utcnow()
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=dt.timezone.utc)
+    time_key = spec.get("time_key") or source.get("time_column")
+    if source.get("kind") == "sqlite":
+        source["columns"] = list(dict.fromkeys(
+            list(source.get("columns") or []) + list(PROVENANCE_COLUMNS)
+        ))
+        if time_key:
+            source["time_column"] = time_key
+            existing = engine.parse_moment(source.get("not_after"))
+            source["not_after"] = min(now, existing).isoformat() if existing else now.isoformat()
+    records = []
+    for record in load_records(source, ctx.get("limits")):
+        moment = record_moment(record, time_key)
+        if moment is None or moment > now or record.get("_research_refresh_error"):
+            continue
+        kind = record.get("provenance") or record.get("evidence_kind")
+        if kind and str(kind).lower() not in OBSERVATION_KINDS:
+            continue
+        if str(record.get("source") or "").lower() in NON_OBSERVATION_KINDS:
+            continue
+        if any(str(record.get(key)).lower() in {"true", "1", "1.0", "yes"}
+               for key in ("is_forecast", "is_prediction")):
+            continue
+        records.append(record)
+    return records
 
 
 def inferred_clock_windows(records, time_key=None):
@@ -1192,11 +1310,18 @@ def inferred_clock_windows(records, time_key=None):
 
 def load_daily_variants(ctx, spec, adaptive=True):
     """Return labelled daily reductions, optionally discovering clock windows."""
-    records = load_records(spec.get("source") or {}, ctx.get("limits"))
+    records = observed_records(ctx, spec)
+    time_key = spec.get("time_key") or (spec.get("source") or {}).get("time_column")
     statistic = spec.get("statistic") or "mean"
     base_label = series_label(spec)
+    today = (ctx.get("now") or engine.utcnow()).date().isoformat()
+
+    def reduce_window(hours):
+        daily = daily_window_series(records, spec.get("key"), time_key, hours, statistic)
+        return {day: value for day, value in daily.items() if day <= today}
+
     variants = [{
-        "daily": daily_series(records, spec.get("key"), spec.get("time_key"), statistic),
+        "daily": reduce_window((0, 23)),
         "label": base_label,
         "hours": None,
     }]
@@ -1204,17 +1329,13 @@ def load_daily_variants(ctx, spec, adaptive=True):
         if spec.get("hours"):
             hours = tuple(spec["hours"])
             return [{
-                "daily": daily_window_series(
-                    records, spec.get("key"), spec.get("time_key"), hours, statistic,
-                ),
+                "daily": reduce_window(hours),
                 "label": base_label,
                 "hours": list(hours),
             }]
         return variants
-    for start, end in inferred_clock_windows(records, spec.get("time_key")):
-        daily = daily_window_series(
-            records, spec.get("key"), spec.get("time_key"), (start, end), statistic,
-        )
+    for start, end in inferred_clock_windows(records, time_key):
+        daily = reduce_window((start, end))
         if daily:
             variants.append({
                 "daily": daily,
@@ -1245,16 +1366,20 @@ def lagged_association(ctx):
     params = ctx.get("params") or {}
     driver_spec = params.get("driver") or {}
     response_spec = params.get("response") or {}
-    lags = [int(value) for value in (params.get("lags") or DEFAULT_LAGS)]
+    lags = list(dict.fromkeys(int(value) for value in (params.get("lags") or DEFAULT_LAGS)))
+    if len(lags) > 32 or any(lag < 0 or lag > 365 for lag in lags):
+        raise ValueError("association needs at most 32 nonnegative lags, each at most 365 days")
     minimum = int(params.get("min_pairs") or MIN_ASSOCIATION_PAIRS)
     alpha = float(params.get("alpha") or ASSOCIATION_ALPHA)
     min_rho = float(params.get("min_abs_rho") or MIN_ABS_RHO)
 
     limitations = [
         "Precedence is not causation: a leading series may share a cause with the response, or proxy for it.",
-        "Only days present in both series are compared; gaps reduce the sample rather than the conclusion.",
-        "Day-to-day changes are tested, so a shared seasonal trend cannot create the result.",
+        "Each change requires consecutive calendar dates in its own series before lag alignment.",
+        "One-day differences remove a shared linear trend, but not every seasonal or common driver.",
         "Candidate clock windows and lags were generated without domain labels and corrected jointly.",
+        "Significance uses a conservative serial-dependence-adjusted effective sample size, not an exact null test.",
+        "Only available observations are tested; forecast and modelled evidence need separate evaluation.",
     ]
     driver_variants = load_daily_variants(ctx, driver_spec, adaptive=True)
     # Direction is tested twice by the pair scanner. In one direction only the
@@ -1297,8 +1422,8 @@ def lagged_association(ctx):
     results = []
     for driver_variant in driver_variants:
         for response_variant in response_variants:
-            driver_daily = driver_variant["daily"]
-            response_daily = response_variant["daily"]
+            driver_daily = daily_differences(driver_variant["daily"])
+            response_daily = daily_differences(response_variant["daily"])
             for lag in lags:
                 days = sorted(set(response_daily) & {
                     (dt.date.fromisoformat(day) + dt.timedelta(days=lag)).isoformat()
@@ -1313,8 +1438,8 @@ def lagged_association(ctx):
                         pairs.append((driver_daily[driver_day], response_daily[day]))
                 if len(pairs) < minimum:
                     continue
-                driver_values = difference([pair[0] for pair in pairs])
-                response_values = difference([pair[1] for pair in pairs])
+                driver_values = [pair[0] for pair in pairs]
+                response_values = [pair[1] for pair in pairs]
                 rho = spearman(driver_values, response_values)
                 if rho is None:
                     continue
@@ -1325,11 +1450,13 @@ def lagged_association(ctx):
                     first is not None and second is not None
                     and (first > 0) == (second > 0) == (rho > 0)
                 )
+                effective = serial_effective_sample_size(driver_values, response_values, days)
                 results.append({
                     "lag_days": lag,
                     "pairs": len(driver_values),
-                    "rho": round(rho, 3),
-                    "p_value": round(correlation_p_value(rho, len(driver_values)), 5),
+                    "rho": rho,
+                    "p_value": correlation_p_value(rho, effective),
+                    "effective_pairs": effective,
                     "first_half_rho": round(first, 3) if first is not None else None,
                     "second_half_rho": round(second, 3) if second is not None else None,
                     "persistent": persistent,
@@ -1348,14 +1475,15 @@ def lagged_association(ctx):
         })
         return finding
 
-    corrected = alpha / max(1, len(results))
+    comparisons = len(driver_variants) * len(response_variants) * len(lags)
+    corrected = alpha / max(1, comparisons)
     surviving = [
         item for item in results
         if item["p_value"] <= corrected
         and abs(item["rho"]) >= min_rho
         and item["persistent"]
     ]
-    best = max(results, key=lambda item: abs(item["rho"]))
+    best = max(surviving or results, key=lambda item: abs(item["rho"]))
     finding["sample_size"] = best["pairs"]
     finding["metrics"] = {
         "driver": best["driver"],
@@ -1363,8 +1491,10 @@ def lagged_association(ctx):
         "driver_hours": best["driver_hours"],
         "response_hours": best["response_hours"],
         "lags_tested": lags,
-        "comparisons_tested": len(results),
-        "corrected_alpha": round(corrected, 5),
+        "comparisons_tested": comparisons,
+        "comparisons_evaluable": len(results),
+        "corrected_alpha": corrected,
+        "significance_method": "fisher_effective_n_absolute_rank_acf_30d_floor2",
         "minimum_abs_rho": min_rho,
         "by_lag": results,
         "strongest_lag_days": best["lag_days"],
@@ -1562,6 +1692,10 @@ def baseline_deviation(ctx):
     "is this season unlike the last several". Robust by construction — median
     and median absolute deviation — because a handful of seasons is a small
     sample and one extreme year must not set the expectation for the rest.
+
+    Optional match_period_start_key matches both seasonal endpoints against
+    current_period. require_coverage reads explicit dotted coverage_key(s),
+    or all coverage.*_pct fields when none are specified.
     """
     params = ctx.get("params") or {}
     source = params.get("source") or {}
@@ -1574,13 +1708,59 @@ def baseline_deviation(ctx):
     # the leading characters, so an ISO end date becomes its year.
     period_slice = params.get("period_slice")
     observations = {}
+    period_records = {}
     for record in records:
         period = pluck(record, period_key)
         value = engine.as_float(pluck(record, key))
-        if period is None or value is None:
+        if period is None or value is None or not math.isfinite(value):
             continue
         label = str(period)[:int(period_slice)] if period_slice else str(period)
         observations[label] = value
+        period_records[label] = record
+    current_period = str(params.get("current_period") or max(observations, default=""))
+    current_record = period_records.get(current_period) or {}
+    start_key = params.get("match_period_start_key")
+    end_key = params.get("match_period_end_key") or period_key
+    require_coverage = bool(params.get("require_coverage"))
+    minimum_coverage = float(params.get("min_coverage_pct", 80))
+    coverage_keys = params.get("coverage_keys") or ([params["coverage_key"]]
+                                                 if params.get("coverage_key") else [])
+
+    def month_day(record, path):
+        moment = engine.parse_moment(pluck(record, path))
+        return (moment.month, moment.day) if moment else None
+
+    def compatible(record):
+        if start_key:
+            for path in (start_key, end_key):
+                target = month_day(current_record, path)
+                if target is None or month_day(record, path) != target:
+                    return "unmatched_period"
+        if require_coverage:
+            status = params.get("required_status") or params.get("status") or "success"
+            if record.get("status") != status:
+                return "unsuccessful_period"
+            if coverage_keys:
+                values = [engine.as_float(pluck(record, key)) for key in coverage_keys]
+            else:
+                coverage = record.get("coverage") or {}
+                values = [engine.as_float(value) for key, value in coverage.items()
+                          if key.endswith("_pct")] if isinstance(coverage, dict) else []
+            if not values or any(value is None or not math.isfinite(value)
+                                 or value <= 0 or value < minimum_coverage for value in values):
+                return "insufficient_coverage"
+        return None
+
+    excluded = {}
+    for period, record in period_records.items():
+        reason = compatible(record)
+        if period > current_period:
+            reason = "later_than_current_period"
+        if period == current_period and record.get("_research_refresh_error"):
+            reason = "current_refresh_failed"
+        if reason:
+            excluded[period] = reason
+            observations.pop(period, None)
     periods = sorted(observations)
     minimum = int(params.get("min_baseline") or 3)
     limitations = [
@@ -1595,14 +1775,14 @@ def baseline_deviation(ctx):
         len(periods), source, limitations,
         (periods[0], periods[-1]) if periods else (None, None),
     )
-    current_period = str(params.get("current_period") or (periods[-1] if periods else ""))
-    baseline = [observations[period] for period in periods if period != current_period]
+    baseline = [observations[period] for period in periods if period < current_period]
     if current_period not in observations or len(baseline) < minimum:
         finding.update({
             "verdict": engine.VERDICT_INSUFFICIENT, "confidence": 0.2,
             "metrics": {
                 "periods": len(periods), "baseline_periods": len(baseline),
                 "minimum_baseline": minimum, "metric": key,
+                "current_period": current_period, "excluded_periods": excluded,
             },
             "headline": {"baseline": len(baseline)},
         })
@@ -1630,6 +1810,7 @@ def baseline_deviation(ctx):
         "threshold": threshold,
         "direction": "above" if current > centre else "below",
         "period_values": {period: round(observations[period], 4) for period in periods},
+        "excluded_periods": excluded,
     }
     if not unusual:
         finding.update({
@@ -1951,22 +2132,40 @@ def _sqlite_sample(connection, table, limit):
     return [dict(row) for row in rows]
 
 
-def _moment_column(rows, columns):
-    """Infer the temporal axis from values, not a domain-specific column name."""
+def _moment_column(rows, columns, time_column=None):
+    """Prefer acquisition semantics; ambiguous clocks require explicit metadata."""
+    acquisition = {
+        "observed_at", "acquired_at", "measured_at", "sampled_at", "captured_at",
+        "occurred_at", "captured", "sampled",
+    }
+    processing = {"updated_at", "created_at", "generated_at", "ingested_at", "processed_at"}
+    if time_column:
+        if time_column not in columns:
+            return None, False
+        columns = [time_column]
     ranked = []
     for column in columns:
+        if not time_column and column.lower() in processing:
+            continue
         values = [row.get(column) for row in rows if row.get(column) not in (None, "")]
         if not values:
             continue
         moments = [engine.parse_moment(value) for value in values]
         valid = [value for value in moments if value is not None]
-        ratio = len(valid) / len(values)
+        ratio = len(valid) / len(rows)
         distinct = len({value.isoformat() for value in valid})
         if ratio >= 0.8 and distinct >= min(4, len(valid)):
-            ranked.append((ratio, distinct, column, valid))
+            priority = (3 if column.lower() in acquisition else
+                        2 if column.lower() in {"timestamp", "time"} else
+                        1 if column.lower() in DEFAULT_TIME_KEYS else 0)
+            ranked.append((priority, column, valid))
     if not ranked:
         return None, False
-    _, _, column, moments = max(ranked, key=lambda item: (item[0], item[1], item[2]))
+    priority = max(item[0] for item in ranked)
+    candidates = [item for item in ranked if item[0] == priority]
+    if len(candidates) != 1:
+        return None, False
+    _, column, moments = candidates[0]
     clock_values = {(item.hour, item.minute, item.second) for item in moments}
     subdaily = len(clock_values) >= 4 and any(value != (0, 0, 0) for value in clock_values)
     return column, subdaily
@@ -2016,6 +2215,8 @@ def discover_sqlite_series(catalog_source, limits=None):
     numeric channels and repeated entity partitions are inferred from the
     stored values. The result deliberately gives every channel role ``both``:
     direction is a hypothesis to test, not metadata supplied by the app.
+    table_metadata[table] may declare time_column, entity_columns and provenance
+    where the schema cannot identify acquisition time or evidence origin.
     """
     limits = limits or {}
     path = Path(str((catalog_source or {}).get("path") or ""))
@@ -2029,9 +2230,12 @@ def discover_sqlite_series(catalog_source, limits=None):
     try:
         stat = path.stat()
         cache_key = engine.digest({
+            "catalog_version": 2,
             "path": str(path), "size": stat.st_size,
             "mtime_ns": stat.st_mtime_ns, "sample_limit": sample_limit,
             "max_tables": max_tables, "max_series": max_series,
+            "read_limit": read_limit,
+            "table_metadata": catalog_source.get("table_metadata") or {},
             "max_categories": int(catalog_source.get("max_categories") or 32),
             "max_partitions_per_table": int(
                 catalog_source.get("max_partitions_per_table") or 32
@@ -2070,13 +2274,14 @@ def discover_sqlite_series(catalog_source, limits=None):
             tables = [table for table in tables if table not in exclude_tables]
         tables = tables[:max_tables]
         for table in tables:
+            metadata = (catalog_source.get("table_metadata") or {}).get(table) or {}
             schema = connection.execute(f"PRAGMA table_info({table})").fetchall()
             columns = [row[1] for row in schema if IDENTIFIER.fullmatch(str(row[1] or ""))]
             primary = {row[1] for row in schema if int(row[5] or 0) > 0}
             rows = _sqlite_sample(connection, table, sample_limit)
             if len(rows) < MIN_ASSOCIATION_PAIRS:
                 continue
-            time_column, subdaily = _moment_column(rows, columns)
+            time_column, subdaily = _moment_column(rows, columns, metadata.get("time_column"))
             if not time_column:
                 continue
             profiles = {
@@ -2085,9 +2290,18 @@ def discover_sqlite_series(catalog_source, limits=None):
             }
             metrics = []
             categories = []
+            declared_dimensions = metadata.get("entity_columns")
+            if declared_dimensions is not None and (
+                not isinstance(declared_dimensions, list)
+                or any(column not in profiles for column in declared_dimensions)
+            ):
+                raise ValueError(f"invalid entity_columns for {table}")
             for column, profile in profiles.items():
                 if (
                     column not in primary
+                    and column not in PROVENANCE_COLUMNS
+                    and column not in (declared_dimensions or [])
+                    and not column.lower().endswith("_id")
                     and profile["numeric_ratio"] >= 0.9
                     and len(profile["numeric"]) >= MIN_ASSOCIATION_PAIRS
                     and profile["distinct"] >= 2
@@ -2100,8 +2314,11 @@ def discover_sqlite_series(catalog_source, limits=None):
                 max_categories = int(catalog_source.get("max_categories") or 32)
                 if (
                     profile["temporal_ratio"] < 0.8
-                    and 1 <= profile["distinct"] <= max_categories
+                    and profile["distinct"] >= 1
+                    and (profile["distinct"] <= max_categories or column in primary)
                     and (profile["distinct"] > 1 or column in primary)
+                    and (column in primary or column.lower().endswith("_id")
+                         or profile["numeric_ratio"] < 0.9)
                 ):
                     minimum_group = max(4, MIN_ASSOCIATION_PAIRS // 6)
                     if len(_category_values(rows, column, minimum_group)) >= 1:
@@ -2109,12 +2326,16 @@ def discover_sqlite_series(catalog_source, limits=None):
             if not metrics:
                 continue
             minimum_group = max(4, MIN_ASSOCIATION_PAIRS // 6)
-            primary_categories = [column for column in categories if column in primary]
-            dimensions = primary_categories or categories
+            primary_categories = [
+                column for column in profiles if column in primary
+                and profiles[column]["temporal_ratio"] < 0.8
+                and (len(primary) > 1 or column in categories)
+            ]
+            dimensions = (list(declared_dimensions) if declared_dimensions is not None
+                          else primary_categories or categories)
             dimensions.sort(key=lambda column: (
                 -profiles[column]["distinct"], column,
             ))
-            dimensions = dimensions[:2]
             partitions = [()]
             if dimensions:
                 grouped = {}
@@ -2135,10 +2356,8 @@ def discover_sqlite_series(catalog_source, limits=None):
                     )
                     if item[1] >= minimum_group
                 ][:max_partitions]
-                if grouped_partitions:
-                    # Once an entity axis is measurable, the aggregate would
-                    # duplicate and sometimes blend independent apparatuses.
-                    partitions = grouped_partitions
+                # Budgets limit complete identities, never the identity keys.
+                partitions = grouped_partitions
             for metric in metrics:
                 profile = profiles[metric]
                 for partition in partitions:
@@ -2167,6 +2386,11 @@ def discover_sqlite_series(catalog_source, limits=None):
                     )
                     name = f"sqlite:{path.name}:{table}:{metric}:{identity or 'all'}"
                     label = f"{table}.{metric}" + (f" [{suffix}]" if suffix else "")
+                    provenance = source_provenance(dict(metadata, table=table))
+                    for key, value in partition:
+                        if key in {"source", "provenance", "evidence_kind"} \
+                                and str(value).lower() in NON_OBSERVATION_KINDS:
+                            provenance = str(value).lower()
                     discovered.append({
                         "name": name,
                         "role": "both",
@@ -2178,6 +2402,7 @@ def discover_sqlite_series(catalog_source, limits=None):
                             "columns": [metric], "time_column": time_column,
                             "where": where, "where_values": values,
                             "label": label, "limit": read_limit,
+                            "provenance": provenance,
                         },
                         "key": metric,
                         "time_key": time_column,
@@ -2296,6 +2521,8 @@ def scan_series_pairs(connection, context, limits=None):
     catalogue = list(context.get("series") or [])
     catalogue.extend(catalog_series(context, limits))
     catalogue.extend(journal_series(context, limits))
+    catalogue = [item for item in catalogue
+                 if source_provenance(item.get("source") or {}) in OBSERVATION_KINDS]
     drivers = [item for item in catalogue if item.get("role") in {"driver", "both"}]
     responses = [item for item in catalogue if item.get("role") in {"response", "both"}]
     budget = int(context.get("max_new_pairs") or 2)

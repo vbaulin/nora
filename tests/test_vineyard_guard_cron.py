@@ -1,4 +1,7 @@
 import importlib.util
+import io
+import json
+from contextlib import redirect_stdout
 import sys
 import types
 import unittest
@@ -14,6 +17,26 @@ SPEC.loader.exec_module(MODULE)
 
 
 class VineyardGuardCronTest(unittest.TestCase):
+    def test_research_errors_survive_the_scheduler_log(self):
+        args = types.SimpleNamespace(journal_dirs="/tmp/monitors", research_max_questions=3,
+                                     research_max_seconds=20)
+        result = {"ok": True, "stdout": {"status": "success", "investigated": [
+            {"analysis": "baseline_deviation", "verdict": "insufficient_data", "error": "budget exhausted"}
+        ]}}
+        output = io.StringIO()
+        with mock.patch.object(MODULE, "call_research", return_value=result), redirect_stdout(output):
+            code = MODULE.mode_research(args)
+        self.assertEqual(code, 1)
+        summary = json.loads(output.getvalue().splitlines()[-1])
+        self.assertEqual(summary["investigated"][0]["error"], "budget exhausted")
+
+    def test_quiet_research_is_successful_without_writes(self):
+        args = types.SimpleNamespace(journal_dirs="/tmp/monitors", research_max_questions=3,
+                                     research_max_seconds=20)
+        result = {"ok": True, "stdout": {"status": "skipped", "wrote": False}}
+        with mock.patch.object(MODULE, "call_research", return_value=result), redirect_stdout(io.StringIO()):
+            self.assertEqual(MODULE.mode_research(args), 0)
+
     def test_missing_executable_is_a_structured_failure(self):
         result = MODULE.run_json(["/definitely/missing/vineyard-skill"])
         self.assertFalse(result["ok"])

@@ -61,6 +61,7 @@ def strip_first_heading(body: str) -> str:
 
 def rewrite_links(body: str) -> str:
     body = body.replace("../../assets/readme/", "assets/readme/")
+    body = body.replace("../../deploy/", f"{REPO_URL}/blob/main/deploy/")
     body = body.replace(
         "../tutorial-proactive-field-companion.md",
         f"{REPO_URL}/blob/main/docs/tutorial-proactive-field-companion.md",

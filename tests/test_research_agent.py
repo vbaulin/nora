@@ -33,6 +33,10 @@ ANALYSES = importlib.util.module_from_spec(ANALYSES_SPEC)
 sys.modules["analyses"] = ANALYSES
 ANALYSES_SPEC.loader.exec_module(ANALYSES)
 
+RUN_SPEC = importlib.util.spec_from_file_location("research_run", SKILL / "run.py")
+RUN = importlib.util.module_from_spec(RUN_SPEC)
+RUN_SPEC.loader.exec_module(RUN)
+
 
 class ResearchTestCase(unittest.TestCase):
     def setUp(self):
@@ -224,6 +228,435 @@ class CycleTest(ResearchTestCase):
         self.assertEqual(entry["task_id"], "autonomous_research")
         self.assertIn("verdict", entry)
         self.assertIn("metrics_after", entry)
+
+
+class BacklogSchedulingTest(ResearchTestCase):
+    def question(self, connection, subject, priority=40, source=ENGINE.SOURCE_SIGNAL,
+                 analysis="probe", interval=None):
+        params = {} if interval is None else {"min_interval_seconds": interval}
+        return ENGINE.open_question(
+            connection, subject, "check the recorded evidence", analysis,
+            params, source=source, priority=priority,
+        )
+
+    @staticmethod
+    def inconclusive(ctx):
+        return {"method": "fixture analysis", "verdict": ENGINE.VERDICT_INSUFFICIENT}
+
+    def test_due_selection_streams_beyond_cooling_down_priority_rows(self):
+        connection = self.connection()
+        for index in range(20):
+            question = self.question(
+                connection, f"weekly-{index}", priority=80,
+                source=ENGINE.SOURCE_PACK, interval=7 * 86400,
+            )
+            ENGINE.mark_question(connection, question["id"], ran=True)
+        # Not a signal: this must be found by the ordinary priority selection,
+        # not just by the reserved exploration slot.
+        due = self.question(connection, "due", source=ENGINE.SOURCE_OPERATOR)
+        self.assertEqual(
+            [item["id"] for item in ENGINE.due_questions(connection, limit=3)],
+            [due["id"]],
+        )
+        self.assertEqual(ENGINE.due_questions(connection, limit=0), [])
+
+    def test_exploration_gets_the_first_slot_without_displacing_all_priority_work(self):
+        connection = self.connection()
+        monitors = [self.question(
+            connection, f"monitor-{index}", priority=90,
+            source=ENGINE.SOURCE_PACK, interval=0,
+        ) for index in range(3)]
+        for question in monitors:
+            ENGINE.mark_question(connection, question["id"], ran=True)
+        signals = [self.question(connection, f"signal-{index}") for index in range(3)]
+        scanner = mock.Mock(side_effect=AssertionError("backlog must precede scanning"))
+        for signal in signals:
+            result = ENGINE.cycle(
+                connection, {"probe": self.inconclusive}, self.context(),
+                scanners=[scanner], budget={"max_questions": 3},
+            )
+            selected = [item["question_id"] for item in result["investigated"]]
+            self.assertEqual(selected[0], signal["id"])
+            self.assertEqual(len(set(selected) & {item["id"] for item in monitors}), 2)
+            self.assertEqual(len(selected), 3)
+        scanner.assert_not_called()
+
+    def test_live_shaped_backlog_drains_then_returns_to_quiet_cycles(self):
+        connection = self.connection()
+        for analysis, count, priority in (
+            ("source_disagreement", 5, 80), ("baseline_deviation", 10, 45),
+        ):
+            for index in range(count):
+                question = self.question(
+                    connection, f"{analysis}-{index}", priority=priority,
+                    source=ENGINE.SOURCE_PACK, analysis=analysis, interval=7 * 86400,
+                )
+                ENGINE.mark_question(connection, question["id"], ran=True)
+        monitor = self.question(
+            connection, "wetness", priority=70, source=ENGINE.SOURCE_PACK,
+            analysis="threshold_materiality",
+        )
+        connection.execute(
+            "UPDATE questions SET runs=63, last_run_at=? WHERE id=?",
+            ((self.now - dt.timedelta(hours=7)).isoformat(), monitor["id"]),
+        )
+        connection.commit()
+        signals = [self.question(
+            connection, f"pair-{index}", analysis="lagged_association",
+        ) for index in range(354)]
+        registry = {name: self.inconclusive for name in (
+            "source_disagreement", "baseline_deviation", "threshold_materiality",
+            "lagged_association",
+        )}
+        ENGINE.meta_set(connection, "evidence_signature", "unchanged")
+        ENGINE.meta_set(connection, "last_cycle_at", ENGINE.iso_now())
+        scanner = mock.Mock(side_effect=AssertionError("do not add pairs while draining"))
+        visited = []
+        for _ in range(120):
+            result = ENGINE.cycle(
+                connection, registry, self.context(), signature="unchanged",
+                scanners=[scanner],
+            )
+            if result["skipped"]:
+                break
+            self.assertLessEqual(len(result["investigated"]), 3)
+            visited.extend(item["question_id"] for item in result["investigated"])
+        self.assertTrue(result["skipped"])
+        self.assertEqual(len(visited), 355)
+        self.assertEqual(len(set(visited)), 355)
+        self.assertTrue({item["id"] for item in signals} <= set(visited))
+        self.assertEqual(ENGINE.question_by_id(connection, monitor["id"])["runs"], 64)
+        database = self.root / "state" / "research.db"
+        before = database.stat().st_mtime_ns, connection.total_changes
+        for _ in range(3):
+            self.assertTrue(ENGINE.cycle(
+                connection, registry, self.context(), signature="unchanged",
+                scanners=[scanner],
+            )["skipped"])
+        self.assertEqual((database.stat().st_mtime_ns, connection.total_changes), before)
+        scanner.assert_not_called()
+
+    def test_answered_refused_and_previously_attempted_rows_do_not_wake_backlog(self):
+        connection = self.connection()
+        for status in (ENGINE.QUESTION_ANSWERED, ENGINE.QUESTION_CLOSED):
+            question = self.question(connection, status)
+            ENGINE.mark_question(connection, question["id"], status=status)
+            self.question(connection, status)  # rediscovery must not reopen it
+        attempted = self.question(connection, "attempted", interval=7 * 86400)
+        ENGINE.mark_question(connection, attempted["id"], ran=True)
+        ENGINE.meta_set(connection, "evidence_signature", "same")
+        ENGINE.meta_set(connection, "last_cycle_at", ENGINE.iso_now())
+        before = connection.total_changes
+        self.assertFalse(ENGINE.cycle_needed(connection, "same")[0])
+        self.assertEqual(ENGINE.due_questions(connection), [])
+        self.assertEqual(connection.total_changes, before)
+
+    def test_failed_or_empty_analyses_are_attempted_once_not_perpetual_backlog(self):
+        def failing(ctx):
+            raise ValueError("missing source")
+
+        for name, registry in (
+            ("unknown", {}), ("raises", {"probe": failing}),
+            ("empty", {"probe": lambda ctx: None}),
+        ):
+            with self.subTest(name=name):
+                connection = ENGINE.connect(self.root / name)
+                question = self.question(connection, name)
+                first = ENGINE.cycle(
+                    connection, registry, self.context(), signature="same",
+                )
+                self.assertEqual(len(first["investigated"]), 1)
+                stored = ENGINE.question_by_id(connection, question["id"])
+                self.assertEqual(stored["runs"], 1)
+                self.assertIsNotNone(stored["last_run_at"])
+                self.assertTrue(ENGINE.cycle(
+                    connection, registry, self.context(), signature="same",
+                )["skipped"])
+                connection.close()
+
+    def test_existing_investigations_run_before_slow_scanners(self):
+        connection = self.connection()
+        question = self.question(connection, "due", source=ENGINE.SOURCE_PACK, interval=0)
+        ENGINE.mark_question(connection, question["id"], ran=True)
+        events = []
+        clock = [0.0]
+
+        def analysis(ctx):
+            events.append("analysis")
+            return self.inconclusive(ctx)
+
+        def slow_scan(*args):
+            events.append("scan")
+            clock[0] += 30
+            return []
+
+        with mock.patch.object(ENGINE.time, "monotonic", side_effect=lambda: clock[0]):
+            result = ENGINE.cycle(
+                connection, {"probe": analysis}, self.context(), scanners=[slow_scan],
+            )
+        self.assertEqual(events, ["analysis", "scan"])
+        self.assertEqual(len(result["investigated"]), 1)
+
+    def test_scan_overrun_leaves_backlog_that_runs_before_the_next_scan(self):
+        connection = self.connection()
+        clock = [0.0]
+        budgets = []
+
+        def slow_scan(connection, context, limits):
+            budgets.append(limits["max_seconds"])
+            question = self.question(connection, "discovered")
+            clock[0] += 30
+            return [question]
+
+        later_scanner = mock.Mock()
+        with mock.patch.object(ENGINE.time, "monotonic", side_effect=lambda: clock[0]):
+            first = ENGINE.cycle(
+                connection, {"probe": self.inconclusive}, self.context(),
+                signature="same", scanners=[slow_scan, later_scanner],
+            )
+            second = ENGINE.cycle(
+                connection, {"probe": self.inconclusive}, self.context(),
+                signature="same", scanners=[slow_scan, later_scanner],
+            )
+            third = ENGINE.cycle(
+                connection, {"probe": self.inconclusive}, self.context(), signature="same",
+            )
+        self.assertEqual(first["investigated"], [])
+        self.assertEqual(budgets, [5.0])
+        self.assertEqual(len(second["investigated"]), 1)
+        self.assertTrue(second["scan_deferred"])
+        self.assertTrue(third["skipped"])
+        later_scanner.assert_not_called()
+
+    def test_pack_reconciliation_shares_the_cycle_deadline_and_skips_unchanged_backlog(self):
+        connection = self.connection()
+        clock = [0.0]
+
+        def declare(context):
+            self.assertEqual(context["limits"]["deadline_monotonic"], 20.0)
+            clock[0] += 30
+            return [{"subject": "pack", "claim": "test", "analysis": "probe"}]
+
+        declaration = mock.Mock(side_effect=declare)
+        pack = {"name": "fixture", "questions": declaration}
+        scanner = mock.Mock()
+        registry = {"probe": self.inconclusive, "coverage_gaps": self.inconclusive}
+        with mock.patch.object(RUN, "load_environment", return_value=(
+            [pack], registry, self.context(),
+        )), mock.patch.object(RUN, "collect_scanners", return_value=[scanner]), \
+                mock.patch.object(ENGINE.time, "monotonic", side_effect=lambda: clock[0]):
+            first = RUN.mode_cycle(connection, {"evidence_journal": ""})
+            second = RUN.mode_cycle(connection, {"evidence_journal": ""})
+            third = RUN.mode_cycle(connection, {"evidence_journal": ""})
+        self.assertEqual(first["declared_questions"], 2)
+        self.assertEqual(first["investigated"], [])
+        self.assertEqual(second["declared_questions"], 0)
+        self.assertEqual(len(second["investigated"]), 2)
+        self.assertEqual(third["status"], "skipped")
+        declaration.assert_called_once()
+        scanner.assert_not_called()
+        self.assertEqual(RUN.budget_from({"max_scan_seconds": "2"})["max_scan_seconds"], 2)
+
+    def test_changed_pack_retires_obsolete_work_before_studying_backlog(self):
+        connection = self.connection()
+        context = self.context()
+        contract = self.root / "pack.py"
+        contract.write_text("# initial contract\n", encoding="utf-8")
+        specs = [{"subject": "obsolete", "claim": "removed check", "analysis": "probe",
+                  "priority": 90}]
+        events = []
+
+        def declare(context):
+            events.append("reconcile")
+            return specs
+
+        declaration = mock.Mock(side_effect=declare)
+        pack = {"name": "fixture", "path": str(contract), "questions": declaration}
+        obsolete = RUN.pack_questions(connection, [pack], context)[0]
+        for index in range(10):
+            self.question(connection, f"pending-{index}")
+        initial_signature = ENGINE.evidence_signature(
+            RUN.evidence_paths([pack], context, ENGINE.DEFAULT_BUDGET),
+            extra={"feedback": 0, "packs": ["fixture"]},
+        )
+        ENGINE.meta_set(connection, "evidence_signature", initial_signature)
+        ENGINE.meta_set(connection, "last_cycle_at", ENGINE.iso_now())
+        specs.clear()
+        contract.write_text("# revised contract removes the obsolete check\n", encoding="utf-8")
+        declaration.reset_mock()
+        events.clear()
+
+        def analysis(ctx):
+            events.append("analysis")
+            self.assertNotEqual(ctx["question"]["id"], obsolete["id"])
+            return self.inconclusive(ctx)
+
+        scanner = mock.Mock(side_effect=AssertionError("discovery must remain deferred"))
+        with mock.patch.object(RUN, "load_environment", return_value=(
+            [pack], {"probe": analysis, "coverage_gaps": self.inconclusive}, context,
+        )), mock.patch.object(RUN, "collect_scanners", return_value=[scanner]):
+            changed = RUN.mode_cycle(connection, {"evidence_journal": ""})
+            unchanged = RUN.mode_cycle(connection, {"evidence_journal": ""})
+        stored = ENGINE.question_by_id(connection, obsolete["id"])
+        self.assertEqual(stored["status"], ENGINE.QUESTION_CLOSED)
+        self.assertEqual(stored["runs"], 0)
+        self.assertEqual(events[0], "reconcile")
+        self.assertEqual(changed["declared_questions"], 1)
+        self.assertEqual(unchanged["declared_questions"], 0)
+        self.assertEqual(len(changed["investigated"]), 3)
+        self.assertEqual(len(unchanged["investigated"]), 3)
+        self.assertTrue(changed["scan_deferred"])
+        declaration.assert_called_once()
+        scanner.assert_not_called()
+
+    def test_analyses_receive_one_deadline_including_reconciliation_time(self):
+        connection = self.connection()
+        for index in range(2):
+            self.question(connection, f"pending-{index}")
+        context = self.context(limits={"max_lines": 400, "custom_limit": 7})
+        clock = [100.0]
+        remaining = []
+
+        def reconcile(connection, context, limits):
+            self.assertEqual(limits["deadline_monotonic"], 120.0)
+            clock[0] += 3
+
+        def analysis(ctx):
+            self.assertEqual(ctx["limits"]["deadline_monotonic"], 120.0)
+            self.assertEqual(ctx["limits"]["max_lines"], 17)
+            self.assertEqual(ctx["limits"]["custom_limit"], 7)
+            remaining.append(ctx["limits"]["deadline_monotonic"] - clock[0])
+            clock[0] += 4
+            return self.inconclusive(ctx)
+
+        with mock.patch.object(ENGINE.time, "monotonic", side_effect=lambda: clock[0]):
+            result = ENGINE.cycle(
+                connection, {"probe": analysis}, context, reconcile=reconcile,
+                budget={"max_lines": 17, "max_seconds": 20},
+            )
+        self.assertEqual(len(result["investigated"]), 2)
+        self.assertEqual(remaining, [17.0, 13.0])
+        self.assertEqual(context["limits"], {"max_lines": 400, "custom_limit": 7})
+
+    def test_code_changes_wake_one_quiet_cycle_without_repeated_writes(self):
+        connection = self.connection()
+        code_dir = self.root / "code"
+        code_dir.mkdir()
+        for name in ("engine.py", "analyses.py", "pack.py"):
+            (code_dir / name).write_text("# initial version\n", encoding="utf-8")
+        declaration = mock.Mock(return_value=[])
+        pack = {"name": "fixture", "path": str(code_dir / "pack.py"),
+                "questions": declaration}
+        params = {"evidence_journal": ""}
+        database = self.root / "state" / "research.db"
+        with mock.patch.object(RUN, "_SKILL_DIR", str(code_dir)), \
+                mock.patch.object(RUN, "load_environment", return_value=(
+                    [pack], {"coverage_gaps": self.inconclusive}, self.context(),
+                )), mock.patch.object(RUN, "collect_scanners", return_value=[]):
+            self.assertEqual(RUN.mode_cycle(connection, params)["status"], "success")
+            self.assertEqual(RUN.mode_cycle(connection, params)["status"], "skipped")
+            for name in ("engine.py", "analyses.py", "pack.py"):
+                with self.subTest(code=name):
+                    declaration.reset_mock()
+                    (code_dir / name).write_text("# deployed version changes contract\n", encoding="utf-8")
+                    changed = RUN.mode_cycle(connection, params)
+                    self.assertEqual(changed["status"], "success")
+                    self.assertEqual(changed["declared_questions"], 1)
+                    declaration.assert_called_once()
+                    before = database.stat().st_mtime_ns, connection.total_changes
+                    for _ in range(3):
+                        quiet = RUN.mode_cycle(connection, params)
+                        self.assertEqual(quiet["status"], "skipped")
+                        self.assertFalse(quiet["wrote"])
+                    self.assertEqual(
+                        (database.stat().st_mtime_ns, connection.total_changes), before,
+                    )
+                    declaration.assert_called_once()
+
+    def test_scanner_deadline_does_not_replace_the_analysis_deadline(self):
+        connection = self.connection()
+        clock = [100.0]
+
+        def scanner(connection, context, limits):
+            self.assertEqual(limits["deadline_monotonic"], 105.0)
+            self.assertEqual(context["limits"]["deadline_monotonic"], 105.0)
+            clock[0] += 2
+            return [self.question(connection, "discovered")]
+
+        def analysis(ctx):
+            self.assertEqual(ctx["limits"]["deadline_monotonic"], 120.0)
+            return self.inconclusive(ctx)
+
+        with mock.patch.object(ENGINE.time, "monotonic", side_effect=lambda: clock[0]):
+            result = ENGINE.cycle(
+                connection, {"probe": analysis}, self.context(), scanners=[scanner],
+            )
+        self.assertEqual(len(result["investigated"]), 1)
+
+    def test_explicit_empty_pack_dirs_runs_without_the_private_vineyard_repo(self):
+        self.assertEqual(RUN.pack_directories({"pack_dirs": []}), [])
+        payload = {
+            "mode": "cycle", "state_dir": str(self.root / "state"),
+            "journal_dirs": str(self.journals), "pack_dirs": [],
+            "repo_path": str(self.root / "absent-private-repo"),
+            "evidence_journal": str(self.root / "experiments.jsonl"),
+        }
+        first = self.run_skill(payload)
+        self.assertEqual(first["status"], "success")
+        self.assertEqual(first["packs"], [])
+        self.assertEqual(first["declared_questions"], 1)
+        self.assertEqual(
+            [item["analysis"] for item in first["investigated"]], ["coverage_gaps"],
+        )
+        self.assertEqual(self.run_skill(payload)["status"], "skipped")
+
+    def test_autonomous_follow_ups_share_the_budget_and_wake_the_next_cycle(self):
+        connection = self.connection()
+        ENGINE.open_question(
+            connection, "probe", "test", "probe",
+            {"source": {"kind": "inline", "records": []}},
+        )
+
+        def analysis(ctx):
+            if ctx["params"].get("depth") == "extended":
+                return self.inconclusive(ctx)
+            return {
+                "method": "fixture analysis", "verdict": ENGINE.VERDICT_MATERIAL,
+                "options": [{"id": "deeper_analysis", "cost": "none"}],
+            }
+
+        first = ENGINE.cycle(
+            connection, {"probe": analysis}, self.context(), signature="same",
+            budget={"max_questions": 1},
+        )
+        second = ENGINE.cycle(
+            connection, {"probe": analysis}, self.context(), signature="same",
+            budget={"max_questions": 1},
+        )
+        self.assertEqual(len(first["investigated"]), 1)
+        self.assertEqual(len(second["investigated"]), 1)
+        self.assertEqual(
+            second["investigated"][0]["question_id"],
+            first["autonomous_follow_ups"][0]["question_id"],
+        )
+        self.assertTrue(ENGINE.cycle(
+            connection, {"probe": analysis}, self.context(), signature="same",
+        )["skipped"])
+
+    def test_disabled_investigation_budget_leaves_backlog_untouched(self):
+        connection = self.connection()
+        self.question(connection, "pending")
+        before = connection.total_changes
+        scanner = mock.Mock()
+        for budget in ({"max_questions": 0}, {"max_seconds": 0}):
+            result = ENGINE.cycle(
+                connection, {"probe": self.inconclusive}, self.context(),
+                signature="same", budget=budget, scanners=[scanner],
+            )
+            self.assertTrue(result["skipped"])
+            self.assertFalse(result["wrote"])
+        self.assertEqual(connection.total_changes, before)
+        scanner.assert_not_called()
 
 
 class DecisionAndWatchTest(ResearchTestCase):

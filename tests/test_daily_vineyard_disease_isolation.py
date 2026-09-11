@@ -50,6 +50,73 @@ def report_for(disease):
 
 
 class DailyVineyardDiseaseIsolationTest(unittest.TestCase):
+    def test_legacy_forecast_retains_weather_suitability_label(self):
+        state = report_for("powdery_mildew")["dashboard_state"]
+        summary = MODULE.forecast_prediction_from_state(state, "powdery_mildew")
+        self.assertIn("weather-suitability", summary["message"])
+        self.assertIn("72.0%", summary["message"])
+        self.assertNotIn("conidial", summary["message"])
+
+    def test_cached_guidance_uses_forecast_model_label(self):
+        for stateful_uc in (False, True):
+            with self.subTest(stateful_uc=stateful_uc):
+                state = report_for("powdery_mildew")["dashboard_state"]
+                state["history"][-1]["powdery_risk"] = 0
+                if stateful_uc:
+                    state["powdery_forecast_version"] = "uc_hourly_stateful_v1"
+                with mock.patch.object(MODULE, "load_dashboard_state", return_value=state), mock.patch.object(
+                    MODULE, "plot_path_from_dashboard", return_value="/tmp/powdery_mildew.png"
+                ), mock.patch.object(MODULE, "configured_field_label", return_value="Field 1"):
+                    result = MODULE.fast_cached_standard_report({
+                        "disease": "powdery_mildew", "field": "field_1", "language": "ca",
+                    }, {})
+                guidance = next(line for line in result["send_text"].splitlines() if line.startswith("COMPROVAR PROTECCIÓ:"))
+                self.assertIn("índex conidial" if stateful_uc else "idoneïtat meteorològica", guidance)
+                for english in ("today", "but", "Inspect ", "before", "from PMI"):
+                    self.assertNotIn(english, guidance)
+
+    def test_alert_and_action_units_match_forecast_model(self):
+        for stateful_uc in (False, True):
+            with self.subTest(stateful_uc=stateful_uc):
+                report = report_for("powdery_mildew")
+                if stateful_uc:
+                    report["dashboard_state"]["powdery_forecast_version"] = "uc_hourly_stateful_v1"
+                with mock.patch.object(MODULE, "configured_field_label", return_value="Field 1"), mock.patch.object(
+                    MODULE, "treatment_history_line", return_value=""
+                ):
+                    message = MODULE.risk_alert_summary_message("field_1", [report], [report], 70)
+                alert_line = next(line for line in message.splitlines() if line.startswith("⚠️ Powdery"))
+                action_line = next(line for line in message.splitlines() if "forecast peaks at" in line)
+                units = "72.0/100" if stateful_uc else "72.0%"
+                self.assertIn(units, alert_line)
+                self.assertIn(units, action_line)
+                self.assertIn("conidial index" if stateful_uc else "weather-suitability", alert_line)
+
+    def test_stateful_uc_forecast_is_localized_as_index(self):
+        state = {"powdery_forecast_version": "uc_hourly_stateful_v1", "forecast": [
+            {"day": "2026-09-11", "powdery_projection": 20},
+            {"day": "2026-09-14", "powdery_projection": 80},
+        ]}
+        summary = MODULE.forecast_prediction_from_state(state, "powdery_mildew")
+        message = MODULE.localize_text(summary["message"], "ca")
+        self.assertIn("índex conidial UC d'oïdi", message)
+        self.assertIn("primer dia amb >=70/100 el 2026-09-14", message)
+        self.assertNotIn("first", message)
+        self.assertNotIn("%", message)
+        self.assertNotIn("suitability", message)
+
+    def test_stateful_uc_guidance_is_fully_catalan(self):
+        message = MODULE.localize_text(
+            "CHECK PROTECTION: today's UC risk is low, but powdery UC conidial index reaches "
+            "high on 2026-09-14. Inspect canopy and confirm active protection "
+            "before that date; do not treat automatically from PMI alone.", "ca"
+        )
+        self.assertIn("avui el risc UC és baix", message)
+        self.assertIn("Inspeccioneu el dosser", message)
+        self.assertIn("el 2026-09-14", message)
+        for english in ("today", "but", "Inspect ", "before", "from PMI"):
+            self.assertNotIn(english, message)
+
     def test_catalan_localizer_repairs_legacy_mixed_overview(self):
         legacy = (
             "🍇 Míldiu overview\n"

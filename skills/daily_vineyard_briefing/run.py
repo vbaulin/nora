@@ -68,6 +68,12 @@ def preferred_language(repo_path, field_id="", params=None):
 
 
 CA_REPLACEMENTS = [
+    ("CHECK PROTECTION: today's UC risk is low, but powdery weather suitability reaches ",
+     "COMPROVAR PROTECCIÓ: avui el risc UC és baix, però la idoneïtat meteorològica per a l'oïdi arriba a "),
+    ("CHECK PROTECTION: today's UC risk is low, but powdery UC conidial index reaches ",
+     "COMPROVAR PROTECCIÓ: avui el risc UC és baix, però l'índex conidial UC d'oïdi arriba a "),
+    ("Inspect canopy and confirm active protection before that date; do not treat automatically from PMI alone.",
+     "Inspeccioneu el dosser i comproveu la protecció vigent abans d'aquesta data; el PMI per si sol no indica tractar."),
     ("Downy mildew overview", "Resum de míldiu"),
     ("Powdery mildew overview", "Resum d'oïdi"),
     ("Míldiu overview", "Resum de míldiu"),
@@ -129,6 +135,9 @@ CA_REPLACEMENTS = [
     ("Disease forecast:", "Previsió de malaltia:"),
     ("Downy daily disease forecast", "Previsió diària de míldiu"),
     ("Powdery weather-suitability forecast", "Previsió d'idoneïtat meteorològica per a l'oïdi"),
+    ("Powdery UC conidial-index forecast", "Previsió de l'índex conidial UC d'oïdi"),
+    ("powdery UC conidial index reaches", "l'índex conidial UC d'oïdi arriba a"),
+    ("forecast UC conidial index", "índex conidial UC previst"),
     ("Forecast prediction", "Previsió de malaltia"),
     ("maximum", "màxim"),
     ("Goidanich daily risk", "Risc diari Goidanich"),
@@ -322,6 +331,9 @@ def localize_text(text, language):
         out,
     )
     out = re.sub(r"\bon (\d{4}-\d{2}-\d{2})", r"el \1", out)
+    out = re.sub(r"\bfirst >=([0-9]+)/100 el (\d{4}-\d{2}-\d{2})", r"primer dia amb >=\1/100 el \2", out)
+    out = re.sub(r"\breaches ([0-9.]+/100) el (\d{4}-\d{2}-\d{2})", r"arriba a \1 el \2", out)
+    out = re.sub(r"\bis ([0-9.]+/100) el (\d{4}-\d{2}-\d{2}) and", r"és \1 el \2 i", out)
     out = re.sub(
         r"\bfirst >=([0-9]+)% el (\d{4}-\d{2}-\d{2})",
         r"primer dia amb >=\1% el \2",
@@ -1332,8 +1344,12 @@ def fast_cached_standard_report(params, dashboard):
                 "WATCH: inspect within 24-48h and check treatment records before deciding on protection."
             )
         elif forecast_severity in {"high", "watch"} and forecast_day:
+            forecast_label = (
+                "powdery UC conidial index" if state.get("powdery_forecast_version")
+                else "powdery weather suitability"
+            )
             guidance = (
-                f"CHECK PROTECTION: today's UC risk is low, but powdery weather suitability reaches "
+                f"CHECK PROTECTION: today's UC risk is low, but {forecast_label} reaches "
                 f"{forecast_severity} on {forecast_day}. Inspect canopy and confirm active protection "
                 "before that date; do not treat automatically from PMI alone."
             )
@@ -1551,7 +1567,10 @@ def forecast_prediction_from_state(state, disease):
     forecast = state.get("forecast") if isinstance(state, dict) else []
     if disease == "powdery_mildew":
         key = "powdery_projection"
-        label = "Powdery weather-suitability forecast"
+        label = (
+            "Powdery UC conidial-index forecast" if state.get("powdery_forecast_version")
+            else "Powdery weather-suitability forecast"
+        )
     else:
         key = "goidanich_daily_projection"
         label = "Downy daily disease forecast"
@@ -1583,6 +1602,8 @@ def forecast_prediction_from_state(state, disease):
     else:
         severity = "low"
         message = f"{label}: LOW; maximum {max_point['risk']:.1f}% on {max_point['day']}."
+    if disease == "powdery_mildew" and state.get("powdery_forecast_version"):
+        message = message.replace("%", "/100")
     return {
         "available": True,
         "severity": severity,
@@ -1796,6 +1817,8 @@ def future_action_message(summaries, alert_reports, high_threshold):
             peak_day = future.get("day")
             peak = format_percent(future.get("risk"))
             if disease == "powdery_mildew":
+                if (report.get("dashboard_state") or {}).get("powdery_forecast_version"):
+                    peak = f"{float(future['risk']):.1f}/100"
                 actions.append(
                     f"{title}: before {first_day}, inspect leaves and bunch zone and verify sulfur/protection cover; "
                     f"forecast peaks at {peak} on {peak_day}."
@@ -1874,12 +1897,16 @@ def risk_alert_summary_message(field, reports, alert_reports, high_threshold, re
                 )
             else:
                 if disease == "powdery_mildew":
+                    stateful_uc = bool((report.get("dashboard_state") or {}).get("powdery_forecast_version"))
+                    label = "forecast UC conidial index" if stateful_uc else "forecast weather-suitability for UC powdery mildew"
+                    peak = f"{float(future['risk']):.1f}/100" if stateful_uc else format_percent(future["risk"])
                     start = ""
                     if future.get("start_day") and future.get("start_value") is not None:
-                        start = f" is {format_percent(future.get('start_value'))} on {future.get('start_day')} and"
+                        start_value = f"{float(future['start_value']):.1f}/100" if stateful_uc else format_percent(future["start_value"])
+                        start = f" is {start_value} on {future.get('start_day')} and"
                     lines.append(
-                        f"⚠️ {title}: forecast weather-suitability for UC powdery mildew{start} "
-                        f"reaches {format_percent(future.get('risk'))} on {future.get('day')} "
+                        f"⚠️ {title}: {label}{start} "
+                        f"reaches {peak} on {future.get('day')} "
                         "(watch context, not disease probability and not a rain infection event)."
                     )
                 else:

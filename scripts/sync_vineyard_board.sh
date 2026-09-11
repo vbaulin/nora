@@ -82,6 +82,7 @@ if [ -d "$GOIDANICH_ROOT" ]; then
     personalized_model.py \
     personalized_predict.py \
     powdery_mildew.py \
+    powdery_uc.py \
     product_catalog.py \
     record_feedback.py \
     rossi.py \

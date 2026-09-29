@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Software that runs experiments, keeps the evidence honest, and asks you only when the answer would change something.">
+  <meta name="description" content="Connect experiments, observations, automatic investigations, and useful results with nora.">
   <meta name="theme-color" content="#0b1410">
-  <title>Build an Autonomous Research Executor / nora</title>
+  <title>Build an Autonomous Research Orchestrator / nora</title>
   <link rel="stylesheet" href="assets/site.css">
 </head>
 <body class="home">
@@ -22,8 +22,8 @@
         <header class="home-hero">
           <div class="hero-content">
             <p class="eyebrow">nora tutorial</p>
-            <h1>Build an Autonomous Research Executor</h1>
-            <p>Software that runs experiments, keeps the evidence honest, and asks you only when the answer would change something.</p>
+            <h1>Build an Autonomous Research Orchestrator</h1>
+            <p>Connect experiments, observations, automatic investigations, and useful results with nora.</p>
             <div class="hero-links">
               <a class="primary-link" href="01-reasoning-and-execution.html">Start chapter 1</a>
               <a class="secondary-link" href="https://github.com/vbaulin/nora">View source</a>
@@ -33,38 +33,108 @@
         
   <details class="mobile-nav">
     <summary>Browse chapters</summary>
-    <nav class="mobile-chapter-links" aria-label="Tutorial chapters"><a class="active" href="index.html" aria-current="page">Overview</a><a class="" href="01-reasoning-and-execution.html">1. Reasoning and Deterministic Execution</a><a class="" href="02-task-contract.html">2. Tasks, Steps, and Journals</a><a class="" href="03-skill-lifecycle.html">3. Skills and the Hardware Boundary</a><a class="" href="04-evidence-release.html">4. Evidence Memory and Release Gates</a><a class="" href="05-proactive-dialogue.html">5. Proactive Dialogue and Confirmation</a><a class="" href="06-research-and-adaptation.html">6. Research the Evidence on Idle Time</a><a class="" href="07-run-an-experiment.html">7. Run and Extend an Experiment</a><a class="" href="08-vineyard-guard.html">8. Adapt It to Your Own Domain</a></nav>
+    <nav class="mobile-chapter-links" aria-label="Tutorial chapters"><a class="active" href="index.html" aria-current="page">Overview</a><a class="" href="01-reasoning-and-execution.html">1. Give the AI a Laboratory, Not a Shell</a><a class="" href="02-task-contract.html">2. Turn a Question into a Repeatable Experiment</a><a class="" href="03-skill-lifecycle.html">3. Teach Nora a New Instrument</a><a class="" href="04-evidence-release.html">4. Keep the Scientific Notebook Trustworthy</a><a class="" href="05-proactive-dialogue.html">5. Let Evidence Start the Conversation</a><a class="" href="06-research-and-adaptation.html">6. Use Idle Time for Discovery</a><a class="" href="07-run-an-experiment.html">7. Run Your First Observer</a><a class="" href="08-vineyard-guard.html">8. Build an Application for Your Domain</a></nav>
   </details>
   <div class="docs-shell">
     <aside class="sidebar">
       <p class="sidebar-label">Tutorial chapters</p>
-      <nav class="chapter-links" aria-label="Tutorial chapters"><a class="active" href="index.html" aria-current="page">Overview</a><a class="" href="01-reasoning-and-execution.html">1. Reasoning and Deterministic Execution</a><a class="" href="02-task-contract.html">2. Tasks, Steps, and Journals</a><a class="" href="03-skill-lifecycle.html">3. Skills and the Hardware Boundary</a><a class="" href="04-evidence-release.html">4. Evidence Memory and Release Gates</a><a class="" href="05-proactive-dialogue.html">5. Proactive Dialogue and Confirmation</a><a class="" href="06-research-and-adaptation.html">6. Research the Evidence on Idle Time</a><a class="" href="07-run-an-experiment.html">7. Run and Extend an Experiment</a><a class="" href="08-vineyard-guard.html">8. Adapt It to Your Own Domain</a></nav>
+      <nav class="chapter-links" aria-label="Tutorial chapters"><a class="active" href="index.html" aria-current="page">Overview</a><a class="" href="01-reasoning-and-execution.html">1. Give the AI a Laboratory, Not a Shell</a><a class="" href="02-task-contract.html">2. Turn a Question into a Repeatable Experiment</a><a class="" href="03-skill-lifecycle.html">3. Teach Nora a New Instrument</a><a class="" href="04-evidence-release.html">4. Keep the Scientific Notebook Trustworthy</a><a class="" href="05-proactive-dialogue.html">5. Let Evidence Start the Conversation</a><a class="" href="06-research-and-adaptation.html">6. Use Idle Time for Discovery</a><a class="" href="07-run-an-experiment.html">7. Run Your First Observer</a><a class="" href="08-vineyard-guard.html">8. Build an Application for Your Domain</a></nav>
       <div class="sidebar-note">
         <strong>Evidence rule</strong>
         <span>Observed, confirmed, sourced, and proposed are different states.</span>
       </div>
     </aside>
     <main id="content" class="content">
-      <p>nora runs experiments, keeps the evidence honest, and asks you only when the
-answer would change something.</p>
-<p>It is not a chatbot. Nothing here waits for a prompt: you describe an
-experiment once, a deterministic runtime performs it on a schedule, and the
-results are studied without anyone opening a conversation.</p>
-<p>The domain is yours. A vineyard board, a bench rig with a light sensor, and a
-cloud VM watching an uploaded dataset run the same engine and differ only in
-configuration.</p>
-<h2 id="the-whole-idea-in-one-picture">The whole idea in one picture</h2>
-<p>A board that samples once an hour is idle for fifty-nine minutes. nora spends a
-few of those seconds reading what it already recorded, and speaks up only when
-something is both real and worth your time.</p>
-<p><img alt="The research loop: signals and feedback become a question, a bounded analysis produces a finding, and the verdict decides who hears about it" src="assets/readme/research-loop.svg"></p>
-<p>Most of what it finds, it keeps to itself. That is the feature.</p>
-<h2 id="try-it-in-sixty-seconds">Try it in sixty seconds</h2>
-<p>The research engine is standard-library Python, so the core loop runs on your
-laptop with no board and no install. Clone the repository, then create a
-journal that looks like something a sensor task would have written:</p>
-<pre><code class="language-bash">mkdir -p /tmp/nora-demo/monitors &amp;&amp; python3 - &lt;&lt;'PY'
-import json, datetime as dt, random
+      <p>Suppose you need to follow a sample for three days, a fermentation for two
+weeks, a machine through hundreds of cycles, or a vineyard through a growing
+season. The difficult part is rarely taking one measurement. It is taking the
+same measurement reliably, preserving its context, noticing an unexpected
+change, and deciding what should happen next.</p>
+<p>This tutorial builds that system with Nora.</p>
+<p>By the end, your observer will be able to:</p>
+<ul>
+<li>run a declared experiment on a schedule without keeping an LLM online;</li>
+<li>collect measurements, images, audio, model outputs, and task outcomes;</li>
+<li>examine its own journals for shifts, gaps, saturation, disagreements, and
+  relationships that were not named in advance;</li>
+<li>present a finding with the measurements that support it;</li>
+<li>ask a person one resolvable question through chat or Telegram;</li>
+<li>turn a confirmed reply into structured scientific context; and</li>
+<li>learn a new sensor or analysis method through validation and repeated tests.</li>
+</ul>
+<p>The executor and research engine run on a small RISC-V board, a laptop, or a
+cloud VM. Start with your own files: physical instruments, Telegram, Supabase,
+and Goidanich are optional. Application chapters add domain-specific meaning
+and communication after the general research loop is working.</p>
+<h2 id="begin-with-a-research-situation">Begin with a Research Situation</h2>
+<p>Choose one of these as a mental model. You can change applications later.</p>
+<table>
+<thead>
+<tr>
+<th>Situation</th>
+<th>Repetitive work Nora can take over</th>
+<th>Judgment that remains human</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Microscope</strong></td>
+<td>Capture, focus check, segmentation, growth metrics, denser sampling after change</td>
+<td>Whether a morphology is scientifically meaningful</td>
+</tr>
+<tr>
+<td><strong>Fermentation</strong></td>
+<td>Temperature, image and audio trends, batch comparison, missing-sample detection</td>
+<td>Manual density result, intervention, batch interpretation</td>
+</tr>
+<tr>
+<td><strong>Machine</strong></td>
+<td>Startup sequence, indicator reading, audio or vibration baseline, repeat measurement</td>
+<td>Safety decision, maintenance authorization</td>
+</tr>
+<tr>
+<td><strong>Field station</strong></td>
+<td>Weather, canopy images, model runs, plots, cross-field comparison</td>
+<td>Scouting result, operation, local agronomic context</td>
+</tr>
+<tr>
+<td><strong>Uploaded dataset</strong></td>
+<td>Schema discovery, anomaly screening, baseline comparison, candidate relationships</td>
+<td>Study design, external validity, causal interpretation</td>
+</tr>
+</tbody>
+</table>
+<p>The tutorials use all five examples, but every chapter produces a reusable
+piece of one system.</p>
+<h2 id="the-finished-experience">The Finished Experience</h2>
+<p>A successful deployment is quiet most of the time.</p>
+<pre><code class="language-text">08:00  The observer completes its scheduled measurements.
+08:02  New rows and artifacts enter the local notebook.
+08:03  The research engine compares them with the subject's own history.
+08:04  Ordinary variation is stored without a notification.
+14:20  A persistent change appears in one channel.
+14:21  Related channels and recent operations are checked locally.
+14:22  The remaining uncertainty would change the next experiment.
+14:23  One evidence-linked question reaches the operator.
+14:41  The operator answers in ordinary language and confirms the structured record.
+14:42  The next bounded experiment is queued.
+</code></pre>
+<p>This is proactive computing in a scientific setting. The software does not
+need a person to remember the right question at the right time. It also does
+not decide that a correlation is causal or that a proposed operation occurred.</p>
+<p><img alt="The research loop: stored signals and feedback become a question, a bounded analysis produces a finding, and only a material unresolved result reaches a person" src="assets/readme/research-loop.svg"></p>
+<h2 id="try-the-local-research-loop">Try the Local Research Loop</h2>
+<p>The engine uses standard-library Python, so this demonstration needs no board
+and no account.</p>
+<pre><code class="language-bash">git clone https://github.com/vbaulin/nora.git
+cd nora
+mkdir -p /tmp/nora-demo/monitors
+
+python3 - &lt;&lt;'PY'
+import datetime as dt
+import json
+import random
+
 random.seed(1)
 now = dt.datetime.now(dt.timezone.utc)
 rows = [
@@ -76,258 +146,209 @@ rows = [
     for i in range(48)
 ]
 open(&quot;/tmp/nora-demo/monitors/light_probe.jsonl&quot;, &quot;w&quot;).write(
-    &quot;\n&quot;.join(json.dumps(row) for row in rows))
+    &quot;\n&quot;.join(json.dumps(row) for row in rows)
+)
 PY
+
+printf '%s' '{&quot;mode&quot;:&quot;cycle&quot;,&quot;state_dir&quot;:&quot;/tmp/nora-demo/state&quot;,&quot;journal_dirs&quot;:&quot;/tmp/nora-demo/monitors&quot;,&quot;pack_dirs&quot;:[]}' \
+  | ./skills/research_agent/run.sh
 </code></pre>
-<p>Now let the board research it:</p>
-<pre><code class="language-bash">printf '%s' '{&quot;mode&quot;:&quot;cycle&quot;,&quot;state_dir&quot;:&quot;/tmp/nora-demo/state&quot;,&quot;journal_dirs&quot;:&quot;/tmp/nora-demo/monitors&quot;,&quot;evidence_journal&quot;:&quot;/tmp/nora-demo/experiments.jsonl&quot;}' | ./skills/research_agent/run.sh
+<p>The light values repeatedly reach 100. The engine identifies a possible
+measurement ceiling:</p>
+<pre><code class="language-json">{
+  &quot;status&quot;: &quot;success&quot;,
+  &quot;raised&quot;: [&quot;lux piles up against 100 instead of passing it&quot;],
+  &quot;investigated&quot;: [{
+    &quot;subject&quot;: &quot;light_probe&quot;,
+    &quot;analysis&quot;: &quot;ceiling_saturation&quot;,
+    &quot;sample_size&quot;: 48,
+    &quot;verdict&quot;: &quot;material_unresolved&quot;
+  }]
+}
 </code></pre>
-<pre><code class="language-json">{&quot;status&quot;: &quot;success&quot;, &quot;mode&quot;: &quot;cycle&quot;,
- &quot;raised&quot;: [&quot;lux piles up against 100 instead of passing it&quot;],
- &quot;investigated&quot;: [{&quot;subject&quot;: &quot;light_probe&quot;, &quot;analysis&quot;: &quot;ceiling_saturation&quot;,
-                   &quot;verdict&quot;: &quot;material_unresolved&quot;, &quot;sample_size&quot;: 48,
-                   &quot;open_question&quot;: &quot;whether the channel is clipping at its range&quot;}],
- &quot;safety&quot;: &quot;Findings are evidence about stored data. No action was taken and no message was sent.&quot;}
+<p>Nobody supplied a rule about <code>lux</code>. Nora inspected the timestamped numeric
+channels and selected an analysis that matched the observed shape. The
+temperature values did not support a finding, so the engine said nothing about
+them.</p>
+<p>Read the saved studies with <code>mode=findings</code>. Keep the loop running with the
+<a href="https://github.com/vbaulin/nora/blob/main/deploy/README.md#unattended-research">unattended research service</a>.
+Each cycle studies a bounded part of the queue, including an untested
+discovery. Computation-only follow-ups happen locally; a person is involved
+when an observation, interpretation, or changed physical procedure needs them.</p>
+<p>The generic engine returns structured findings. A human-facing application
+adds its own explanation and delivery rules; the vineyard chapter demonstrates
+that layer through Telegram.</p>
+<h2 id="why-a-small-local-observer-changes-the-cost-of-research">Why a Small Local Observer Changes the Cost of Research</h2>
+<p>Many studies fail to collect dense longitudinal evidence because expert time,
+instrument integration, network access, or cloud processing is limited. A
+small local runtime changes the division of labor:</p>
+<ul>
+<li>instruments perform the repeated observation close to the source;</li>
+<li>compact journals preserve months of measurements without one LLM call per
+  sample;</li>
+<li>local analyses remove routine false alarms before they consume attention;</li>
+<li>confirmed human observations enter the same timeline as sensor and model
+  results; and</li>
+<li>reusable skills reduce the cost of connecting the next instrument.</li>
+</ul>
+<p>This does not make a low-cost board equivalent to a laboratory instrument. It
+makes the board a persistent assistant around the instrument: one that can
+follow a method, retain context, and prepare the next decision.</p>
+<h2 id="what-you-will-build">What You Will Build</h2>
+<pre><code class="language-mermaid">flowchart LR
+    Q[&quot;Question&quot;] --&gt; T[&quot;Repeatable experiment&quot;]
+    T --&gt; I[&quot;Instrument or dataset&quot;]
+    I --&gt; N[&quot;Local evidence notebook&quot;]
+    N --&gt; R[&quot;Automatic investigation&quot;]
+    R --&gt; F{&quot;Finding changes a decision?&quot;}
+    F --&gt;|no| N
+    F --&gt;|yes| H[&quot;Human question&quot;]
+    H --&gt; D[&quot;Confirmed decision or observation&quot;]
+    D --&gt; T
 </code></pre>
-<p>Nobody told it to look at <code>lux</code>. It read the journal, noticed that the values
-pile up against 100 instead of passing it, checked whether that pile-up is a
-real wall or just the top of a range, and produced a finding it cannot settle
-alone. <code>temp_c</code> varied normally, so it produced nothing — which is most of the
-job.</p>
-<h2 id="where-it-runs">Where it runs</h2>
-<p>You just ran it on a laptop. Nothing about the engine assumes a board.</p>
+<p>Nora uses four cooperating parts:</p>
+<table>
+<thead>
+<tr>
+<th>Part</th>
+<th>What you experience</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>PicoClaw</strong></td>
+<td>Chat, Telegram, model selection, skill discovery, explanations, and the web interface.</td>
+</tr>
+<tr>
+<td><strong>nano-os-agent</strong></td>
+<td>The process that keeps tasks running, handles temporary failures, and records what happened.</td>
+</tr>
+<tr>
+<td><strong>Research engine</strong></td>
+<td>The local investigator that compares series and decides whether a finding deserves attention.</td>
+</tr>
+<tr>
+<td><strong>Application pack</strong></td>
+<td>The scientific vocabulary, subject identities, models, and confirmation rules for your use case.</td>
+</tr>
+</tbody>
+</table>
+<h2 id="learning-path">Learning Path</h2>
+<p>The chapter titles follow what you will accomplish, not the repository layout.</p>
+<ol>
+<li><a href="01-reasoning-and-execution.html">Give the AI a laboratory, not a shell</a>: connect open-ended reasoning to stable physical execution.</li>
+<li><a href="02-task-contract.html">Turn a question into a repeatable experiment</a>: describe steps, expected results, retries, and local monitoring.</li>
+<li><a href="03-skill-lifecycle.html">Teach Nora a new instrument</a>: package, test, and reuse a sensor or analysis capability.</li>
+<li><a href="04-evidence-release.html">Keep the scientific notebook trustworthy</a>: preserve source, freshness, uncertainty, and failed experiments.</li>
+<li><a href="05-proactive-dialogue.html">Let evidence start the conversation</a>: ask one question with enough context for an ordinary-language reply.</li>
+<li><a href="06-research-and-adaptation.html">Use idle time for discovery</a>: find patterns automatically, test them locally, and remember refuted leads.</li>
+<li><a href="07-run-an-experiment.html">Run your first observer</a>: start on a laptop, move to a board, and inspect the resulting artifacts.</li>
+<li><a href="08-vineyard-guard.html">Build an application for your domain</a>: add your own subjects and questions; use Vineyard Guard as a complete field example.</li>
+</ol>
+<h2 id="what-the-system-can-learn">What the System Can Learn</h2>
+<p>Several different processes produce durable change. The distinction matters
+when you interpret the result.</p>
+<table>
+<thead>
+<tr>
+<th>Learning process</th>
+<th>What changes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Evidence memory</strong></td>
+<td>New measurements, images, task results, and confirmed observations join the subject's timeline.</td>
+</tr>
+<tr>
+<td><strong>Research memory</strong></td>
+<td>Supported findings and refuted candidate relationships affect what the engine investigates next.</td>
+</tr>
+<tr>
+<td><strong>Sampling adaptation</strong></td>
+<td>A declared policy changes sampling density or proposes a follow-up experiment within set limits.</td>
+</tr>
+<tr>
+<td><strong>Skill learning</strong></td>
+<td>A tested decoder, instrument action, or analysis becomes a reusable capability.</td>
+</tr>
+<tr>
+<td><strong>Model learning</strong></td>
+<td>An application fits versioned parameters from labelled data and records local evaluation.</td>
+</tr>
+<tr>
+<td><strong>Federated learning</strong></td>
+<td>An application may exchange selected model updates while measurements remain local.</td>
+</tr>
+<tr>
+<td><strong>Human correction</strong></td>
+<td>A confirmed label or operation changes the evidence available to later analyses.</td>
+</tr>
+</tbody>
+</table>
+<p>None of these turns temporal order into causality. A controlled experiment,
+independent measurement, or appropriate statistical design is still required
+for a causal claim.</p>
+<h2 id="where-nora-runs">Where Nora Runs</h2>
 <table>
 <thead>
 <tr>
 <th></th>
-<th>Small board</th>
+<th>Edge board</th>
 <th>Laptop</th>
 <th>Cloud VM</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>Task executor</td>
+<td>Experiment runner</td>
 <td>yes</td>
 <td>yes</td>
 <td>yes</td>
 </tr>
 <tr>
-<td>Research engine and analyses</td>
+<td>Research engine</td>
 <td>yes</td>
 <td>yes</td>
 <td>yes</td>
 </tr>
 <tr>
-<td>Domain packs and adapters</td>
+<td>Application packs</td>
 <td>yes</td>
 <td>yes</td>
 <td>yes</td>
 </tr>
 <tr>
 <td>Camera, NPU, I2C, GPIO, audio</td>
-<td>yes</td>
-<td>no</td>
-<td>no</td>
+<td>when attached</td>
+<td>usually no</td>
+<td>usually no</td>
 </tr>
 <tr>
-<td>Where measurements come from</td>
-<td>attached sensors</td>
-<td>files you provide</td>
-<td>APIs, uploads, a database</td>
+<td>Typical evidence source</td>
+<td>local instruments</td>
+<td>files and development devices</td>
+<td>APIs, uploads, databases</td>
 </tr>
 </tbody>
 </table>
-<p>The executor is one static Go binary — <code>GOOS=linux GOARCH=amd64</code> for an
-ordinary cloud VM, <code>arm64</code> for Oracle Ampere or a Raspberry Pi, <code>riscv64</code> for
-the LicheeRV Nano — and the research engine is standard-library Python. Skills
-that need peripherals declare <code>requires_hardware: true</code> and are skipped with a
-stated reason on a host that has none, instead of failing inside a driver.</p>
-<p>The board matters when the experiment is physical: a canopy, a fermenter, a
-machine that vibrates. When measurements arrive over the network, the same
-runtime does the same work on a VM that costs nothing.
-<a href="https://github.com/vbaulin/nora/tree/main/deploy"><code>deploy/</code></a> has the systemd
-unit, the container file, and the Oracle Cloud walkthrough.</p>
-<h2 id="why-it-works-this-way">Why it works this way</h2>
-<p>An unattended board has a great deal of time and very little to say. Two easy
-failure modes follow: it stays silent until someone thinks to ask, or it
-reports every threshold crossing and gets muted. Neither is research.</p>
-<p>Four verdicts decide who hears about a finding:</p>
-<table>
-<thead>
-<tr>
-<th>Verdict</th>
-<th>Meaning</th>
-<th>Reaches a human</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>material_unresolved</code></td>
-<td>Real, decision-relevant, unanswerable from local evidence</td>
-<td>Yes</td>
-</tr>
-<tr>
-<td><code>not_material</code></td>
-<td>Real, but it changed no decision</td>
-<td>No</td>
-</tr>
-<tr>
-<td><code>resolved_local</code></td>
-<td>Already answered by evidence on the board</td>
-<td>No</td>
-</tr>
-<tr>
-<td><code>insufficient_data</code></td>
-<td>The analysis could not run</td>
-<td>No</td>
-</tr>
-</tbody>
-</table>
-<p>The last row is the one that keeps an agent honest. A board that cannot check
-something has not discovered anything, and must not turn its own blind spot
-into a request for attention or hardware.</p>
-<h2 id="core-abstractions">Core abstractions</h2>
-<p>The chapter order follows the dependency structure of the code, not the
-directory tree.</p>
-<table>
-<thead>
-<tr>
-<th>Abstraction</th>
-<th>Question it answers</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>Reasoning/execution boundary</td>
-<td>Which decisions belong to an LLM, and which to a deterministic runtime?</td>
-</tr>
-<tr>
-<td>Task contract</td>
-<td>How is an experiment made explicit, repeatable, and time-bounded?</td>
-</tr>
-<tr>
-<td>Skill lifecycle</td>
-<td>How does a new capability become trusted for unattended use?</td>
-</tr>
-<tr>
-<td>Evidence release</td>
-<td>Which results may become current facts, and which stay quarantined?</td>
-</tr>
-<tr>
-<td>Proactive dialogue</td>
-<td>How does new evidence start a precise human interaction without acting?</td>
-</tr>
-<tr>
-<td>Autonomous research</td>
-<td>How does the board use idle time to answer its own questions?</td>
-</tr>
-<tr>
-<td>Experimental operation</td>
-<td>How do you run, inspect, and extend a first experiment?</td>
-</tr>
-<tr>
-<td>Domain packs</td>
-<td>How does a field such as viticulture plug in without defining the runtime?</td>
-</tr>
-</tbody>
-</table>
-<h2 id="learning-path">Learning path</h2>
-<ol>
-<li><a href="01-reasoning-and-execution.html">Separate reasoning from execution</a> — why an
-   LLM must not hold the sampling loop.</li>
-<li><a href="02-task-contract.html">Encode an experiment as a task</a> — YAML steps,
-   repeats, journals.</li>
-<li><a href="03-skill-lifecycle.html">Validate and promote reusable skills</a> — how a new
-   capability earns unattended use.</li>
-<li><a href="04-evidence-release.html">Release evidence without overstating it</a> — the
-   difference between a reading and a fact.</li>
-<li><a href="05-proactive-dialogue.html">Turn a change into one confirmable proposal</a> —
-   asking a human well, and rarely.</li>
-<li><a href="06-research-and-adaptation.html">Research the evidence on idle time</a> — the
-   engine, the analyses, and a worked study.</li>
-<li><a href="07-run-an-experiment.html">Run and extend a first experiment</a> — laptop first,
-   then hardware.</li>
-<li><a href="08-vineyard-guard.html">Adapt it to your own domain</a> — write a pack; read the
-   vineyard one as a complete example.</li>
-</ol>
-<h2 id="what-learning-means">What learning means</h2>
-<p>This codebase uses <em>learning</em> for several distinct processes. They should not
-be collapsed into one claim.</p>
-<table>
-<thead>
-<tr>
-<th>Process</th>
-<th>Durable output</th>
-<th>What it does not prove</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>Evidence memory</td>
-<td>Timestamped observations, artifacts, provenance</td>
-<td>Why an observation occurred</td>
-</tr>
-<tr>
-<td>Autonomous research</td>
-<td>A finding with a verdict and its limitations</td>
-<td>That the finding generalizes beyond the window</td>
-</tr>
-<tr>
-<td>Hypothesis formation</td>
-<td>A tested lead-lag relationship between two series</td>
-<td>That the driver causes the response</td>
-</tr>
-<tr>
-<td>Research policy</td>
-<td>Which analyses have been worth running on this board</td>
-<td>That a demoted analysis is worthless elsewhere</td>
-</tr>
-<tr>
-<td>Coverage register</td>
-<td>The measurements this board lacks, ranked</td>
-<td>That adding one would make its answer positive</td>
-</tr>
-<tr>
-<td>Protocol adaptation</td>
-<td>A bounded change to sampling or a next test</td>
-<td>That the revised protocol is universally better</td>
-</tr>
-<tr>
-<td>Skill learning</td>
-<td>A validated and promoted capability</td>
-<td>That every future run will pass</td>
-</tr>
-<tr>
-<td>Model learning</td>
-<td>Versioned fitted parameters and evaluation evidence</td>
-<td>That an LLM explanation is a trained model</td>
-</tr>
-<tr>
-<td>Federated learning</td>
-<td>A shared model plus its measured local calibration</td>
-<td>That it performs the same on a board that did not contribute</td>
-</tr>
-<tr>
-<td>Human correction</td>
-<td>A confirmed label, operation, or outcome</td>
-<td>Causality between an action and a later state</td>
-</tr>
-</tbody>
-</table>
-<p>The rest of the tutorial keeps these meanings explicit.</p>
-<h2 id="method-note">Method note</h2>
-<p>The chapter map uses the abstraction-first, relationship-first structure of
+<p>The static Go executor builds for <code>riscv64</code>, <code>amd64</code>, and <code>arm64</code>. Skills
+that need hardware identify that requirement and remain inactive on a host
+without the device. The <a href="https://github.com/vbaulin/nora/blob/main/deploy/README.md">off-board deployment guide</a>
+covers systemd, containers, and cloud VMs.</p>
+<h2 id="continue">Continue</h2>
+<p>Start with <a href="01-reasoning-and-execution.html">Chapter 1: Give the AI a laboratory, not a shell</a>.</p>
+<p>For a compact version of the entire course, use the
+<a href="https://github.com/vbaulin/nora/blob/main/docs/tutorial-proactive-field-companion.md">single-page tutorial</a>.</p>
+<h3 id="method-note">Method note</h3>
+<p>The chapter map uses the relationship-first approach of
 <a href="https://github.com/The-Pocket/PocketFlow-Tutorial-Codebase-Knowledge">PocketFlow Tutorial Codebase Knowledge</a>.
-The text was not produced by an unattended codebase generator: every runtime
-claim is checked against this repository's task engine, skill contracts,
-research engine, and operator documentation, and every command in the tutorial
-was executed against the current tree.</p>
-      <nav class="chapter-footer" aria-label="Previous and next chapter"><span class="chapter-direction spacer"></span><a class="chapter-direction next" href="01-reasoning-and-execution.html"><span>Next</span><strong>Reasoning and Deterministic Execution</strong></a></nav>
+The commands and runtime claims are checked against the current repository.</p>
+      <nav class="chapter-footer" aria-label="Previous and next chapter"><span class="chapter-direction spacer"></span><a class="chapter-direction next" href="01-reasoning-and-execution.html"><span>Next</span><strong>Give the AI a Laboratory, Not a Shell</strong></a></nav>
     </main>
   </div>
   <footer class="site-footer">
-    <p>Built from repository-verified contracts and code. Chapter structure adapted from PocketFlow Tutorial Codebase Knowledge.</p>
+    <p>Built from tested examples and executable code. Chapter structure adapted from PocketFlow Tutorial Codebase Knowledge.</p>
   </footer>
   <script type="module" src="assets/site.js"></script>
 </body>

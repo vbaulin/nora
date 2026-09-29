@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Preserve provenance, quarantine failed runs, and avoid turning temporal order into causality.">
+  <meta name="description" content="Preserve what was measured, where it came from, how fresh it is, and what remains uncertain.">
   <meta name="theme-color" content="#0b1410">
-  <title>Evidence Memory and Release Gates / nora</title>
+  <title>Keep the Scientific Notebook Trustworthy / nora</title>
   <link rel="stylesheet" href="assets/site.css">
 </head>
 <body class="">
@@ -21,19 +21,19 @@
   
         <header class="chapter-heading">
           <p class="eyebrow">Chapter 4</p>
-          <h1>Evidence Memory and Release Gates</h1>
-          <p>Preserve provenance, quarantine failed runs, and avoid turning temporal order into causality.</p>
+          <h1>Keep the Scientific Notebook Trustworthy</h1>
+          <p>Preserve what was measured, where it came from, how fresh it is, and what remains uncertain.</p>
           <div class="chapter-meta">Chapter 4 of 8 / 2 min read</div>
         </header>
         
   <details class="mobile-nav">
     <summary>Browse chapters</summary>
-    <nav class="mobile-chapter-links" aria-label="Tutorial chapters"><a class="" href="index.html">Overview</a><a class="" href="01-reasoning-and-execution.html">1. Reasoning and Deterministic Execution</a><a class="" href="02-task-contract.html">2. Tasks, Steps, and Journals</a><a class="" href="03-skill-lifecycle.html">3. Skills and the Hardware Boundary</a><a class="active" href="04-evidence-release.html" aria-current="page">4. Evidence Memory and Release Gates</a><a class="" href="05-proactive-dialogue.html">5. Proactive Dialogue and Confirmation</a><a class="" href="06-research-and-adaptation.html">6. Research the Evidence on Idle Time</a><a class="" href="07-run-an-experiment.html">7. Run and Extend an Experiment</a><a class="" href="08-vineyard-guard.html">8. Adapt It to Your Own Domain</a></nav>
+    <nav class="mobile-chapter-links" aria-label="Tutorial chapters"><a class="" href="index.html">Overview</a><a class="" href="01-reasoning-and-execution.html">1. Give the AI a Laboratory, Not a Shell</a><a class="" href="02-task-contract.html">2. Turn a Question into a Repeatable Experiment</a><a class="" href="03-skill-lifecycle.html">3. Teach Nora a New Instrument</a><a class="active" href="04-evidence-release.html" aria-current="page">4. Keep the Scientific Notebook Trustworthy</a><a class="" href="05-proactive-dialogue.html">5. Let Evidence Start the Conversation</a><a class="" href="06-research-and-adaptation.html">6. Use Idle Time for Discovery</a><a class="" href="07-run-an-experiment.html">7. Run Your First Observer</a><a class="" href="08-vineyard-guard.html">8. Build an Application for Your Domain</a></nav>
   </details>
   <div class="docs-shell">
     <aside class="sidebar">
       <p class="sidebar-label">Tutorial chapters</p>
-      <nav class="chapter-links" aria-label="Tutorial chapters"><a class="" href="index.html">Overview</a><a class="" href="01-reasoning-and-execution.html">1. Reasoning and Deterministic Execution</a><a class="" href="02-task-contract.html">2. Tasks, Steps, and Journals</a><a class="" href="03-skill-lifecycle.html">3. Skills and the Hardware Boundary</a><a class="active" href="04-evidence-release.html" aria-current="page">4. Evidence Memory and Release Gates</a><a class="" href="05-proactive-dialogue.html">5. Proactive Dialogue and Confirmation</a><a class="" href="06-research-and-adaptation.html">6. Research the Evidence on Idle Time</a><a class="" href="07-run-an-experiment.html">7. Run and Extend an Experiment</a><a class="" href="08-vineyard-guard.html">8. Adapt It to Your Own Domain</a></nav>
+      <nav class="chapter-links" aria-label="Tutorial chapters"><a class="" href="index.html">Overview</a><a class="" href="01-reasoning-and-execution.html">1. Give the AI a Laboratory, Not a Shell</a><a class="" href="02-task-contract.html">2. Turn a Question into a Repeatable Experiment</a><a class="" href="03-skill-lifecycle.html">3. Teach Nora a New Instrument</a><a class="active" href="04-evidence-release.html" aria-current="page">4. Keep the Scientific Notebook Trustworthy</a><a class="" href="05-proactive-dialogue.html">5. Let Evidence Start the Conversation</a><a class="" href="06-research-and-adaptation.html">6. Use Idle Time for Discovery</a><a class="" href="07-run-an-experiment.html">7. Run Your First Observer</a><a class="" href="08-vineyard-guard.html">8. Build an Application for Your Domain</a></nav>
       <div class="sidebar-note">
         <strong>Evidence rule</strong>
         <span>Observed, confirmed, sourced, and proposed are different states.</span>
@@ -44,7 +44,7 @@
 epistemic status. nano-os-agent journals attempted experiments. Application
 adapters maintain observations and confirmed facts. PicoClaw explains released
 evidence. Chat history is not a truth source for board state.</p>
-<h2 id="evidence-classes">Evidence classes</h2>
+<h2 id="different-records-answer-different-questions">Different records answer different questions</h2>
 <table>
 <thead>
 <tr>
@@ -81,19 +81,19 @@ evidence. Chat history is not a truth source for board state.</p>
 </tr>
 </tbody>
 </table>
-<h2 id="release-gate">Release gate</h2>
+<h2 id="decide-what-may-be-used-as-current-evidence">Decide what may be used as current evidence</h2>
 <p>Field-related nano-os-agent results use a narrow release rule:</p>
 <ul>
 <li><strong>Passing and internally consistent:</strong> retain as <code>observed_success</code> with the
   scope of that run.</li>
-<li><strong>Failed, partial, blocked, or step-inconsistent:</strong> quarantine the result and
-  exclude its measurements from operational advice.</li>
+<li><strong>Failed, partial, blocked, or step-inconsistent:</strong> retain the result as
+  diagnostic evidence but exclude its measurements from operational advice.</li>
 <li><strong>Missing current application state:</strong> create an internal refresh or
   investigation request rather than inventing a current value.</li>
 </ul>
-<p>The gate limits what may influence downstream explanations. It does not erase
+<p>This rule limits what may influence downstream explanations. It does not erase
 failure; failure remains valuable diagnostic evidence.</p>
-<h2 id="provenance">Provenance</h2>
+<h2 id="keep-the-path-back-to-the-source">Keep the path back to the source</h2>
 <p>Every durable item should answer:</p>
 <ol>
 <li>What subject or sample did this concern?</li>
@@ -104,7 +104,7 @@ failure; failure remains valuable diagnostic evidence.</p>
 <li>Was the item observed, confirmed, inferred, or proposed?</li>
 </ol>
 <p>Without these fields, a numeric value may be precise but scientifically weak.</p>
-<h2 id="temporal-association-is-not-causality">Temporal association is not causality</h2>
+<h2 id="time-order-does-not-prove-cause">Time order does not prove cause</h2>
 <p>Suppose a farmer confirms an operation and a later observation is clean. The
 agent may store:</p>
 <pre><code class="language-json">{
@@ -117,17 +117,17 @@ agent may store:</p>
 <p>The sequence can guide a future question, but it does not establish that the
 operation caused the outcome. Stronger claims require controls, replication,
 or another defensible design.</p>
-<h2 id="staleness">Staleness</h2>
-<p>Evidence also has a time boundary. A fresh dashboard, sensor snapshot, or task
+<h2 id="old-measurements-need-an-age-label">Old measurements need an age label</h2>
+<p>Evidence also has a useful lifetime. A fresh dashboard, sensor snapshot, or task
 result can answer a current question. Yesterday's value may remain valid
 history, but it should not be silently reused as today's state. Application
 adapters therefore define freshness and regeneration rules.</p>
 <p>Next: <a href="05-proactive-dialogue.html">use released evidence to initiate a bounded dialogue</a>.</p>
-      <nav class="chapter-footer" aria-label="Previous and next chapter"><a class="chapter-direction previous" href="03-skill-lifecycle.html"><span>Previous</span><strong>Skills and the Hardware Boundary</strong></a><a class="chapter-direction next" href="05-proactive-dialogue.html"><span>Next</span><strong>Proactive Dialogue and Confirmation</strong></a></nav>
+      <nav class="chapter-footer" aria-label="Previous and next chapter"><a class="chapter-direction previous" href="03-skill-lifecycle.html"><span>Previous</span><strong>Teach Nora a New Instrument</strong></a><a class="chapter-direction next" href="05-proactive-dialogue.html"><span>Next</span><strong>Let Evidence Start the Conversation</strong></a></nav>
     </main>
   </div>
   <footer class="site-footer">
-    <p>Built from repository-verified contracts and code. Chapter structure adapted from PocketFlow Tutorial Codebase Knowledge.</p>
+    <p>Built from tested examples and executable code. Chapter structure adapted from PocketFlow Tutorial Codebase Knowledge.</p>
   </footer>
   <script type="module" src="assets/site.js"></script>
 </body>

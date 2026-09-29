@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Package a capability, validate it experimentally, and promote only the evidence-backed version.">
+  <meta name="description" content="Turn a sensor, camera action, or analysis into a tested capability that future experiments can reuse.">
   <meta name="theme-color" content="#0b1410">
-  <title>Skills and the Hardware Boundary / nora</title>
+  <title>Teach Nora a New Instrument / nora</title>
   <link rel="stylesheet" href="assets/site.css">
 </head>
 <body class="">
@@ -21,28 +21,28 @@
   
         <header class="chapter-heading">
           <p class="eyebrow">Chapter 3</p>
-          <h1>Skills and the Hardware Boundary</h1>
-          <p>Package a capability, validate it experimentally, and promote only the evidence-backed version.</p>
+          <h1>Teach Nora a New Instrument</h1>
+          <p>Turn a sensor, camera action, or analysis into a tested capability that future experiments can reuse.</p>
           <div class="chapter-meta">Chapter 3 of 8 / 2 min read</div>
         </header>
         
   <details class="mobile-nav">
     <summary>Browse chapters</summary>
-    <nav class="mobile-chapter-links" aria-label="Tutorial chapters"><a class="" href="index.html">Overview</a><a class="" href="01-reasoning-and-execution.html">1. Reasoning and Deterministic Execution</a><a class="" href="02-task-contract.html">2. Tasks, Steps, and Journals</a><a class="active" href="03-skill-lifecycle.html" aria-current="page">3. Skills and the Hardware Boundary</a><a class="" href="04-evidence-release.html">4. Evidence Memory and Release Gates</a><a class="" href="05-proactive-dialogue.html">5. Proactive Dialogue and Confirmation</a><a class="" href="06-research-and-adaptation.html">6. Research the Evidence on Idle Time</a><a class="" href="07-run-an-experiment.html">7. Run and Extend an Experiment</a><a class="" href="08-vineyard-guard.html">8. Adapt It to Your Own Domain</a></nav>
+    <nav class="mobile-chapter-links" aria-label="Tutorial chapters"><a class="" href="index.html">Overview</a><a class="" href="01-reasoning-and-execution.html">1. Give the AI a Laboratory, Not a Shell</a><a class="" href="02-task-contract.html">2. Turn a Question into a Repeatable Experiment</a><a class="active" href="03-skill-lifecycle.html" aria-current="page">3. Teach Nora a New Instrument</a><a class="" href="04-evidence-release.html">4. Keep the Scientific Notebook Trustworthy</a><a class="" href="05-proactive-dialogue.html">5. Let Evidence Start the Conversation</a><a class="" href="06-research-and-adaptation.html">6. Use Idle Time for Discovery</a><a class="" href="07-run-an-experiment.html">7. Run Your First Observer</a><a class="" href="08-vineyard-guard.html">8. Build an Application for Your Domain</a></nav>
   </details>
   <div class="docs-shell">
     <aside class="sidebar">
       <p class="sidebar-label">Tutorial chapters</p>
-      <nav class="chapter-links" aria-label="Tutorial chapters"><a class="" href="index.html">Overview</a><a class="" href="01-reasoning-and-execution.html">1. Reasoning and Deterministic Execution</a><a class="" href="02-task-contract.html">2. Tasks, Steps, and Journals</a><a class="active" href="03-skill-lifecycle.html" aria-current="page">3. Skills and the Hardware Boundary</a><a class="" href="04-evidence-release.html">4. Evidence Memory and Release Gates</a><a class="" href="05-proactive-dialogue.html">5. Proactive Dialogue and Confirmation</a><a class="" href="06-research-and-adaptation.html">6. Research the Evidence on Idle Time</a><a class="" href="07-run-an-experiment.html">7. Run and Extend an Experiment</a><a class="" href="08-vineyard-guard.html">8. Adapt It to Your Own Domain</a></nav>
+      <nav class="chapter-links" aria-label="Tutorial chapters"><a class="" href="index.html">Overview</a><a class="" href="01-reasoning-and-execution.html">1. Give the AI a Laboratory, Not a Shell</a><a class="" href="02-task-contract.html">2. Turn a Question into a Repeatable Experiment</a><a class="active" href="03-skill-lifecycle.html" aria-current="page">3. Teach Nora a New Instrument</a><a class="" href="04-evidence-release.html">4. Keep the Scientific Notebook Trustworthy</a><a class="" href="05-proactive-dialogue.html">5. Let Evidence Start the Conversation</a><a class="" href="06-research-and-adaptation.html">6. Use Idle Time for Discovery</a><a class="" href="07-run-an-experiment.html">7. Run Your First Observer</a><a class="" href="08-vineyard-guard.html">8. Build an Application for Your Domain</a></nav>
       <div class="sidebar-note">
         <strong>Evidence rule</strong>
         <span>Observed, confirmed, sourced, and proposed are different states.</span>
       </div>
     </aside>
     <main id="content" class="content">
-      <p>A skill is a reusable capability with an explicit execution contract. The
-directory contains <code>SKILL.md</code> plus an implementation such as a thin shell
-wrapper, compiled helper, Python adapter, or native endpoint.</p>
+      <p>A skill is a reusable way to obtain an observation or perform a bounded
+operation. It lets the next experiment ask for a temperature, image, spectrum,
+or model result without rebuilding the device integration.</p>
 <pre><code class="language-yaml">---
 name: my-sensor-snapshot
 exec_type: shell
@@ -60,9 +60,9 @@ returns:
   - humidity_percent
 ---
 </code></pre>
-<p>The contract lets PicoClaw discover the capability and lets nano-os-agent
-enforce a known execution route.</p>
-<h2 id="draft-to-active">Draft to active</h2>
+<p>The description lets PicoClaw discover the capability and gives nano-os-agent a
+known way to execute and check it.</p>
+<h2 id="from-first-reading-to-reusable-method">From first reading to reusable method</h2>
 <pre><code class="language-mermaid">stateDiagram-v2
     [*] --&gt; Draft
     Draft --&gt; Validate
@@ -78,7 +78,7 @@ enforce a known execution route.</p>
 </code></pre>
 <p>The distinction prevents a plausible script from becoming an unattended board
 capability merely because it ran once.</p>
-<h2 id="runtime-preference">Runtime preference</h2>
+<h2 id="choose-an-implementation-that-fits-the-instrument">Choose an implementation that fits the instrument</h2>
 <ol>
 <li>Native Go in <code>main.go</code> for deterministic primitives, MCP, task execution,
    safety checks, and journaling.</li>
@@ -89,7 +89,7 @@ capability merely because it ran once.</p>
 <p>The preferred path is:</p>
 <pre><code class="language-text">prototype -&gt; validate repeatedly -&gt; compile where useful -&gt; promote
 </code></pre>
-<h2 id="validation-evidence">Validation evidence</h2>
+<h2 id="make-the-device-earn-unattended-use">Make the device earn unattended use</h2>
 <p>A useful validation task should test more than process exit status. Depending
 on the skill, it can check:</p>
 <ul>
@@ -102,20 +102,20 @@ on the skill, it can check:</p>
 <li>failure behavior when the sensor is absent;</li>
 <li>comparison with a known reference or control.</li>
 </ul>
-<p>Promotion retains the contract and the evidence that supported it. Later drift
+<p>Promotion retains the capability description and the evidence that supported it. Later drift
 or a changed device can trigger revalidation without changing the core task
 engine.</p>
-<h2 id="why-skills-precede-shell-commands">Why skills precede shell commands</h2>
+<h2 id="why-the-next-experiment-should-reuse-the-skill">Why the next experiment should reuse the skill</h2>
 <p>A registered skill provides one location for safety, retries, board-specific
 initialization, parsing, and structured output. A raw shell command spreads
 those responsibilities into every caller and produces evidence that is harder
 to interpret.</p>
-<p>Next: <a href="04-evidence-release.html">decide which task and skill results may become evidence</a>.</p>
-      <nav class="chapter-footer" aria-label="Previous and next chapter"><a class="chapter-direction previous" href="02-task-contract.html"><span>Previous</span><strong>Tasks, Steps, and Journals</strong></a><a class="chapter-direction next" href="04-evidence-release.html"><span>Next</span><strong>Evidence Memory and Release Gates</strong></a></nav>
+<p>Next: <a href="04-evidence-release.html">keep the scientific notebook trustworthy</a>.</p>
+      <nav class="chapter-footer" aria-label="Previous and next chapter"><a class="chapter-direction previous" href="02-task-contract.html"><span>Previous</span><strong>Turn a Question into a Repeatable Experiment</strong></a><a class="chapter-direction next" href="04-evidence-release.html"><span>Next</span><strong>Keep the Scientific Notebook Trustworthy</strong></a></nav>
     </main>
   </div>
   <footer class="site-footer">
-    <p>Built from repository-verified contracts and code. Chapter structure adapted from PocketFlow Tutorial Codebase Knowledge.</p>
+    <p>Built from tested examples and executable code. Chapter structure adapted from PocketFlow Tutorial Codebase Knowledge.</p>
   </footer>
   <script type="module" src="assets/site.js"></script>
 </body>

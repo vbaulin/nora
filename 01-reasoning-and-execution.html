@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Put uncertain planning and physical control on opposite sides of an explicit contract.">
+  <meta name="description" content="Combine open-ended scientific reasoning with a physical system that can keep measuring reliably on its own.">
   <meta name="theme-color" content="#0b1410">
-  <title>Reasoning and Deterministic Execution / nora</title>
+  <title>Give the AI a Laboratory, Not a Shell / nora</title>
   <link rel="stylesheet" href="assets/site.css">
 </head>
 <body class="">
@@ -21,33 +21,33 @@
   
         <header class="chapter-heading">
           <p class="eyebrow">Chapter 1</p>
-          <h1>Reasoning and Deterministic Execution</h1>
-          <p>Put uncertain planning and physical control on opposite sides of an explicit contract.</p>
+          <h1>Give the AI a Laboratory, Not a Shell</h1>
+          <p>Combine open-ended scientific reasoning with a physical system that can keep measuring reliably on its own.</p>
           <div class="chapter-meta">Chapter 1 of 8 / 2 min read</div>
         </header>
         
   <details class="mobile-nav">
     <summary>Browse chapters</summary>
-    <nav class="mobile-chapter-links" aria-label="Tutorial chapters"><a class="" href="index.html">Overview</a><a class="active" href="01-reasoning-and-execution.html" aria-current="page">1. Reasoning and Deterministic Execution</a><a class="" href="02-task-contract.html">2. Tasks, Steps, and Journals</a><a class="" href="03-skill-lifecycle.html">3. Skills and the Hardware Boundary</a><a class="" href="04-evidence-release.html">4. Evidence Memory and Release Gates</a><a class="" href="05-proactive-dialogue.html">5. Proactive Dialogue and Confirmation</a><a class="" href="06-research-and-adaptation.html">6. Research the Evidence on Idle Time</a><a class="" href="07-run-an-experiment.html">7. Run and Extend an Experiment</a><a class="" href="08-vineyard-guard.html">8. Adapt It to Your Own Domain</a></nav>
+    <nav class="mobile-chapter-links" aria-label="Tutorial chapters"><a class="" href="index.html">Overview</a><a class="active" href="01-reasoning-and-execution.html" aria-current="page">1. Give the AI a Laboratory, Not a Shell</a><a class="" href="02-task-contract.html">2. Turn a Question into a Repeatable Experiment</a><a class="" href="03-skill-lifecycle.html">3. Teach Nora a New Instrument</a><a class="" href="04-evidence-release.html">4. Keep the Scientific Notebook Trustworthy</a><a class="" href="05-proactive-dialogue.html">5. Let Evidence Start the Conversation</a><a class="" href="06-research-and-adaptation.html">6. Use Idle Time for Discovery</a><a class="" href="07-run-an-experiment.html">7. Run Your First Observer</a><a class="" href="08-vineyard-guard.html">8. Build an Application for Your Domain</a></nav>
   </details>
   <div class="docs-shell">
     <aside class="sidebar">
       <p class="sidebar-label">Tutorial chapters</p>
-      <nav class="chapter-links" aria-label="Tutorial chapters"><a class="" href="index.html">Overview</a><a class="active" href="01-reasoning-and-execution.html" aria-current="page">1. Reasoning and Deterministic Execution</a><a class="" href="02-task-contract.html">2. Tasks, Steps, and Journals</a><a class="" href="03-skill-lifecycle.html">3. Skills and the Hardware Boundary</a><a class="" href="04-evidence-release.html">4. Evidence Memory and Release Gates</a><a class="" href="05-proactive-dialogue.html">5. Proactive Dialogue and Confirmation</a><a class="" href="06-research-and-adaptation.html">6. Research the Evidence on Idle Time</a><a class="" href="07-run-an-experiment.html">7. Run and Extend an Experiment</a><a class="" href="08-vineyard-guard.html">8. Adapt It to Your Own Domain</a></nav>
+      <nav class="chapter-links" aria-label="Tutorial chapters"><a class="" href="index.html">Overview</a><a class="active" href="01-reasoning-and-execution.html" aria-current="page">1. Give the AI a Laboratory, Not a Shell</a><a class="" href="02-task-contract.html">2. Turn a Question into a Repeatable Experiment</a><a class="" href="03-skill-lifecycle.html">3. Teach Nora a New Instrument</a><a class="" href="04-evidence-release.html">4. Keep the Scientific Notebook Trustworthy</a><a class="" href="05-proactive-dialogue.html">5. Let Evidence Start the Conversation</a><a class="" href="06-research-and-adaptation.html">6. Use Idle Time for Discovery</a><a class="" href="07-run-an-experiment.html">7. Run Your First Observer</a><a class="" href="08-vineyard-guard.html">8. Build an Application for Your Domain</a></nav>
       <div class="sidebar-note">
         <strong>Evidence rule</strong>
         <span>Observed, confirmed, sourced, and proposed are different states.</span>
       </div>
     </aside>
     <main id="content" class="content">
-      <p>An LLM is useful when the next question is uncertain: which measurement would
-discriminate between two hypotheses, which existing capability matches a new
-request, or which failed step deserves investigation. It is a poor process
-supervisor for a camera, sensor, actuator, or week-long monitor.</p>
-<p>nano-os-agent therefore begins with a boundary rather than a prompt.</p>
-<pre><code class="language-text">uncertain intent -&gt; declared task -&gt; deterministic execution -&gt; evidence
+      <p>An LLM can help choose a discriminating measurement, connect a request to an
+existing capability, or explain why a step failed. A camera still needs to
+capture on time when the network is down, and a week-long monitor cannot depend
+on one uninterrupted conversation.</p>
+<p>Nora combines both strengths:</p>
+<pre><code class="language-text">scientific question -&gt; repeatable task -&gt; physical observation -&gt; evidence
 </code></pre>
-<h2 id="three-runtime-roles">Three runtime roles</h2>
+<h2 id="a-system-that-can-keep-working">A system that can keep working</h2>
 <table>
 <thead>
 <tr>
@@ -82,11 +82,11 @@ supervisor for a camera, sensor, actuator, or week-long monitor.</p>
 <p>Note where the research engine sits. It reasons about data, deterministically
 and within a budget, which is exactly the part of "reasoning" that does not
 need an LLM at all.</p>
-<p>The distinction is implemented in the repository contracts
+<p>The distinction is implemented in the runtime
 (<a href="https://github.com/vbaulin/nora/blob/main/AGENTS.md">AGENTS.md</a> and
 <a href="https://github.com/vbaulin/nora/blob/main/HARDWARE_BOUNDARY.md">HARDWARE_BOUNDARY.md</a>),
 not merely described in this tutorial.</p>
-<h2 id="capability-first-routing">Capability-first routing</h2>
+<h2 id="start-from-what-the-instrument-can-already-do">Start from what the instrument can already do</h2>
 <p>Before answering a board question, PicoClaw should inspect registered skills,
 current nano-os-agent tasks, and existing artifacts. A current structured
 result outranks chat history. If no capability exists, PicoClaw may design a
@@ -101,7 +101,7 @@ draft skill or task, but the new route still passes through validation.</p>
     C --&gt; E[&quot;Read structured result and artifacts&quot;]
     E --&gt; A[&quot;Explain only released evidence&quot;]
 </code></pre>
-<h2 id="the-hardware-boundary">The hardware boundary</h2>
+<h2 id="why-named-capabilities-matter">Why named capabilities matter</h2>
 <p>Direct shell access may look expedient, but it bypasses the controls needed on
 a constrained edge board. Camera initialization, NPU memory, I2C writes, and
 repeated monitors require retries, memory limits, evidence capture, and a clear
@@ -113,21 +113,21 @@ owner.</p>
 <li>A registered skill for a reusable board capability.</li>
 <li>A draft skill followed by validation and promotion.</li>
 </ol>
-<p>The boundary is especially important after an error. A low-level failure is
+<p>This separation is especially important after an error. A low-level failure is
 evidence that a declared capability failed; it is not permission to replace the
 task with unjournaled probing.</p>
-<h2 id="why-this-makes-the-system-proactive">Why this makes the system proactive</h2>
+<h2 id="why-it-can-work-between-visits">Why it can work between visits</h2>
 <p>Autonomy does not require an LLM to remain awake. nano-os-agent can execute and
 journal while PicoClaw is offline. A compact summary or released anomaly can
 later wake the reasoning layer. The system is proactive because evidence can
 initiate the next interaction, not because language controls the device every
 second.</p>
 <p>Next: <a href="02-task-contract.html">encode that deterministic work as a task</a>.</p>
-      <nav class="chapter-footer" aria-label="Previous and next chapter"><a class="chapter-direction previous" href="index.html"><span>Previous</span><strong>Build an Autonomous Research Executor</strong></a><a class="chapter-direction next" href="02-task-contract.html"><span>Next</span><strong>Tasks, Steps, and Journals</strong></a></nav>
+      <nav class="chapter-footer" aria-label="Previous and next chapter"><a class="chapter-direction previous" href="index.html"><span>Previous</span><strong>Build an Autonomous Research Orchestrator</strong></a><a class="chapter-direction next" href="02-task-contract.html"><span>Next</span><strong>Turn a Question into a Repeatable Experiment</strong></a></nav>
     </main>
   </div>
   <footer class="site-footer">
-    <p>Built from repository-verified contracts and code. Chapter structure adapted from PocketFlow Tutorial Codebase Knowledge.</p>
+    <p>Built from tested examples and executable code. Chapter structure adapted from PocketFlow Tutorial Codebase Knowledge.</p>
   </footer>
   <script type="module" src="assets/site.js"></script>
 </body>

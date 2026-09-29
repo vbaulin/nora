@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Start on a laptop, move to hardware, turn one reading into a monitor, and let the board research what it recorded.">
+  <meta name="description" content="Start with a local journal, move to a board, and connect a measured change to a controlled follow-up.">
   <meta name="theme-color" content="#0b1410">
-  <title>Run and Extend an Experiment / nora</title>
+  <title>Run Your First Observer / nora</title>
   <link rel="stylesheet" href="assets/site.css">
 </head>
 <body class="">
@@ -21,19 +21,19 @@
   
         <header class="chapter-heading">
           <p class="eyebrow">Chapter 7</p>
-          <h1>Run and Extend an Experiment</h1>
-          <p>Start on a laptop, move to hardware, turn one reading into a monitor, and let the board research what it recorded.</p>
+          <h1>Run Your First Observer</h1>
+          <p>Start with a local journal, move to a board, and connect a measured change to a controlled follow-up.</p>
           <div class="chapter-meta">Chapter 7 of 8 / 4 min read</div>
         </header>
         
   <details class="mobile-nav">
     <summary>Browse chapters</summary>
-    <nav class="mobile-chapter-links" aria-label="Tutorial chapters"><a class="" href="index.html">Overview</a><a class="" href="01-reasoning-and-execution.html">1. Reasoning and Deterministic Execution</a><a class="" href="02-task-contract.html">2. Tasks, Steps, and Journals</a><a class="" href="03-skill-lifecycle.html">3. Skills and the Hardware Boundary</a><a class="" href="04-evidence-release.html">4. Evidence Memory and Release Gates</a><a class="" href="05-proactive-dialogue.html">5. Proactive Dialogue and Confirmation</a><a class="" href="06-research-and-adaptation.html">6. Research the Evidence on Idle Time</a><a class="active" href="07-run-an-experiment.html" aria-current="page">7. Run and Extend an Experiment</a><a class="" href="08-vineyard-guard.html">8. Adapt It to Your Own Domain</a></nav>
+    <nav class="mobile-chapter-links" aria-label="Tutorial chapters"><a class="" href="index.html">Overview</a><a class="" href="01-reasoning-and-execution.html">1. Give the AI a Laboratory, Not a Shell</a><a class="" href="02-task-contract.html">2. Turn a Question into a Repeatable Experiment</a><a class="" href="03-skill-lifecycle.html">3. Teach Nora a New Instrument</a><a class="" href="04-evidence-release.html">4. Keep the Scientific Notebook Trustworthy</a><a class="" href="05-proactive-dialogue.html">5. Let Evidence Start the Conversation</a><a class="" href="06-research-and-adaptation.html">6. Use Idle Time for Discovery</a><a class="active" href="07-run-an-experiment.html" aria-current="page">7. Run Your First Observer</a><a class="" href="08-vineyard-guard.html">8. Build an Application for Your Domain</a></nav>
   </details>
   <div class="docs-shell">
     <aside class="sidebar">
       <p class="sidebar-label">Tutorial chapters</p>
-      <nav class="chapter-links" aria-label="Tutorial chapters"><a class="" href="index.html">Overview</a><a class="" href="01-reasoning-and-execution.html">1. Reasoning and Deterministic Execution</a><a class="" href="02-task-contract.html">2. Tasks, Steps, and Journals</a><a class="" href="03-skill-lifecycle.html">3. Skills and the Hardware Boundary</a><a class="" href="04-evidence-release.html">4. Evidence Memory and Release Gates</a><a class="" href="05-proactive-dialogue.html">5. Proactive Dialogue and Confirmation</a><a class="" href="06-research-and-adaptation.html">6. Research the Evidence on Idle Time</a><a class="active" href="07-run-an-experiment.html" aria-current="page">7. Run and Extend an Experiment</a><a class="" href="08-vineyard-guard.html">8. Adapt It to Your Own Domain</a></nav>
+      <nav class="chapter-links" aria-label="Tutorial chapters"><a class="" href="index.html">Overview</a><a class="" href="01-reasoning-and-execution.html">1. Give the AI a Laboratory, Not a Shell</a><a class="" href="02-task-contract.html">2. Turn a Question into a Repeatable Experiment</a><a class="" href="03-skill-lifecycle.html">3. Teach Nora a New Instrument</a><a class="" href="04-evidence-release.html">4. Keep the Scientific Notebook Trustworthy</a><a class="" href="05-proactive-dialogue.html">5. Let Evidence Start the Conversation</a><a class="" href="06-research-and-adaptation.html">6. Use Idle Time for Discovery</a><a class="active" href="07-run-an-experiment.html" aria-current="page">7. Run Your First Observer</a><a class="" href="08-vineyard-guard.html">8. Build an Application for Your Domain</a></nav>
       <div class="sidebar-note">
         <strong>Evidence rule</strong>
         <span>Observed, confirmed, sourced, and proposed are different states.</span>
@@ -43,7 +43,7 @@
       <p>This chapter is the operational path from nothing to a board that studies its
 own measurements. Everything up to hardware runs on a laptop with Python 3
 alone. No board, no install, no keys.</p>
-<h2 id="part-1-on-your-laptop">Part 1 — On your laptop</h2>
+<h2 id="part-1-on-your-laptop">Part 1: On your laptop</h2>
 <h3 id="run-one-analysis">Run one analysis</h3>
 <p>From the repository root, ask a question about a file you make yourself:</p>
 <pre><code class="language-bash">mkdir -p /tmp/nora-lab &amp;&amp; python3 - &lt;&lt;'PY'
@@ -62,7 +62,7 @@ printf '%s' '{&quot;mode&quot;:&quot;investigate&quot;,&quot;state_dir&quot;:&qu
 </code></pre>
 <p>The verdict is <code>material_unresolved</code>: the second half of the record sits about
 14 g above the first, far beyond the within-half spread. The finding names its
-own limitation — a level shift is a change in the record, not an explanation
+own limitation: a level shift is a change in the record, not an explanation
 for it.</p>
 <h3 id="let-it-find-the-question-itself">Let it find the question itself</h3>
 <p>Point a cycle at the directory instead of naming an analysis:</p>
@@ -70,15 +70,15 @@ for it.</p>
 </code></pre>
 <p><code>raised</code> shows the question the scan wrote for itself. Run the command a second
 time: <code>raised</code> and <code>investigated</code> are both empty. A question it already knows is
-not news, and a question it could not close is re-checked on an interval —
-every six hours by default — rather than re-derived every cycle.</p>
+not news, and a question it could not close is re-checked on an interval,
+every six hours by default, rather than re-derived every cycle.</p>
 <h3 id="read-the-state">Read the state</h3>
 <pre><code class="language-bash">printf '%s' '{&quot;mode&quot;:&quot;questions&quot;,&quot;state_dir&quot;:&quot;/tmp/nora-lab/state&quot;}' | ./skills/research_agent/run.sh
 printf '%s' '{&quot;mode&quot;:&quot;reportable&quot;,&quot;state_dir&quot;:&quot;/tmp/nora-lab/state&quot;}' | ./skills/research_agent/run.sh
 </code></pre>
 <p><code>reportable</code> is the list an adapter would deliver to a human. Everything else
 stays on the board.</p>
-<h2 id="part-2-on-the-board">Part 2 — On the board</h2>
+<h2 id="part-2-on-the-board">Part 2: On the board</h2>
 <h3 id="build">Build</h3>
 <p>On a development machine with Go 1.21 or later:</p>
 <pre><code class="language-bash">GOOS=linux GOARCH=riscv64 CGO_ENABLED=0 go build -o nano-os-agent main.go
@@ -161,11 +161,11 @@ and accept "nothing for now" as an answer.</p>
 <p>Each of these is the same engine with different parameters. The next chapter
 shows how a domain declares them.</p>
 <p>Next: <a href="08-vineyard-guard.html">adapt it to your own domain</a>.</p>
-      <nav class="chapter-footer" aria-label="Previous and next chapter"><a class="chapter-direction previous" href="06-research-and-adaptation.html"><span>Previous</span><strong>Research the Evidence on Idle Time</strong></a><a class="chapter-direction next" href="08-vineyard-guard.html"><span>Next</span><strong>Adapt It to Your Own Domain</strong></a></nav>
+      <nav class="chapter-footer" aria-label="Previous and next chapter"><a class="chapter-direction previous" href="06-research-and-adaptation.html"><span>Previous</span><strong>Use Idle Time for Discovery</strong></a><a class="chapter-direction next" href="08-vineyard-guard.html"><span>Next</span><strong>Build an Application for Your Domain</strong></a></nav>
     </main>
   </div>
   <footer class="site-footer">
-    <p>Built from repository-verified contracts and code. Chapter structure adapted from PocketFlow Tutorial Codebase Knowledge.</p>
+    <p>Built from tested examples and executable code. Chapter structure adapted from PocketFlow Tutorial Codebase Knowledge.</p>
   </footer>
   <script type="module" src="assets/site.js"></script>
 </body>

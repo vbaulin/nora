@@ -1939,6 +1939,12 @@ BUILTIN_ANALYSES = {
     "level_shift": level_shift,
 }
 
+# Comparative studies (periods, sites, causes of a difference) live in their own
+# module and build on the helpers above, so they are registered once those exist.
+import comparisons  # noqa: E402
+
+BUILTIN_ANALYSES.update(comparisons.ANALYSES)
+
 
 # ---------------------------------------------------------------------------
 # Scanning: turning signals and feedback into questions
@@ -2296,9 +2302,11 @@ def discover_sqlite_series(catalog_source, limits=None):
                 or any(column not in profiles for column in declared_dimensions)
             ):
                 raise ValueError(f"invalid entity_columns for {table}")
+            declared_metrics = metadata.get("metric_columns")
             for column, profile in profiles.items():
                 if (
                     column not in primary
+                    and (declared_metrics is None or column in declared_metrics)
                     and column not in PROVENANCE_COLUMNS
                     and column not in (declared_dimensions or [])
                     and not column.lower().endswith("_id")
@@ -2393,7 +2401,9 @@ def discover_sqlite_series(catalog_source, limits=None):
                             provenance = str(value).lower()
                     discovered.append({
                         "name": name,
-                        "role": "both",
+                        # A pack may know a table is only ever a cause (weather)
+                        # or only ever an outcome (a person's observations).
+                        "role": str(metadata.get("role") or "both"),
                         "subject": f"sqlite:{path.stem}:{table}" + (
                             f":{identity}" if identity else ""
                         ),
@@ -2485,25 +2495,126 @@ def catalog_series(context, limits):
     return series
 
 
-def retire_legacy_pair_questions(connection):
-    """Close generated pair questions from the pre-catalogue representation."""
+def declared_provenance(context):
+    """(database path, table) -> table metadata, as the packs currently declare it."""
+    declared = {}
+    for catalogue in (context or {}).get("catalog_sources") or []:
+        path = str((catalogue or {}).get("path") or "")
+        for table, metadata in ((catalogue or {}).get("table_metadata") or {}).items():
+            if isinstance(metadata, dict) and metadata:
+                declared[(path, str(table))] = metadata
+    return declared
+
+
+def declared_for(source, declared):
+    """Declared metadata for a stored source, even if its database has moved.
+
+    A question keeps the absolute path it was raised with; a checkout copied to
+    another directory still names the same database file and table.
+    """
+    source = source or {}
+    path = str(source.get("path") or "")
+    table = str(source.get("table") or "")
+    exact = (declared or {}).get((path, table))
+    if exact:
+        return exact
+    name = Path(path).name
+    for (declared_path, declared_table), metadata in (declared or {}).items():
+        if declared_table == table and name and Path(declared_path).name == name:
+            return metadata
+    return {}
+
+
+def effective_provenance(source, declared=None):
+    """A source's provenance, preferring what its pack declares today.
+
+    Questions store the source as it was described when they were raised; a
+    pack that has since classified the table decides for the stored copy too.
+    """
+    metadata = declared_for(source, declared)
+    explicit = metadata.get("provenance") or metadata.get("evidence_kind")
+    if explicit:
+        return str(explicit).lower()
+    return source_provenance(source or {})
+
+
+def same_quantity(driver, response):
+    """Two partitions of one column are one quantity, not two.
+
+    One index on two model lines, or the value column of a long-format table
+    split by its variable code, correlates with itself by construction. Such a
+    pair is the table's own structure, never a discovery. Different columns of
+    one table remain eligible: a journal row often carries several instruments.
+    """
+    first = driver.get("source") or {}
+    second = response.get("source") or {}
+    return bool(
+        first.get("kind") == "sqlite" and second.get("kind") == "sqlite"
+        and first.get("table") and first.get("table") == second.get("table")
+        and str(first.get("path") or "") == str(second.get("path") or "")
+        and (driver.get("key") or list(first.get("columns") or [None])[0])
+        == (response.get("key") or list(second.get("columns") or [None])[0])
+    )
+
+
+def pair_eligible(driver, response, declared=None):
+    driver_source = driver.get("source") or {}
+    response_source = response.get("source") or {}
+    if effective_provenance(driver_source, declared) not in OBSERVATION_KINDS:
+        return False
+    if effective_provenance(response_source, declared) not in OBSERVATION_KINDS:
+        return False
+    # A table declared to be only a cause never answers, and one declared to be
+    # only an outcome never drives: weather does not respond to a person's notes.
+    if str(declared_for(driver_source, declared).get("role") or "both") not in {"driver", "both"}:
+        return False
+    if str(declared_for(response_source, declared).get("role") or "both") not in {"response", "both"}:
+        return False
+    if driver.get("name") and driver.get("name") == response.get("name"):
+        return False
+    if driver.get("subject") and driver.get("subject") == response.get("subject") \
+            and driver.get("key") == response.get("key"):
+        return False
+    return not same_quantity(driver, response)
+
+
+def retire_legacy_pair_questions(connection, context=None):
+    """Close generated pair questions the current rules would not raise.
+
+    That covers the pre-catalogue representation and any pair whose series is
+    no longer an observation, or that pairs two channels of one table. Their
+    open findings are retired with them, so a withdrawn question cannot keep
+    speaking through a stored answer.
+    """
     rows = connection.execute(
         "SELECT id, params_json FROM questions "
         "WHERE source=? AND analysis='lagged_association' AND status=?",
         (engine.SOURCE_SIGNAL, engine.QUESTION_OPEN),
     ).fetchall()
+    declared = declared_provenance(context)
     retired = []
     for row in rows:
         try:
             params = json.loads(row["params_json"] or "{}")
         except ValueError:
             params = {}
-        if params.get("driver_name") and params.get("response_name"):
+        if params.get("driver_name") and params.get("response_name") and pair_eligible(
+            dict(params.get("driver") or {}, name=params["driver_name"]),
+            dict(params.get("response") or {}, name=params["response_name"]),
+            declared,
+        ):
             continue
         engine.mark_question(
             connection, row["id"], status=engine.QUESTION_CLOSED,
         )
+        connection.execute(
+            "UPDATE findings SET status='retired', updated_at=? "
+            "WHERE question_id=? AND status='open'",
+            (engine.iso_now(), row["id"]),
+        )
         retired.append(row["id"])
+    if retired:
+        connection.commit()
     return retired
 
 
@@ -2517,12 +2628,13 @@ def scan_series_pairs(connection, context, limits=None):
     result is remembered.
     """
     limits = dict(engine.DEFAULT_BUDGET, **(limits or {}))
-    retire_legacy_pair_questions(connection)
+    retire_legacy_pair_questions(connection, context)
+    declared = declared_provenance(context)
     catalogue = list(context.get("series") or [])
     catalogue.extend(catalog_series(context, limits))
     catalogue.extend(journal_series(context, limits))
     catalogue = [item for item in catalogue
-                 if source_provenance(item.get("source") or {}) in OBSERVATION_KINDS]
+                 if effective_provenance(item.get("source") or {}, declared) in OBSERVATION_KINDS]
     drivers = [item for item in catalogue if item.get("role") in {"driver", "both"}]
     responses = [item for item in catalogue if item.get("role") in {"response", "both"}]
     budget = int(context.get("max_new_pairs") or 2)
@@ -2531,10 +2643,7 @@ def scan_series_pairs(connection, context, limits=None):
         for driver in drivers:
             if len(raised) >= budget:
                 return raised
-            if driver["name"] == response["name"]:
-                continue
-            if driver.get("subject") and driver.get("subject") == response.get("subject") \
-                    and driver.get("key") == response.get("key"):
+            if not pair_eligible(driver, response, declared):
                 continue
             params = {
                 "driver_name": driver["name"],

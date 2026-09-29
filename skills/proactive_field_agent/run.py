@@ -34,6 +34,7 @@ if _ENGINE_DIR not in sys.path:
     sys.path.insert(0, _ENGINE_DIR)
 
 import investigations  # noqa: E402  (requires the sys.path bootstrap above)
+import study_report  # noqa: E402
 
 
 DEFAULT_REPO = "/root/.picoclaw/workspace/goidanich"
@@ -46,6 +47,10 @@ DEFAULT_NOTIFICATION_THRESHOLD = 70
 RESEARCH_NOTIFICATION_PRIORITY = DEFAULT_NOTIFICATION_THRESHOLD
 FIELD_CONDITION_PRIORITY = DEFAULT_NOTIFICATION_THRESHOLD
 FIELD_CONDITION_INTERVAL_HOURS = 6 * 24
+# The research notebook: this month against earlier ones, other sites and the
+# record itself. Weekly, like the field-condition summary it accompanies.
+RESEARCH_STUDY_INTERVAL_HOURS = 6 * 24
+HISTORY_DB_NAME = "season_history.db"
 ALLOWED_DECISIONS = {"accepted", "rejected", "deferred", "corrected"}
 INVESTIGATION_KIND_PREFIX = "investigation:"
 # A rejected proposal is a decision, not a delay. The topic stays closed for a
@@ -1764,7 +1769,7 @@ def deliverable_finding(finding):
 
 
 def research_findings(params, limit=5, *, field_id=None, include_board_wide=True,
-                      excluded_evidence=(), excluded_analyses=()):
+                      excluded_evidence=(), excluded_analyses=(), excluded_kinds=()):
     """Open findings the general engine wants a person to see.
 
     Subjects the vineyard adapter already covers are left out: the pack asks
@@ -1796,6 +1801,7 @@ def research_findings(params, limit=5, *, field_id=None, include_board_wide=True
                 clauses.append(subject_clause)
                 values.append(research_subject(field_id))
             represented = set(excluded_evidence)
+            blocked_kinds = set(excluded_kinds)
             excluded_kinds = set(excluded_analyses)
             findings = []
             # Stream until the eligible batch is full. A SQL limit before these
@@ -1813,6 +1819,9 @@ def research_findings(params, limit=5, *, field_id=None, include_board_wide=True
                 except (TypeError, ValueError):
                     continue
                 if not deliverable_finding(item):
+                    continue
+                # A kind in its cooldown must not take a slot in the batch.
+                if research_kind(item) in blocked_kinds:
                     continue
                 options = farmer_actionable_research_options(item.get("options"))
                 if not options:
@@ -2306,6 +2315,106 @@ def field_condition_result_candidate(connection, profiles, params):
     }
 
 
+def research_study_results(params, subject):
+    state_dir = (
+        params.get("research_state_dir")
+        or os.environ.get("NORA_STATE_DIR")
+        or "/root/.picoclaw/workspace/research"
+    )
+    database = Path(state_dir, "research.db")
+    if not database.exists():
+        return []
+    try:
+        import engine as research_engine
+        with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as research:
+            research.row_factory = sqlite3.Row
+            return research_engine.study_results(research, subject)
+    except (ImportError, sqlite3.Error, ValueError):
+        return []
+
+
+def render_research_study(profiles, params):
+    """The notebook for every station group of the board, and its sources."""
+    repo = params.get("repo_path") or DEFAULT_REPO
+    distances = comparison_station_distances(repo)
+    sections = []
+    sources = []
+    title = None
+    seen_stations = set()
+    for profile in profiles:
+        site, names, station = study_site(profiles, profile)
+        if station in seen_stations:
+            continue
+        seen_stations.add(station)
+        results = research_study_results(params, research_subject(profile["field_id"]))
+        rendered = study_report.render_study(
+            profile["language"], site, results, shared_fields=names, station=station,
+            station_labels=distances,
+        )
+        if not rendered:
+            continue
+        title = title or rendered["title"]
+        sections.append(rendered["message"])
+        sources.extend(
+            {"research_finding_id": item.get("finding_id"), "analysis": item.get("analysis"),
+             "study": item.get("study"), "updated_at": item.get("updated_at")}
+            for item in results
+        )
+    if not sections:
+        return None
+    return {"title": title, "message": "\n\n———\n\n".join(sections), "sources": sources}
+
+
+def write_research_study_artifact(repo_path, rendered):
+    """Keep the latest notebook beside the other results for the dashboard."""
+    results = Path(repo_path) / "results"
+    try:
+        results.mkdir(parents=True, exist_ok=True)
+        (results / "research_study_latest.md").write_text(
+            f"# {rendered['title']}\n\n{rendered['message']}\n", encoding="utf-8",
+        )
+        (results / "research_study_latest.json").write_text(json.dumps({
+            "generated_at": iso_now(), "title": rendered["title"],
+            "message": rendered["message"], "sources": rendered["sources"],
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def research_study_candidate(connection, profiles, params):
+    """Publish the research notebook at most once per six days."""
+    if not profiles:
+        return None
+    row = connection.execute(
+        "SELECT created_at FROM proposals WHERE kind='research_study_result' "
+        "ORDER BY created_at DESC LIMIT 1"
+    ).fetchone()
+    last = parse_datetime(row["created_at"]) if row else None
+    interval = float(params.get("research_study_interval_hours") or RESEARCH_STUDY_INTERVAL_HOURS)
+    if last and (utcnow() - last).total_seconds() < interval * 3600:
+        return None
+    rendered = render_research_study(profiles, params)
+    if not rendered:
+        return None
+    write_research_study_artifact(params.get("repo_path") or DEFAULT_REPO, rendered)
+    return {
+        "field_id": profiles[0]["field_id"],
+        "kind": "research_study_result",
+        "target": "farmer",
+        "priority": FIELD_CONDITION_PRIORITY,
+        "title": rendered["title"],
+        "message": rendered["message"],
+        "rationale": (
+            "The board's standing studies compare this month with earlier periods, "
+            "nearby public stations and its own record; this is their current answer."
+        ),
+        "evidence": rendered["sources"][:40],
+        "confidence": 0.8,
+        "requires_confirmation": False,
+        "cooldown_days": 0,
+    }
+
+
 def research_proposal_evidence(finding, options):
     return [{
         "research_finding_id": finding.get("id"),
@@ -2320,14 +2429,77 @@ def research_proposal_evidence(finding, options):
     }]
 
 
-def research_candidates(connection, profile, params, include_board_wide=False):
+def research_kind(finding):
+    """Proposal kind for a finding; each kind of comparison has its own cooldown.
+
+    A board may find that its own record was incomplete, that its site differs
+    from a nearby one, and that this month differs from last season. Those are
+    three findings a grower should hear about, not one topic.
+    """
+    analysis = str(finding.get("analysis") or "")
+    comparison = (finding.get("metrics") or {}).get("comparison")
+    if analysis == "explain_difference" and comparison:
+        return f"{RESEARCH_KIND_PREFIX}{analysis}:{comparison}"
+    return f"{RESEARCH_KIND_PREFIX}{analysis}"
+
+
+def research_finding_rank(finding):
+    """Deliver first what changes how the grower reads their own alerts."""
+    metrics = finding.get("metrics") or {}
+    if finding.get("analysis") != "explain_difference":
+        return 1
+    if metrics.get("comparison") == "record_vs_archive":
+        return 0
+    return 2 if metrics.get("cause") == "unexplained" else 1
+
+
+def study_site(profiles, profile):
+    """How to name a study's site: one field, or the fields sharing its station."""
+    station = str((profile.get("profile") or {}).get("station_code") or "")
+    group = [
+        item for item in profiles or [profile]
+        if str((item.get("profile") or {}).get("station_code") or "") == station
+    ] or [profile]
+    if len(group) == 1:
+        return profile["name"], [profile["name"]], station
+    location = str(profile.get("location") or "").split(",")[0].strip()
+    names = [str(item["name"]) for item in group]
+    blocks = [str((item.get("profile") or {}).get("block") or "") for item in group]
+    short = blocks if all(blocks) else names
+    label = f"{location} ({', '.join(short)})" if location else ", ".join(names)
+    return label, names, station
+
+
+def history_entities(repo_path):
+    database = Path(repo_path) / HISTORY_DB_NAME
+    if not database.exists():
+        return []
+    try:
+        with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as history:
+            history.row_factory = sqlite3.Row
+            return [dict(row) for row in history.execute(
+                "SELECT entity_id, kind, label, station, station_name, distance_km "
+                "FROM history_entities"
+            )]
+    except sqlite3.Error:
+        return []
+
+
+def comparison_station_distances(repo_path):
+    return {
+        item["label"]: item.get("distance_km")
+        for item in history_entities(repo_path) if item.get("kind") == "comparison_station"
+    }
+
+
+def research_candidates(connection, profile, params, include_board_wide=False, profiles=None):
     """Turn engine findings into one confirmable message each."""
     language = profile["language"]
     name = profile["name"]
     field_subject = research_subject(profile["field_id"])
     candidates = []
     represented = set()
-    blocked_analyses = set()
+    blocked_kinds = set()
     checked_kinds = set()
     for row in connection.execute(
         "SELECT kind, evidence_json FROM proposals WHERE field_id=? AND kind LIKE 'research:%'",
@@ -2335,7 +2507,7 @@ def research_candidates(connection, profile, params, include_board_wide=False):
     ):
         if row["kind"] not in checked_kinds:
             if cooldown_exists(connection, profile["field_id"], row["kind"]):
-                blocked_analyses.add(row["kind"][len(RESEARCH_KIND_PREFIX):])
+                blocked_kinds.add(row["kind"])
             checked_kinds.add(row["kind"])
         try:
             evidence = json.loads(row["evidence_json"])
@@ -2343,29 +2515,42 @@ def research_candidates(connection, profile, params, include_board_wide=False):
             continue
         if isinstance(evidence, list):
             represented.add(digest(evidence))
-    for finding in research_findings(
-        params, field_id=profile["field_id"], include_board_wide=include_board_wide,
-        excluded_evidence=represented, excluded_analyses=blocked_analyses,
-    ):
+    findings = research_findings(
+        params, limit=12, field_id=profile["field_id"], include_board_wide=include_board_wide,
+        excluded_evidence=represented, excluded_kinds=blocked_kinds,
+    )
+    findings.sort(key=research_finding_rank)
+    repo = params.get("repo_path") or DEFAULT_REPO
+    for finding in findings:
         subject = str(finding.get("subject") or "")
         if subject.startswith("vineyard:"):
             if subject != field_subject:
                 continue
         elif not include_board_wide:
             continue
+        kind = research_kind(finding)
+        if kind in blocked_kinds:
+            continue
         options = farmer_actionable_research_options(finding.get("options") or [])
         if not options:
             continue
-        rendered = investigations.render_anomaly(
-            language, name, {**finding, "options": options},
-        )
+        if finding.get("analysis") == "explain_difference":
+            site, _, station = study_site(profiles, profile)
+            rendered = study_report.render_difference(
+                language, site, finding,
+                station_labels=comparison_station_distances(repo), station=station,
+            )
+        else:
+            rendered = investigations.render_anomaly(
+                language, name, {**finding, "options": options},
+            )
         if not rendered:
             continue
         candidates.append({
             "field_id": profile["field_id"],
-            "kind": f"{RESEARCH_KIND_PREFIX}{finding.get('analysis')}",
+            "kind": kind,
             "target": "farmer",
-            "priority": RESEARCH_NOTIFICATION_PRIORITY,
+            "priority": RESEARCH_NOTIFICATION_PRIORITY + (5 if research_finding_rank(finding) == 0 else 0),
             "title": rendered["title"],
             "message": rendered["message"],
             "rationale": (
@@ -2530,6 +2715,7 @@ def generate_proposals(connection, profiles, investigation_records=None, params=
             profile,
             params,
             include_board_wide=profile is profiles[0],
+            profiles=profiles,
         ))
         candidates.sort(key=lambda item: item["priority"], reverse=True)
         for candidate in candidates:
@@ -2550,6 +2736,11 @@ def generate_proposals(connection, profiles, investigation_records=None, params=
     field_condition = field_condition_result_candidate(connection, profiles, params)
     if field_condition:
         proposal = create_proposal(connection, field_condition)
+        if proposal:
+            created.append(proposal)
+    study = research_study_candidate(connection, profiles, params)
+    if study:
+        proposal = create_proposal(connection, study)
         if proposal:
             created.append(proposal)
     return created

@@ -238,7 +238,10 @@ def evidence_paths(packs, context, limits):
         str(path) for path in
         analyses.journal_paths(context.get("journal_dirs"), int(limits.get("max_files") or 12))
     ]
-    paths.extend(str(Path(_SKILL_DIR) / name) for name in ("engine.py", "analyses.py"))
+    paths.extend(
+        str(Path(_SKILL_DIR) / name)
+        for name in ("engine.py", "analyses.py", "comparisons.py")
+    )
     for pack in packs:
         if pack.get("path"):
             paths.append(str(pack["path"]))
@@ -321,6 +324,64 @@ def mode_cycle(connection, params):
             "Findings are evidence about stored data. No action was taken and no "
             "message was sent."
         ),
+    }
+
+
+def mode_prune(connection, params):
+    """Delete generated pair questions the current rules would never raise.
+
+    A pair between two partitions of one model index, or with a model output
+    as its observation, carries no information: its answers are tautologies
+    and its negative results guard against a question that can no longer be
+    asked. Findings a person has decided on are kept. ``dry_run`` only counts.
+    """
+    errors = []
+    _, _, context = load_environment(params, errors)
+    declared = analyses.declared_provenance(context)
+    dry_run = as_bool(params.get("dry_run"), False)
+    withdrawn = []
+    for row in connection.execute(
+        "SELECT id, params_json FROM questions WHERE source=? AND analysis='lagged_association'",
+        (engine.SOURCE_SIGNAL,),
+    ).fetchall():
+        try:
+            stored = json.loads(row["params_json"] or "{}")
+        except ValueError:
+            stored = {}
+        if stored.get("driver_name") and stored.get("response_name") and analyses.pair_eligible(
+            dict(stored.get("driver") or {}, name=stored["driver_name"]),
+            dict(stored.get("response") or {}, name=stored["response_name"]),
+            declared,
+        ):
+            continue
+        withdrawn.append(int(row["id"]))
+    decided = {
+        int(row[0]) for row in connection.execute(
+            "SELECT DISTINCT f.question_id FROM findings f JOIN decisions d ON d.finding_id=f.id "
+            "WHERE f.question_id IS NOT NULL"
+        )
+    }
+    removable = [question_id for question_id in withdrawn if question_id not in decided]
+    findings = 0
+    for start in range(0, len(removable), 200):
+        chunk = removable[start:start + 200]
+        marks = ",".join("?" for _ in chunk)
+        findings += connection.execute(
+            f"SELECT COUNT(*) FROM findings WHERE question_id IN ({marks})", chunk,
+        ).fetchone()[0]
+        if not dry_run:
+            connection.execute(f"DELETE FROM findings WHERE question_id IN ({marks})", chunk)
+            connection.execute(f"DELETE FROM questions WHERE id IN ({marks})", chunk)
+    if not dry_run and removable:
+        connection.commit()
+        connection.execute("VACUUM")
+    return {
+        "status": "success", "mode": "prune", "dry_run": dry_run,
+        "withdrawn_questions": len(withdrawn),
+        "deleted_questions": 0 if dry_run else len(removable),
+        "deleted_findings": 0 if dry_run else findings,
+        "kept_with_decisions": len(withdrawn) - len(removable),
+        "pack_errors": errors,
     }
 
 
@@ -541,6 +602,15 @@ def main():
                         and not engine.autonomous_only_finding(item)
                     )
                 ],
+            }
+        elif mode == "prune":
+            result = mode_prune(connection, params)
+        elif mode == "study":
+            # The standing studies' current answers: comparisons of periods and
+            # sites, explained differences and record checks.
+            result = {
+                "status": "success", "mode": mode,
+                "results": engine.study_results(connection, params.get("subject")),
             }
         elif mode == "record_decision":
             result = mode_decision(connection, params)

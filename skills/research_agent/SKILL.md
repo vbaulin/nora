@@ -128,6 +128,13 @@ signals and human feedback
   back through `engine.record_external_decision(subject, analysis, ...)`, so
   feedback collected over Telegram or a dashboard still counts.
 - `arm_watch` / `watches`: manage confirmed future actions.
+- `study`: the current answer of every standing study (period comparisons,
+  explained differences, record checks), one row per question. This is what a
+  report or a dashboard reads.
+- `prune`: delete generated pair questions the current rules would never raise
+  (a model output paired as an observation, two partitions of one column),
+  with their findings. `dry_run=true` only counts. Findings a person decided on
+  are kept.
 - `self_test`: report registry, packs, journals and stored counts.
 
 ## Verdicts
@@ -236,6 +243,9 @@ from such a skill alone.
 | `lagged_association` | Does one series move before another, by a fixed number of days? |
 | `coverage_gaps` | Which questions has the board framed that nothing here can measure? |
 | `relationship_forecast` | A confirmed relationship's driver ran high — what does it point at, and when? |
+| `period_comparison` | How does this month (or the season so far) compare with the previous month and the same days in earlier seasons? Is a pattern persisting? |
+| `explain_difference` | Two sites, two seasons, or a record and its independent recomputation differ. Is either record incomplete, and which condition accounts for the gap? |
+| `daily_completeness` | Does a record meant to cover every hour of the day actually do so? |
 
 All of them read either a JSONL journal or a local SQLite table, so any
 experiment nora runs is already in a supported format.
@@ -251,6 +261,38 @@ Two combinations worth naming, because they are what a networked board is for:
   station later measured answers whether the forecast driving a risk projection
   can still be trusted. Vineyard Guard compares `weather_forecast_daily`
   against the observed daily temperature with a two-degree tolerance.
+
+## Comparing periods and sites, and explaining a difference
+
+A study report is made of comparisons, and a comparison is only useful with its
+cause. Three domain-neutral analyses do this work; a pack supplies sources,
+thresholds and the conditions worth testing.
+
+- `period_comparison` summarises a daily series by month (share of days above
+  a threshold, sum or mean). The current month runs to the latest day with
+  data and is set against the previous month and against **the same calendar
+  days** of earlier seasons, so a month in progress is never compared with a
+  complete one. `window: "season_to_date:MM-DD"` compares the season so far
+  instead. Patterns are named only when the record shows them: high on nearly
+  every day for consecutive months, absent all season, or beyond every earlier
+  season. The last is material only with at least three earlier seasons.
+- `explain_difference` compares how often an outcome occurred on two sides over
+  matched windows. It first checks each side's record: a side with incomplete
+  days (fewer hours than required) makes the gap a likely artefact, quantified
+  against an independent recomputation when one is supplied. Otherwise each
+  declared condition is tested by substitution: the second side keeps its own
+  outcome rates with and without the condition and is given the first side's
+  frequency of it; the share of the gap this closes is the condition's
+  contribution. A gap no condition accounts for is reported as unexplained.
+  `option_causes` limits which causes are offered to a person.
+- `daily_completeness` counts the distinct clock hours with a reading on each
+  day. A day stored while its source was still publishing keeps only its first
+  hours, and nothing downstream fails; this is how the board notices.
+
+A question whose params carry `recurring: true` stays open after a
+`not_material` or `resolved_local` answer and is re-run on its own
+`min_interval_seconds`. Standing studies are kept current this way, and
+`mode=study` returns their latest answers.
 
 ## Forming a hypothesis nobody wrote down
 
@@ -292,7 +334,14 @@ normally exposes a database without declaring variables:
 
 The engine discovers tables, parseable temporal axes, changing numerical
 columns, and repeated entity dimensions from the values. Every inferred
-channel can be either antecedent or response. For subdaily channels it derives
+channel can be either antecedent or response unless the pack says otherwise.
+`table_metadata[table]` may declare `provenance` (`observed`, `modelled`,
+`forecast`), `role` (`driver`, `response`), `time_column`, `entity_columns`
+and `metric_columns`. Only observations are paired; a model output tested
+against its own inputs rediscovers the model. Two partitions of one column (one
+index on two model lines, a long-format value split by its variable code) are
+never paired, and stored pairs that the current declarations refuse are closed
+with their findings. For subdaily channels it derives
 cyclic windows from observed clock coverage; the windows carry hour ranges, no
 semantic labels. JSONL monitor channels enter by the same route. A measurement
 that does not exist cannot generate a hypothesis: the engine never invents a

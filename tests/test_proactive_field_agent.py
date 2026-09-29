@@ -1666,6 +1666,118 @@ class ProactiveFieldAgentTest(unittest.TestCase):
         self.assertIn("tavily", result["checks"]["search_providers"])
         self.assertNotIn("never-return-this-value", json.dumps(result))
 
+    def difference_finding(self, engine, research, comparison="record_vs_archive", **overrides):
+        metrics = {
+            "label": "powdery mildew high-risk days", "study": "powdery_mildew",
+            "comparison": comparison, "cause": "incomplete_record",
+            "incomplete_sides": ["board_record"],
+            "sides": {
+                "board_record": {"label": "board record", "start": "2026-09-01",
+                                 "end": "2026-09-28", "days": 28, "outcome_days": 1},
+                "public_record": {"label": "complete public record", "start": "2026-09-01",
+                                  "end": "2026-09-28", "days": 28, "outcome_days": 28},
+            },
+            "completeness": {"board_record": {
+                "days": 28, "incomplete_days": 27, "median_hours": 8.0,
+                "clock_hours_on_incomplete_days": [0, 7],
+            }},
+            "drivers": [],
+        }
+        metrics.update(overrides.pop("metrics", {}))
+        return engine.store_finding(research, {
+            "subject": "vineyard:field_1", "analysis": "explain_difference",
+            "claim": "the board record differs from the public record",
+            "method": "matched windows", "verdict": "material_unresolved",
+            "sample_size": 56, "confidence": 0.8, "metrics": metrics,
+            "headline": {"cause": metrics["cause"], "comparison": comparison},
+            "options": [{"id": "observe_in_vineyard", "cost": "none"}],
+            **overrides,
+        })
+
+    def test_an_explained_difference_is_delivered_with_its_cause(self):
+        engine, research, params = self.research_database()
+        connection = self.connection()
+        profile = MODULE.field_profiles(str(self.repo))[0]
+        finding = self.difference_finding(engine, research)
+        candidates = MODULE.research_candidates(connection, profile, self.params(**params))
+        self.assertEqual(len(candidates), 1)
+        candidate = candidates[0]
+        self.assertEqual(candidate["kind"], "research:explain_difference:record_vs_archive")
+        self.assertEqual(candidate["research_finding_id"], finding["id"])
+        self.assertGreater(candidate["priority"], MODULE.RESEARCH_NOTIFICATION_PRIORITY)
+        # Catalan: what was found, the cause, and what the board does about it.
+        self.assertIn("1 de 28", candidate["message"])
+        self.assertIn("28 de 28", candidate["message"])
+        self.assertIn("8 de 24 hores", candidate["message"])
+        self.assertIn("lectures de 00 a 07 h", candidate["message"])
+        self.assertIn("torna a descarregar", candidate["message"])
+        self.assertIn("oïdi", candidate["title"])
+
+    def test_each_kind_of_comparison_has_its_own_cooldown(self):
+        engine, research, params = self.research_database()
+        connection = self.connection()
+        profile = MODULE.field_profiles(str(self.repo))[0]
+        record = self.difference_finding(engine, research)
+        MODULE.create_proposal(
+            connection, MODULE.research_candidates(connection, profile, self.params(**params))[0],
+        )
+        sites = self.difference_finding(
+            engine, research, comparison="sites", scope="sites",
+            metrics={
+                "cause": "conditions", "incomplete_sides": [],
+                "sides": {
+                    "field_1": {"label": "Camp Nord (W4)", "start": "2026-04-01",
+                                "end": "2026-09-28", "days": 181, "outcome_days": 120},
+                    "station:D9": {"label": "el Vendrell", "start": "2026-04-01",
+                                   "end": "2026-09-28", "days": 181, "outcome_days": 150},
+                },
+                "drivers": [{
+                    "name": "hot_stress", "explained_share": 0.8,
+                    "sides": {"field_1": {"condition_days": 19},
+                              "station:D9": {"condition_days": 2}},
+                }],
+            },
+        )
+        candidates = MODULE.research_candidates(connection, profile, self.params(**params))
+        self.assertEqual([item["research_finding_id"] for item in candidates], [sites["id"]])
+        self.assertNotEqual(sites["id"], record["id"])
+        message = candidates[0]["message"]
+        self.assertIn("al Vendrell", message)
+        self.assertIn("35 °C", message)
+        self.assertIn("80%", message)
+
+    def test_research_notebook_is_published_weekly_with_an_artifact(self):
+        engine, research, params = self.research_database()
+        connection = self.connection()
+        profiles = MODULE.field_profiles(str(self.repo))
+        question = engine.open_question(
+            research, "vineyard:field_1", "powdery this month", "period_comparison",
+            {"study": "powdery_mildew", "entity": "field_1", "entities": ["field_1"],
+             "recurring": True},
+        )
+        engine.store_finding(research, {
+            "question_id": question["id"], "subject": "vineyard:field_1",
+            "analysis": "period_comparison", "claim": "powdery this month",
+            "method": "monthly windows", "verdict": "resolved_local", "sample_size": 28,
+            "metrics": {
+                "study": "powdery_mildew", "period": "2026-09",
+                "current": {"start": "2026-09-01", "end": "2026-09-28", "days": 28, "value": 28},
+                "previous": {"start": "2026-08-01", "end": "2026-08-31", "days": 31, "value": 31},
+                "earlier_seasons": [{"season": 2025, "days": 28, "value": 27, "coverage": 1.0}],
+                "patterns": [{"kind": "persistent_high", "months": 3, "since": "2026-07"}],
+            },
+        })
+        candidate = MODULE.research_study_candidate(connection, profiles, self.params(**params))
+        self.assertEqual(candidate["kind"], "research_study_result")
+        self.assertFalse(candidate["requires_confirmation"])
+        self.assertIn("Quadern de recerca", candidate["title"])
+        self.assertIn("28 de 28 dies", candidate["message"])
+        self.assertIn("2025: 27", candidate["message"])
+        self.assertIn("des de juliol", candidate["message"])
+        self.assertTrue((self.results / "research_study_latest.md").exists())
+        MODULE.create_proposal(connection, candidate)
+        self.assertIsNone(MODULE.research_study_candidate(connection, profiles, self.params(**params)))
+
 
 class DeliveryHelperVersionTest(unittest.TestCase):
     def test_old_repo_helper_does_not_hide_updated_workspace_sender(self):

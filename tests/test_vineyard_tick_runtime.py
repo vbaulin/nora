@@ -30,7 +30,7 @@ echo delivery >> "$TEST_COMMANDS"
 case "$1" in
     +%H%M) echo 0900 ;;
     +%Y-%m-%d) echo 2026-09-09 ;;
-    +%s) echo 1788944400 ;;
+    +%s) echo "${TEST_EPOCH:-1788944400}" ;;
     *) echo 2026-09-09T09:00:00+02:00 ;;
 esac
 """)
@@ -100,6 +100,45 @@ esac
         self.assertEqual(result.returncode, 4, result.stderr)
         self.assertEqual(commands, ["research", "delivery"])
         self.assertFalse((self.state / ".cron_research.last").exists())
+
+    def test_successful_research_records_success_and_waits_full_interval(self):
+        for task in ("supabase", "refresh", "alert", "proactive"):
+            (self.state / f".cron_{task}_2026-09-09.done").touch()
+        result, commands = self.tick()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(commands, ["research", "delivery"])
+        marker = self.state / ".cron_research.last"
+        self.assertTrue(marker.exists(), "Successful research must update .last, not only .attempt")
+        self.assertEqual(marker.read_text().strip(), "1788944400")
+
+        self.env["TEST_EPOCH"] = "1788945000"
+        result, commands = self.tick()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(commands.count("research"), 1)
+
+        self.env["TEST_EPOCH"] = "1788945300"
+        result, commands = self.tick()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(commands.count("research"), 2)
+        self.assertEqual(marker.read_text().strip(), "1788945300")
+
+    def test_idle_tick_between_research_cycles_builds_season_history(self):
+        for task in ("supabase", "refresh", "alert", "proactive"):
+            (self.state / f".cron_{task}_2026-09-09.done").touch()
+        result, commands = self.tick()
+        self.assertEqual(commands, ["research", "delivery"])
+        # Research is not due again for 15 minutes; the next idle tick takes
+        # one history step instead, never both in one tick.
+        self.env["TEST_EPOCH"] = "1788944700"
+        result, commands = self.tick()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(commands, ["research", "delivery", "history", "delivery"])
+        self.assertEqual((self.state / ".cron_history.last").read_text().strip(), "1788944700")
+        # History is not due for another half hour, research is.
+        self.env["TEST_EPOCH"] = "1788945300"
+        result, commands = self.tick()
+        self.assertEqual(commands[-2:], ["research", "delivery"])
+        self.assertEqual(commands.count("history"), 1)
 
 
 if __name__ == "__main__":

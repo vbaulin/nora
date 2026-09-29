@@ -150,60 +150,9 @@ def declare_questions(context):
                     ),
                 },
             })
-        # Is this season unlike the ones before it? The season-climate skill
-        # already computes the averages and writes one artifact per year, so
-        # the research engine reads those rather than recomputing anything.
-        # Weekly: refreshing a season of weather is not an hourly job.
-        for metric, label in (
-            ("season.rain_total_mm", "rainfall"),
-            ("indices.gdd_base10_c_days", "accumulated heat"),
-        ):
-            questions.append({
-                "subject": f"vineyard:{field_id}",
-                "claim": (
-                    f"this season's {label} at {field['name']} is unlike previous seasons"
-                ),
-                "analysis": "baseline_deviation",
-                "priority": 45,
-                "params": {
-                    "source": {
-                        "kind": "glob",
-                        "pattern": str(
-                            Path(repo) / "results" / f"season_climate_{field_id}_*.json"
-                        ),
-                        "label": "season climate artifacts",
-                        "limit": 40,
-                        "refresh": {
-                            "kind": "skill",
-                            "name": "vineyard_season_climate",
-                            "timeout": 170,
-                            "params": {
-                                "mode": "report",
-                                "repo_path": repo,
-                                "field": field_id,
-                                "write_artifacts": True,
-                            },
-                        },
-                    },
-                    "key": metric,
-                    # The report dates its season rather than naming a year.
-                    "period_key": "end",
-                    "period_slice": 4,
-                    "current_period": str((context.get("now") or datetime.now(timezone.utc)).year),
-                    "match_period_start_key": "start",
-                    "require_coverage": True,
-                    "min_coverage_pct": 80,
-                    "coverage_key": (
-                        "coverage.precipitation_pct" if label == "rainfall"
-                        else "coverage.temperature_pct"
-                    ),
-                    "min_interval_seconds": 7 * 24 * 3600,
-                    "min_baseline": 3,
-                    "open_question": (
-                        f"what an unusual season for {label} means for this field"
-                    ),
-                },
-            })
+        # Whether this season is unlike earlier ones is studied month by month
+        # and season to date on the history dataset (study_questions below),
+        # which holds earlier seasons of the same station and models.
         # Can the forecast that drives the risk projection be trusted lately?
         questions.append({
             "subject": f"vineyard:{field_id}",
@@ -290,7 +239,345 @@ def declare_questions(context):
                 ],
             },
         })
+    questions.extend(study_questions(context))
     return questions
+
+
+# ---------------------------------------------------------------------------
+# Season studies over the history dataset
+# ---------------------------------------------------------------------------
+
+HISTORY_DB_NAME = "season_history.db"
+STUDY_INTERVAL_SECONDS = 20 * 3600
+
+# Disease indices recomputed for every season and site, each with the model
+# inputs a comparison may test as the cause of a difference. Conditions are
+# stated in the model's own terms; the engine decides how much of a gap each
+# one accounts for.
+DISEASE_STUDIES = (
+    {
+        "study": "powdery_mildew", "key": "powdery_risk", "operational_table":
+        "powdery_daily_predictions", "operational_key": "powdery_risk",
+        "threshold": 70.0, "label": "powdery mildew high-risk days",
+        "drivers": (
+            {"name": "favourable_hours", "table": "daily_model_history",
+             "key": "powdery_favourable_hours", "condition": {"op": ">=", "value": 6},
+             "direction": "raises", "unit": "h",
+             "label": "days with 6 or more consecutive hours at 21-29 C"},
+            {"name": "hot_stress", "table": "daily_model_history",
+             "key": "powdery_hot_stress", "condition": {"op": ">=", "value": 1},
+             "direction": "lowers", "label": "days reaching 35 C"},
+            {"name": "max_temperature", "table": "daily_weather_history",
+             "key": "temp_max_c", "unit": "C", "label": "daily maximum temperature"},
+        ),
+    },
+    {
+        "study": "black_rot", "key": "black_rot_index", "operational_table":
+        "black_rot_daily_predictions", "operational_key": "infection_index",
+        "threshold": BLACK_ROT_INFECTION_THRESHOLD, "label": "black rot infection days",
+        "drivers": (
+            {"name": "wet_hours", "table": "daily_model_history",
+             "key": "black_rot_wet_hours", "condition": {"op": ">=", "value": 10},
+             "direction": "raises", "unit": "h", "label": "days with 10 or more wet hours"},
+            {"name": "rain_day", "table": "daily_weather_history", "key": "rain_mm",
+             "condition": {"op": ">=", "value": 2}, "direction": "raises", "unit": "mm",
+             "label": "days with 2 mm of rain or more"},
+            {"name": "mean_temperature", "table": "daily_weather_history",
+             "key": "temp_mean_c", "unit": "C", "label": "mean temperature"},
+        ),
+    },
+    {
+        "study": "downy_mildew", "key": "rossi_risk", "operational_table":
+        "rossi_daily_predictions", "operational_key": "rossi_risk",
+        "threshold": 70.0, "label": "downy mildew infection days",
+        "drivers": (
+            {"name": "rain_day", "table": "daily_weather_history", "key": "rain_mm",
+             "condition": {"op": ">=", "value": 2}, "direction": "raises", "unit": "mm",
+             "label": "days with 2 mm of rain or more"},
+            {"name": "wet_hours", "table": "daily_weather_history", "key": "wet_hours",
+             "condition": {"op": ">=", "value": 10}, "direction": "raises", "unit": "h",
+             "label": "days with 10 or more wet hours"},
+            {"name": "mean_temperature", "table": "daily_weather_history",
+             "key": "temp_mean_c", "unit": "C", "label": "mean temperature"},
+        ),
+    },
+)
+WEATHER_STUDIES = (
+    {"study": "rain", "key": "rain_mm", "measure": "sum", "unit": "mm", "label": "rainfall"},
+    {"study": "wet_hours", "key": "wet_hours", "measure": "sum", "unit": "h",
+     "label": "wet hours (rain or humidity of 90% or more)"},
+    {"study": "heat_days", "key": "temp_max_c", "measure": "days_at_or_above",
+     "threshold": 30.0, "unit": "days", "label": "days reaching 30 C"},
+    {"study": "mean_temperature", "key": "temp_mean_c", "measure": "mean", "unit": "C",
+     "label": "mean temperature"},
+)
+
+
+def history_database(repo):
+    return Path(repo) / HISTORY_DB_NAME
+
+
+def history_entities(repo):
+    """Fields and comparison stations the history dataset currently holds."""
+    database = history_database(repo)
+    if not database.exists():
+        return []
+    try:
+        with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                "SELECT entity_id, kind, label, station, station_name, group_key, distance_km "
+                "FROM history_entities ORDER BY kind DESC, entity_id"
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    return [dict(row) for row in rows]
+
+
+def history_source(repo, table, key, entity_id=None, station=None, label=None):
+    where, value = ("entity_id = ?", entity_id) if table == "daily_model_history" else (
+        "station = ?", station
+    )
+    return {
+        "kind": "sqlite", "path": str(history_database(repo)), "table": table,
+        "columns": [key], "time_column": "day", "where": where, "where_values": [value],
+        "label": label or f"{table}.{key}", "limit": 2000,
+        "provenance": "modelled" if table == "daily_model_history" else "observed",
+    }
+
+
+def study_questions(context):
+    """Monthly studies, site and season comparisons, and record checks.
+
+    One set per group of fields that share a station: identical inputs give
+    identical indices, so five fields on one station are one study, reported
+    for all five. A comparison station is a public station run through this
+    board's own models, never another board's data.
+    """
+    repo = repo_path(context)
+    entities = history_entities(repo)
+    if not entities:
+        return []
+    fields = {item["id"]: item for item in configured_fields(repo)}
+    groups = {}
+    for entity in entities:
+        if entity["kind"] == "field" and entity["entity_id"] in fields:
+            groups.setdefault(entity["group_key"], []).append(entity)
+    stations = [entity for entity in entities if entity["kind"] == "comparison_station"]
+    main_db = str(Path(repo) / "goidanich.db")
+    base = {"recurring": True, "min_interval_seconds": STUDY_INTERVAL_SECONDS}
+    questions = []
+    for members in groups.values():
+        anchor = members[0]
+        subject = f"vineyard:{anchor['entity_id']}"
+        site = f"{fields[anchor['entity_id']]['name']} ({anchor['station']})"
+        member_ids = [member["entity_id"] for member in members]
+        metadata = {"entities": member_ids, "station": anchor["station"]}
+        season_start = "04-01"
+        for study in DISEASE_STUDIES:
+            for entity in [anchor] + stations:
+                own = entity is anchor
+                questions.append({
+                    "subject": subject,
+                    "claim": (
+                        f"{study['label']} this month at "
+                        f"{site if own else entity['label']} compared with earlier periods"
+                    ),
+                    "analysis": "period_comparison",
+                    "priority": 44 if own else 38,
+                    "params": dict(base, **metadata, **{
+                        "study": study["study"], "entity": entity["entity_id"],
+                        "entity_label": site if own else entity["label"],
+                        "source": history_source(
+                            repo, "daily_model_history", study["key"],
+                            entity_id=entity["entity_id"], label=study["label"],
+                        ),
+                        "key": study["key"], "measure": "days_at_or_above",
+                        "threshold": study["threshold"], "label": study["label"],
+                        "unit": "days", "evidence_kind": "modelled",
+                        "season_start_month": 4,
+                    }),
+                })
+            # Site against site, season to date, same models on public weather.
+            for station in stations:
+                questions.append({
+                    "subject": subject,
+                    "claim": f"{study['label']} differ between {site} and {station['label']}",
+                    "analysis": "explain_difference",
+                    "priority": 55,
+                    "params": dict(base, **metadata, **{
+                        "study": study["study"], "comparison": "sites",
+                        "evidence_kind": "modelled",
+                        "outcome": {"key": study["key"], "threshold": study["threshold"],
+                                    "label": study["label"]},
+                        "drivers": [driver_spec(driver) for driver in study["drivers"]],
+                        "coverage": {"key": "hours", "min": 20, "mode": "column"},
+                        "sides": [
+                            study_side(repo, study, anchor, site, f"season_to_date:{season_start}"),
+                            study_side(repo, study, station, station["label"],
+                                       f"season_to_date:{season_start}"),
+                        ],
+                        "options": [{"id": "observe_in_vineyard", "cost": "none", "params": {}}],
+                    }),
+                })
+            # This month against the same days last season.
+            questions.append({
+                "subject": subject,
+                "claim": f"{study['label']} this month at {site} differ from last season",
+                "analysis": "explain_difference",
+                "priority": 50,
+                "params": dict(base, **metadata, **{
+                    "study": study["study"], "comparison": "seasons",
+                    "evidence_kind": "modelled",
+                    "outcome": {"key": study["key"], "threshold": study["threshold"],
+                                "label": study["label"]},
+                    "drivers": [driver_spec(driver) for driver in study["drivers"]],
+                    "coverage": {"key": "hours", "min": 20, "mode": "column"},
+                    "sides": [
+                        study_side(repo, study, anchor, site, "current_month"),
+                        study_side(repo, study, anchor, site, "same_period_previous_year"),
+                    ],
+                    "options": [{"id": "observe_in_vineyard", "cost": "none", "params": {}}],
+                }),
+            })
+            # What the board reported against the same model on the complete
+            # public record: catches a board computing from an incomplete record.
+            questions.append({
+                "subject": subject,
+                "claim": (
+                    f"the board's record of {study['label']} at {site} differs from a "
+                    "recomputation with the complete public weather record"
+                ),
+                "analysis": "explain_difference",
+                "priority": 62,
+                "params": dict(base, **metadata, **{
+                    "study": study["study"], "comparison": "record_vs_archive",
+                    "evidence_kind": "modelled",
+                    "outcome": {"key": study["key"], "threshold": study["threshold"],
+                                "label": study["label"]},
+                    "drivers": [],
+                    "coverage": {"min": 20},
+                    "sides": [
+                        {
+                            "name": "board_record", "label": "board record",
+                            "window": "current_month",
+                            "outcome": {
+                                "kind": "sqlite", "path": main_db,
+                                "table": study["operational_table"],
+                                "columns": [study["operational_key"]], "time_column": "day",
+                                "where": "field_id = ?", "where_values": [anchor["entity_id"]],
+                                "label": study["operational_table"], "limit": 400,
+                                "provenance": "modelled",
+                            },
+                            "outcome_key": study["operational_key"],
+                            "coverage": {"mode": "readings", "source": station_readings(
+                                main_db, anchor["station"])},
+                        },
+                        {
+                            "name": "public_record", "label": "complete public record",
+                            "window": "current_month",
+                            "outcome": history_source(
+                                repo, "daily_model_history", study["key"],
+                                entity_id=anchor["entity_id"],
+                            ),
+                            "coverage": {"mode": "column", "key": "hours", "source": history_source(
+                                repo, "daily_weather_history", "hours", station=anchor["station"],
+                            )},
+                        },
+                    ],
+                    "min_difference_days": 3,
+                    "option_causes": ["incomplete_record"],
+                    "options": [{"id": "observe_in_vineyard", "cost": "none", "params": {}}],
+                }),
+            })
+        for study in WEATHER_STUDIES:
+            for window, span in (("month", "this month"), (f"season_to_date:{season_start}",
+                                                           "this season so far")):
+                questions.append({
+                    "subject": subject,
+                    "claim": f"{study['label']} {span} at {site} compared with earlier periods",
+                    "analysis": "period_comparison",
+                    "priority": 40 if window == "month" else 36,
+                    "params": dict(base, **metadata, **{
+                        "study": study["study"], "entity": anchor["entity_id"],
+                        "entity_label": site, "window": window,
+                        "source": history_source(
+                            repo, "daily_weather_history", study["key"],
+                            station=anchor["station"], label=study["label"],
+                        ),
+                        "key": study["key"], "measure": study["measure"],
+                        "threshold": study.get("threshold"), "label": study["label"],
+                        "unit": study["unit"], "evidence_kind": "observed",
+                        "daily_statistic": "max",
+                    }),
+                })
+        for study in DISEASE_STUDIES:
+            questions.append({
+                "subject": subject,
+                "claim": f"{study['label']} this season so far at {site} compared with earlier seasons",
+                "analysis": "period_comparison",
+                "priority": 36,
+                "params": dict(base, **metadata, **{
+                    "study": study["study"], "entity": anchor["entity_id"],
+                    "entity_label": site, "window": f"season_to_date:{season_start}",
+                    "source": history_source(
+                        repo, "daily_model_history", study["key"],
+                        entity_id=anchor["entity_id"], label=study["label"],
+                    ),
+                    "key": study["key"], "measure": "days_at_or_above",
+                    "threshold": study["threshold"], "label": study["label"],
+                    "unit": "days", "evidence_kind": "modelled",
+                }),
+            })
+        questions.append({
+            "subject": subject,
+            "claim": f"the stored weather for {site} is missing hours of the day",
+            "analysis": "daily_completeness",
+            "priority": 60,
+            "params": dict(base, **metadata, **{
+                "study": "weather_record",
+                "source": station_readings(main_db, anchor["station"]),
+                "label": f"station {anchor['station']} temperature readings",
+                "window_days": 45, "min_hours": 20, "exclude_recent_days": 2,
+                "season_months": [4, 5, 6, 7, 8, 9, 10],
+            }),
+        })
+    return questions
+
+
+def driver_spec(driver):
+    """A driver as the engine sees it; its table is resolved per side."""
+    return {key: value for key, value in driver.items() if key != "table"}
+
+
+def station_readings(database, station):
+    return {
+        "kind": "sqlite", "path": str(database), "table": "meteo_raw",
+        "columns": ["valor_lectura"], "time_column": "data_lectura",
+        "where": "codi_estacio = ? AND codi_variable = ?",
+        "where_values": [station, 32], "label": f"station {station} readings",
+        "limit": 4000, "provenance": "observed",
+    }
+
+
+def study_side(repo, study, entity, label, window):
+    drivers = {}
+    for driver in study["drivers"]:
+        drivers[driver["name"]] = history_source(
+            repo, driver["table"], driver["key"],
+            entity_id=entity["entity_id"], station=entity["station"],
+        )
+    return {
+        "name": entity["entity_id"] if not window.startswith("same_period") else
+        f"{entity['entity_id']}@previous_year",
+        "label": label,
+        "window": window,
+        "outcome": history_source(
+            repo, "daily_model_history", study["key"], entity_id=entity["entity_id"],
+        ),
+        "drivers": drivers,
+        "coverage": history_source(repo, "daily_weather_history", "hours", station=entity["station"]),
+    }
 
 
 def calibration_sources(context):
@@ -333,6 +620,49 @@ def calibration_sources(context):
     return sources
 
 
+# Where each application table's numbers come from. Discovery pairs only
+# observations: a model output tested against its own inputs, or against the
+# same model on another line, rediscovers the model's equations and reports
+# them as findings (rho 1.0 between two partitions of one index).
+OBSERVED_TABLES = ("meteo_raw", "farmer_feedback", "leaf_wetness_observations", "peer_signals")
+MODELLED_TABLES = (
+    "black_rot_daily_predictions", "black_rot_infection_events", "disease_daily_predictions",
+    "goidanich_daily", "goidanich_daily_predictions", "goidanich_line_predictions",
+    "goidanich_results", "powdery_daily_predictions", "powdery_pmi_predictions",
+    "rossi_daily_predictions", "rossi_hourly_predictions",
+)
+FORECAST_TABLES = (
+    "black_rot_forecast_predictions", "goidanich_forecast_alerts",
+    "goidanich_forecast_line_projections", "model_forecast_projections",
+    "weather_forecast_daily", "weather_forecast_hourly",
+)
+# Configuration, synchronisation state and catalogues are not measurements.
+NON_MEASUREMENT_TABLES = (
+    "season_climate_metrics", "sync_state", "product_catalog", "topology",
+    "federated_messages", "peer_model_deltas", "weather_fetch_attempts",
+)
+
+
+def table_metadata():
+    metadata = {}
+    for tables, provenance in (
+        (OBSERVED_TABLES, "observed"), (MODELLED_TABLES, "modelled"),
+        (FORECAST_TABLES, "forecast"),
+    ):
+        for table in tables:
+            metadata[table] = {"provenance": provenance}
+    # Station weather is long-format (station x variable x reading) and is a
+    # cause, never an outcome; the grower's observations are outcomes.
+    metadata["meteo_raw"].update({
+        "role": "driver", "time_column": "data_lectura",
+        "entity_columns": ["codi_estacio", "codi_variable"],
+        "metric_columns": ["valor_lectura"],
+    })
+    for table in ("farmer_feedback", "leaf_wetness_observations", "peer_signals"):
+        metadata[table]["role"] = "response"
+    return metadata
+
+
 def catalog_sources(context):
     """Expose the remaining application tables through generic discovery."""
     repo = repo_path(context)
@@ -348,7 +678,8 @@ def catalog_sources(context):
         "max_series": 240,
         "max_categories": 32,
         "max_partitions_per_table": 128,
-        "exclude_tables": ["season_climate_metrics"],
+        "exclude_tables": list(NON_MEASUREMENT_TABLES),
+        "table_metadata": table_metadata(),
     }]
 
 
@@ -410,6 +741,7 @@ def evidence_paths(context):
     return [
         str(path) for path in (
             repo / "goidanich.db",
+            repo / HISTORY_DB_NAME,
             repo / "agent_config.yaml",
             state / "proactive_field.db",
         )

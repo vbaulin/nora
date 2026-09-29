@@ -1325,7 +1325,10 @@ def run_question(connection, question, registry, context):
     )
     finding["question_id"] = question["id"]
     record = store_finding(connection, finding)
-    if record["verdict"] in {VERDICT_NOT_MATERIAL, VERDICT_RESOLVED}:
+    # A recurring study (this month against earlier ones) is never finished:
+    # its answer is kept current on the question's own interval instead.
+    recurring = bool((question.get("params") or {}).get("recurring"))
+    if record["verdict"] in {VERDICT_NOT_MATERIAL, VERDICT_RESOLVED} and not recurring:
         mark_question(connection, question["id"], status=QUESTION_ANSWERED)
     record["watches"] = trigger_watches(connection, record)
     return record
@@ -1475,6 +1478,61 @@ def cycle(connection, registry, context, budget=None, scanners=(), journal_path=
         "budget": limits,
         "skipped": False,
     }
+
+
+STUDY_ANALYSES = ("period_comparison", "explain_difference", "daily_completeness")
+
+
+def study_results(connection, subject=None, analyses=STUDY_ANALYSES):
+    """The current answer of every standing study, one row per question.
+
+    A study is re-run on its own interval and its verdict may change between
+    runs, which leaves older rows behind. A report wants only the latest answer
+    to each question it still asks.
+    """
+    marks = ",".join("?" for _ in analyses)
+    query = (
+        f"SELECT id, subject, analysis, claim, params_json FROM questions "
+        f"WHERE status=? AND analysis IN ({marks})"
+    )
+    values = [QUESTION_OPEN, *analyses]
+    if subject:
+        query += " AND subject=?"
+        values.append(subject)
+    results = []
+    for question in connection.execute(query + " ORDER BY priority DESC, id", values).fetchall():
+        row = connection.execute(
+            "SELECT * FROM findings WHERE question_id=? ORDER BY updated_at DESC, id DESC LIMIT 1",
+            (question["id"],),
+        ).fetchone()
+        if row is None:
+            continue
+        finding = finding_dict(row)
+        try:
+            params = json.loads(question["params_json"] or "{}")
+        except ValueError:
+            params = {}
+        results.append({
+            "question_id": question["id"],
+            "finding_id": finding.get("id"),
+            "subject": question["subject"],
+            "analysis": question["analysis"],
+            "claim": question["claim"],
+            "study": params.get("study"),
+            "comparison": params.get("comparison"),
+            "entity": params.get("entity"),
+            "entities": params.get("entities"),
+            "verdict": finding.get("verdict"),
+            "confidence": finding.get("confidence"),
+            "window_start": finding.get("window_start"),
+            "window_end": finding.get("window_end"),
+            "sample_size": finding.get("sample_size"),
+            "metrics": finding.get("metrics") or {},
+            "open_question": finding.get("open_question"),
+            "status": finding.get("status"),
+            "updated_at": finding.get("updated_at"),
+        })
+    return results
 
 
 def compact_finding(record):

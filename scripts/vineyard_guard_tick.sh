@@ -104,7 +104,8 @@ done_stamp() {
     [ -f "$STATE_DIR/.cron_${task}_${local_date}.done" ]
 }
 
-retry_due() {
+# Keep retry bookkeeping separate from the caller's success marker and interval.
+retry_due() (
     task="$1"
     interval="$2"
     marker="$STATE_DIR/.cron_${task}.attempt"
@@ -115,7 +116,7 @@ retry_due() {
     esac
     now="$(date +%s)"
     [ "$now" -lt "$last" ] || [ "$((now - last))" -ge "$interval" ]
-}
+)
 
 # Duties above happen once a day at a fixed time. run_interval is for work that
 # should simply repeat while the board is otherwise idle: it keeps one marker
@@ -155,6 +156,25 @@ run_interval() {
         release_lock "$lock"
     } >> "$LOG" 2>&1
     return "$rc"
+}
+
+# Whether run_interval would start the task now (success interval and retry
+# back-off both elapsed), without starting it.
+interval_due() {
+    due_task="$1"
+    due_interval="$2"
+    due_marker="$STATE_DIR/.cron_${due_task}.last"
+    due_now="$(date +%s)"
+    if [ -f "$due_marker" ]; then
+        due_last="$(cat "$due_marker" 2>/dev/null || echo 0)"
+        case "$due_last" in
+            ''|*[!0-9]*) due_last=0 ;;
+        esac
+        if [ "$due_now" -ge "$due_last" ] && [ "$((due_now - due_last))" -lt "$due_interval" ]; then
+            return 1
+        fi
+    fi
+    retry_due "$due_task" 300
 }
 
 task_locked() {
@@ -239,14 +259,23 @@ fi
 
 # The scheduled duties occupy about an hour of the day. The rest of it is spent
 # researching evidence the board already holds: one budgeted cycle per 15 minutes,
-# never inside a duty window, and never sending anything itself.
+# never inside a duty window, and never sending anything itself. Every half hour
+# the season history takes one step (a past season from the public archive, or
+# today's refresh of the current one) so the studies can compare periods and
+# sites; once complete, a step only refreshes the current season each day.
 if [ "$daily_task_ran" -eq 0 ]; then
     case "$local_hm" in
         075[0-9]|08[0-4][0-9]|170[0-9]|171[0-4])
             :
             ;;
         *)
-            run_interval research 900 "$SCRIPT" research || tick_status=$?
+            # One idle duty per tick, research first: a history step can wait
+            # on the public archive for minutes and must not delay a cycle.
+            if interval_due research 900; then
+                run_interval research 900 "$SCRIPT" research || tick_status=$?
+            elif ! task_locked research; then
+                run_interval history 1800 "$SCRIPT" history || tick_status=$?
+            fi
             ;;
     esac
 fi

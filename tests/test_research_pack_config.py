@@ -37,17 +37,63 @@ class ResearchPackConfigTest(unittest.TestCase):
         peer = next(q for q in questions if q["analysis"] == "neighbour_reports")
         self.assertEqual(peer["params"]["origin"], [41.37, 1.72])
 
-    def test_season_comparison_requires_current_matched_covered_period(self):
+    def history(self, fields, stations=()):
+        with sqlite3.connect(self.repo / "season_history.db") as connection:
+            connection.execute(
+                "CREATE TABLE history_entities(entity_id TEXT, kind TEXT, label TEXT, station TEXT, "
+                "station_name TEXT, group_key TEXT, latitude REAL, longitude REAL, distance_km REAL, "
+                "updated_at TEXT)"
+            )
+            for entity_id, station in fields:
+                connection.execute(
+                    "INSERT INTO history_entities VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (entity_id, "field", entity_id, station, station, f"{station}|04-01|09-30",
+                     None, None, 0.0, "now"),
+                )
+            for code, label in stations:
+                connection.execute(
+                    "INSERT INTO history_entities VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (f"station:{code}", "comparison_station", label, code, label,
+                     f"{code}|04-01|09-30", None, None, 24.5, "now"),
+                )
+
+    def test_fields_sharing_a_station_are_studied_once_against_periods_and_sites(self):
+        (self.repo / "agent_config.yaml").write_text(json.dumps({"fields": [
+            {"id": "n1", "name": "N1", "station_code": "W4"},
+            {"id": "n2", "name": "N2", "station_code": "W4"},
+        ]}))
+        self.history([("n1", "W4"), ("n2", "W4")], [("D9", "el Vendrell")])
+        questions = [
+            q for q in PACK.declare_questions(self.context)
+            if q["analysis"] in {"period_comparison", "explain_difference", "daily_completeness"}
+        ]
+        self.assertEqual({q["subject"] for q in questions}, {"vineyard:n1"})
+        self.assertFalse([q for q in PACK.declare_questions(self.context)
+                          if q["analysis"] == "baseline_deviation"])
+        comparisons = {q["params"]["comparison"] for q in questions
+                       if q["analysis"] == "explain_difference"}
+        self.assertEqual(comparisons, {"sites", "seasons", "record_vs_archive"})
+        windows = {q["params"].get("window") for q in questions
+                   if q["analysis"] == "period_comparison"}
+        self.assertEqual(windows, {None, "month", "season_to_date:04-01"})
+        self.assertTrue(all(q["params"]["recurring"] for q in questions))
+        record = next(q for q in questions if q["params"].get("comparison") == "record_vs_archive")
+        self.assertEqual(record["params"]["option_causes"], ["incomplete_record"])
+        self.assertEqual(record["params"]["sides"][0]["coverage"]["mode"], "readings")
+        stations = {q["params"]["entity"] for q in questions
+                    if q["analysis"] == "period_comparison" and q["params"].get("entity")}
+        self.assertIn("station:D9", stations)
+        self.assertEqual(record["params"]["entities"], ["n1", "n2"])
+
+    def test_model_tables_are_declared_modelled_and_weather_only_drives(self):
         (self.repo / "agent_config.yaml").write_text(json.dumps({"fields": [{"id": "f"}]}))
-        questions = [q for q in PACK.declare_questions(self.context) if q["analysis"] == "baseline_deviation"]
-        self.assertEqual(len(questions), 2)
-        for question in questions:
-            params = question["params"]
-            self.assertEqual(params["current_period"], "2026")
-            self.assertEqual(params["match_period_start_key"], "start")
-            self.assertTrue(params["require_coverage"])
-            self.assertEqual(params["min_coverage_pct"], 80)
-        self.assertEqual(questions[0]["params"]["coverage_key"], "coverage.precipitation_pct")
+        catalogue = PACK.catalog_sources(self.context)[0]
+        metadata = catalogue["table_metadata"]
+        self.assertEqual(metadata["goidanich_daily"]["provenance"], "modelled")
+        self.assertEqual(metadata["weather_forecast_daily"]["provenance"], "forecast")
+        self.assertEqual(metadata["meteo_raw"]["role"], "driver")
+        self.assertEqual(metadata["farmer_feedback"]["role"], "response")
+        self.assertIn("sync_state", catalogue["exclude_tables"])
 
     def test_absent_application_declares_no_questions(self):
         self.assertEqual(PACK.declare_questions({"params_in": {"repo_path": str(self.repo / "absent")}}), [])

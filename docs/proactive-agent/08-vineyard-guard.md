@@ -144,6 +144,39 @@ The second reports a study, admits its limit, and puts the free option first;
 and if the ambiguity had never crossed the threshold, there would have been no
 message at all.
 
+### Studies the board keeps current
+
+Goidanich's `season_history.py` rebuilds every season, the current one
+included, from observed weather through the same model code. It covers the
+board's own station and one or more public comparison stations
+(`research.comparison_stations` in `agent_config.yaml`), writes to a separate
+`season_history.db`, and takes one station-season per idle step. The pack
+declares standing studies over that dataset:
+
+- disease pressure and weather this month, against the previous month and the
+  same days of the three previous seasons, and season to date;
+- the same comparisons for a nearby public station, with the difference
+  explained by the model's own conditions (hours in the fungus's temperature
+  band, heat days, wet hours, rain days);
+- the board's own risk record against a recomputation from the complete public
+  record, with a check of the hours stored for every day.
+
+Each week the adapter sends a research notebook built from these results. A
+material explained difference is sent when it is found, with its cause:
+
+```text
+Research finding: powdery mildew risk at La Granada (N1-N5) was underestimated
+
+What I found: powdery mildew high-risk days: my record shows 1 of 28; the
+complete record gives 28 of 28.
+
+Cause: my stored weather is incomplete. 27 of 28 days hold only 8 of 24 hours
+(readings from 00 to 07 h), so the model was missing the afternoon hours.
+
+What I am doing: the board now downloads incomplete days again, and the next
+update recomputes the risk from complete days.
+```
+
 ## What Vineyard Guard adds beyond the pack
 
 - field definitions and stable covariates from YAML;

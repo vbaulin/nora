@@ -246,6 +246,24 @@ def call_season_climate(params):
     )
 
 
+def call_season_history(max_units, max_seconds):
+    """One bounded step of the season history dataset (goidanich)."""
+    script = os.path.join(REPO, "season_history.py")
+    if not os.path.exists(script):
+        return {"ok": False, "returncode": 1, "stdout": {}, "stderr": "season_history.py missing"}
+    return run_json(
+        [
+            "python3", script, "--db", os.path.join(REPO, "goidanich.db"),
+            "--history-db", os.path.join(REPO, "season_history.db"),
+            "--max-units", str(int(max_units)), "--max-seconds", str(float(max_seconds)),
+        ],
+        payload=None,
+        env={},
+        timeout=int(max_seconds) + 300,
+        cwd=REPO,
+    )
+
+
 def refresh_forecast_once():
     script = os.path.join(REPO, "forecast_projection.py")
     if not os.path.exists(script):
@@ -664,11 +682,40 @@ def mode_research(args):
     return 1 if failed else 0
 
 
+def mode_history(args):
+    """Build the season history the research studies compare against.
+
+    Past seasons are computed once, one station-season per step; the current
+    season is refreshed daily. Nothing is sent: the next research cycle reads
+    the dataset, and the proactive cycle decides what a person should see.
+    """
+    result = call_season_history(args.history_max_units, args.history_max_seconds)
+    payload = result.get("stdout") or {}
+    computed = payload.get("computed") or []
+    summary = {
+        "computed": [
+            {key: item.get(key) for key in ("station", "season", "status", "coverage_pct", "errors")}
+            for item in computed
+        ],
+        "remaining_units": payload.get("remaining_units"),
+        "complete": payload.get("complete"),
+    }
+    if not result.get("ok"):
+        print("Season history step needs retry.")
+        print(json.dumps(summary, ensure_ascii=False))
+        if result.get("stderr"):
+            print(str(result["stderr"])[-1200:])
+        return 1
+    print("Season history step completed." if computed else "Season history is current.")
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "mode",
-        choices=["supabase", "refresh", "alert", "black-rot", "proactive", "research"],
+        choices=["supabase", "refresh", "alert", "black-rot", "proactive", "research", "history"],
     )
     parser.add_argument("--days", type=int, default=31)
     parser.add_argument("--outbox", default="/tmp/picoclaw_outbox")
@@ -680,6 +727,8 @@ def main():
     parser.add_argument("--journal-dirs", default="/tmp/monitors")
     parser.add_argument("--research-max-questions", type=int, default=3)
     parser.add_argument("--research-max-seconds", type=float, default=20)
+    parser.add_argument("--history-max-units", type=int, default=1)
+    parser.add_argument("--history-max-seconds", type=float, default=600)
     args = parser.parse_args()
     if args.mode == "supabase":
         return mode_supabase(args)
@@ -691,6 +740,8 @@ def main():
         return mode_proactive(args)
     if args.mode == "research":
         return mode_research(args)
+    if args.mode == "history":
+        return mode_history(args)
     return mode_alert(args)
 
 

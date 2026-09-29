@@ -58,6 +58,9 @@ them and you know most of what the board can notice on its own.
 | `lagged_association` | Does one series move before another, by a fixed number of days? |
 | `relationship_forecast` | A confirmed relationship's driver ran high: what would it imply, and when? |
 | `coverage_gaps` | Which questions has the board framed that nothing here can measure? |
+| `period_comparison` | How does this month compare with the previous one and with the same days of earlier seasons? |
+| `explain_difference` | Two sites or seasons differ: is a record incomplete, and which condition accounts for the gap? |
+| `daily_completeness` | Does a record meant to cover every hour of the day actually do so? |
 
 Three of these are what a networked board with a weather history is for.
 `neighbour_reports` reads confirmed reports from other boards with their
@@ -67,6 +70,40 @@ more. `source_disagreement` between a weather forecast and what the station
 later measured answers whether the forecast driving a risk projection can still
 be trusted. `baseline_deviation` asks the question a person actually asks about
 weather: not "is it warm" but "is this season unlike the last several".
+
+## Comparing, then explaining
+
+Most of what a person wants from a season of records is a comparison with its
+cause attached: this month against the last one and against the same days of
+earlier years, this site against a nearby one, and why they differ.
+
+`period_comparison` always compares like with like. A month in progress is set
+against the same calendar days of earlier seasons, never against a whole month,
+and it names a pattern only when the record shows one, such as an indicator
+that has been high on nearly every day for months.
+
+`explain_difference` works through the possible causes in order:
+
+1. **The record.** It counts the hours behind every compared day. If one side
+   holds only part of each day, the difference is probably an artefact of the
+   record. With an independent recomputation, it measures by how much.
+2. **The conditions.** It tests each declared condition by substitution. The
+   second side keeps its own outcome rates and is given the first side's
+   frequency of the condition. The share of the gap this closes is that
+   condition's contribution.
+3. **Nothing tested.** If no condition accounts for most of the gap, the
+   finding says so and keeps the question open.
+
+A worked case from two vineyard boards, 25 km apart. One board showed powdery
+mildew risk on one September day while the other showed it on every day.
+`daily_completeness` found that the first board had stored only the readings
+between 00:00 and 07:30 for 27 of 28 days: the public archive was still
+publishing each day when the board fetched it, and the day was never fetched
+again. Recomputed from the complete record, both sites had high risk on every
+September day. The real difference between the sites was in July, when the
+inland site had six days at 35 °C, heat that stops the fungus in the model.
+The board now finds this kind of result on its own and reports what it found,
+the cause, and what it did.
 
 ## Forming a hypothesis nobody wrote down
 

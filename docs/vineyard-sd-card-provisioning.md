@@ -175,25 +175,94 @@ cd /root/.picoclaw/workspace/goidanich
 python3 -c 'from field_config import load_board_and_fields; c,b,f=load_board_and_fields(); print(b["id"], [x["id"] for x in f])'
 ```
 
-Run one Supabase registration/sync after provisioning so the new board and
-field UUIDs are registered. Do not place the Supabase service-role key on the
-board.
+Connect the board after provisioning, so that it gets its key and its fields
+are registered: see the next section. Do not place the Supabase service-role
+key on the board.
+
+## From The Base System To A Connected Board
+
+`scripts/init_vineyard_board.py` does everything the two repositories can do
+for a board that already has the base system of
+[INSTALL_BOARD.md](../INSTALL_BOARD.md) and answers over ssh. It needs this
+repository and a goidanich checkout on the same computer.
+
+The vineyard gets its place in the shared database first: on the website, or
+from the person who looks after the database. That step gives one **setup
+number**: 24 digits, valid once. Then:
+
+```bash
+python3 scripts/init_vineyard_board.py \
+  --board root@192.168.1.50 \
+  --config /path/to/agent_config.yaml \
+  --setup-number 0000-0000-0000-0000-0000-0000
+```
+
+`--config` takes a configuration written by goidanich's setup wizard.
+`--manifest /tmp/my-board.json` takes a manifest instead and runs the
+provisioner on it. `--goidanich` names the goidanich checkout when it is not
+`../goidanich`. `SSH_OPTIONS` is passed to ssh and scp, as in
+`scripts/sync_vineyard_board.sh`. `--dry-run` looks at the board and stops
+before changing it.
+
+The steps, in order:
+
+1. The configuration is read on this computer. Every field must name a weather
+   station (`station_code`): the board reads no weather for a field without
+   one. The setup wizard fills it in when the form is saved online. For a
+   manifest, find it with `python3 stations.py --nearest LATITUDE LONGITUDE`
+   in goidanich.
+2. The board is looked at. It must have `python3`, PyYAML and
+   `/usr/sbin/crond`. A board that already has a vineyard configuration is left
+   as it is; update such a board with `scripts/sync_vineyard_board.sh`.
+3. The folders are created and the configuration is copied.
+4. The address of the shared database and its public key are written into the
+   board's `.env`, taken from the `.env` of the goidanich checkout. Both are
+   the same for every board. A line the board already has is kept. A secret or
+   service-role key is refused.
+5. `scripts/sync_vineyard_board.sh` copies the code of both repositories and
+   installs the five-minute schedule.
+6. The board reads its configuration with its own code.
+7. With `--setup-number`, the board makes its own key, registers it with the
+   number, takes over the identity the database has for it, and registers its
+   fields. The key is made on the board and stays there. This computer never
+   sees it.
+
+The command prints one JSON report. If a step fails, the report says which one
+and why, and the same command can be run again, also with a corrected
+configuration. Without `--setup-number` the board is ready but not connected:
+run the command again with the number, or type the number into the setup
+wizard on the board.
+
+Not done by this command, because it is in neither repository:
+
+- The base system: the agent's programs under `/opt/picoclaw` and
+  `/root/nano-os-agent`, their libraries and boot scripts. The command reports
+  which programs are missing and goes on. The schedule and the models are
+  Python and do not use them; answering in the chat does.
+- `/root/.picoclaw/telegram.env` with the bot token and the chat. Without it
+  the board sends no messages.
+- `METEOCAT_API_KEY` in the board's `.env`, if there is one. Without it
+  forecasts come from Open-Meteo.
+- Wi-Fi.
 
 ## Secrets
 
 The manifest and inventory contain no Telegram token or Supabase credential.
 The provisioner rejects common secret-key fields if they are embedded in the
 manifest.
-Copy secrets separately:
+The secrets of a board live in two files, both with mode `0600`:
 
 ```text
 /root/.picoclaw/workspace/goidanich/.env
 /root/.picoclaw/telegram.env
 ```
 
-Use mode `0600`. A board may use the common project URL and publishable/anon
-key, while its identity remains unique through `agent_config.yaml`. Never
-commit either secret file.
+Do not copy a `.env` from one board to another. Its `BOARD_KEY` is the board's
+own: the board makes it when it is connected with its setup number, and the
+database accepts each key for one board only. The project address and the
+publishable/anon key in the same file are the same for every board, and
+`scripts/init_vineyard_board.py` writes them. `telegram.env` is written by
+hand. Never commit either file.
 
 ## Grapevine Black-Rot Sensor Consequence
 

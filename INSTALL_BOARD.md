@@ -103,13 +103,26 @@ The following files are written:
 /root/.picoclaw/board_inventory.json
 ```
 
-Secrets are deliberately excluded. Copy the Goidanich `.env` and PicoClaw
-`telegram.env` separately with mode `0600`. Use a Supabase publishable/anon key
-on the board, never a service-role key.
+Secrets are deliberately excluded. Write PicoClaw's `telegram.env` by hand with
+mode `0600`. Use a Supabase publishable/anon key on the board, never a
+service-role key.
+
+Once the board runs and answers over ssh, one command copies the code of this
+repository and of goidanich, writes the two public connection lines, and
+connects the board to the shared database with its setup number. The board
+makes its own key in that step:
+
+```bash
+python3 scripts/init_vineyard_board.py \
+  --board root@192.168.1.50 \
+  --config /path/to/agent_config.yaml \
+  --setup-number 0000-0000-0000-0000-0000-0000
+```
 
 See
 [docs/vineyard-sd-card-provisioning.md](docs/vineyard-sd-card-provisioning.md)
-for SIGPAC ambiguity handling, metadata definitions, and verification.
+for SIGPAC ambiguity handling, metadata definitions, verification, and what
+the command above does step by step.
 
 ## 6. Initialize Hardware
 

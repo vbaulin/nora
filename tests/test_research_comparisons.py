@@ -587,11 +587,44 @@ class StudyLifecycleTest(ComparisonTestCase):
         statuses = dict(connection.execute("SELECT id, status FROM findings").fetchall())
         self.assertEqual(statuses[first["id"]], "superseded")
         self.assertEqual(statuses[second["id"]], "open")
+        self.assertEqual(ENGINE.study_results(connection, "site:a")[0]["finding_id"], second["id"])
         third = ENGINE.run_question(connection, asked, registry, {})
         self.assertEqual(third["id"], first["id"])
         statuses = dict(connection.execute("SELECT id, status FROM findings").fetchall())
         self.assertEqual(statuses[first["id"]], "open")
         self.assertEqual(statuses[second["id"]], "superseded")
+        self.assertEqual(ENGINE.study_results(connection, "site:a")[0]["finding_id"], first["id"])
+        connection.close()
+
+    def test_the_current_answer_is_the_last_one_reached_not_the_last_one_written(self):
+        """An unchanged finding is not rewritten, so its timestamp stays old."""
+        connection = ENGINE.connect(self.root / "state")
+        question = self.study(connection)
+        asked = ENGINE.question_by_id(connection, question["id"])
+        answers = iter([
+            (ENGINE.VERDICT_INSUFFICIENT, "none"), (ENGINE.VERDICT_MATERIAL, "incomplete_record"),
+            (ENGINE.VERDICT_INSUFFICIENT, "none"),
+        ])
+
+        def analysis(ctx):
+            verdict, cause = next(answers)
+            return {"analysis": "explain_difference", "method": "m", "verdict": verdict,
+                    "metrics": {"cause": cause}, "headline": {"cause": cause}}
+
+        registry = {"explain_difference": analysis}
+        quiet = ENGINE.run_question(connection, asked, registry, {})
+        loud = ENGINE.run_question(connection, asked, registry, {})
+        # A person declines the loud one; later the question is quiet again and
+        # that unchanged row keeps its first timestamp.
+        ENGINE.record_decision(connection, loud["id"], "rejected")
+        connection.execute("UPDATE findings SET updated_at='2020-01-01T00:00:00+00:00' WHERE id=?",
+                           (quiet["id"],))
+        connection.commit()
+        again = ENGINE.run_question(connection, asked, registry, {})
+        self.assertEqual(again["id"], quiet["id"])
+        current = ENGINE.study_results(connection, "site:a")[0]
+        self.assertEqual(current["finding_id"], quiet["id"])
+        self.assertEqual(current["verdict"], ENGINE.VERDICT_INSUFFICIENT)
         connection.close()
 
     def test_a_pack_that_declares_nothing_once_gets_its_studies_back(self):

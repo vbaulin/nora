@@ -1791,10 +1791,8 @@ def current_answer(research, finding):
     ).fetchone()
     if question is not None and question["status"] != "open":
         return False
-    latest = research.execute(
-        "SELECT id FROM findings WHERE question_id=? ORDER BY updated_at DESC, id DESC LIMIT 1",
-        (question_id,),
-    ).fetchone()
+    import engine as research_engine
+    latest = research_engine.current_finding_row(research, question_id)
     return latest is None or int(latest["id"]) == int(finding.get("id") or 0)
 
 

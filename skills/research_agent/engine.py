@@ -199,6 +199,12 @@ def connect(state_dir):
     for column in ("subject", "analysis"):
         if column not in existing:
             connection.execute(f"ALTER TABLE decisions ADD COLUMN {column} TEXT")
+    # Which finding is a question's answer as of its last run. A finding that
+    # did not change is not rewritten, so its timestamp cannot say this.
+    if "current_finding_id" not in {
+        row[1] for row in connection.execute("PRAGMA table_info(questions)")
+    }:
+        connection.execute("ALTER TABLE questions ADD COLUMN current_finding_id INTEGER")
     connection.execute(
         "INSERT INTO meta(key, value) VALUES('schema_version', ?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -651,13 +657,49 @@ def supersede_findings(connection, question_id, current_id):
     ).fetchone()
     if stale is None:
         return 0
+    # The timestamp stays: it says when the conclusion was last reached, and a
+    # retired row must not look like the newest one.
     cursor = connection.execute(
-        "UPDATE findings SET status='superseded', updated_at=? "
+        "UPDATE findings SET status='superseded' "
         "WHERE question_id=? AND id!=? AND status='open'",
-        (iso_now(), int(question_id), int(current_id)),
+        (int(question_id), int(current_id)),
     )
     connection.commit()
     return int(cursor.rowcount or 0)
+
+
+def set_current_finding(connection, question_id, finding_id):
+    """Record a question's current answer; writes only when it changes."""
+    row = connection.execute(
+        "SELECT current_finding_id FROM questions WHERE id=?", (int(question_id),),
+    ).fetchone()
+    if row is None or row["current_finding_id"] == int(finding_id):
+        return
+    connection.execute(
+        "UPDATE questions SET current_finding_id=? WHERE id=?",
+        (int(finding_id), int(question_id)),
+    )
+    connection.commit()
+
+
+def current_finding_row(connection, question_id):
+    """The finding that answers a question now.
+
+    The recorded answer when there is one; for questions last run before it was
+    recorded, the most recently updated finding that has not been retired.
+    """
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(questions)")}
+    if "current_finding_id" in columns:
+        row = connection.execute(
+            "SELECT f.* FROM findings f JOIN questions q ON q.current_finding_id=f.id "
+            "WHERE q.id=?", (int(question_id),),
+        ).fetchone()
+        if row is not None:
+            return row
+    return connection.execute(
+        "SELECT * FROM findings WHERE question_id=? AND status!='superseded' "
+        "ORDER BY updated_at DESC, id DESC LIMIT 1", (int(question_id),),
+    ).fetchone()
 
 
 def question_declined(connection, question_id):
@@ -1391,6 +1433,7 @@ def run_question(connection, question, registry, context):
     )
     finding["question_id"] = question["id"]
     record = store_finding(connection, finding)
+    set_current_finding(connection, question["id"], record["id"])
     supersede_findings(connection, question["id"], record["id"])
     # A recurring study (this month against earlier ones) is never finished:
     # its answer is kept current on the question's own interval instead.
@@ -1568,10 +1611,7 @@ def study_results(connection, subject=None, analyses=STUDY_ANALYSES):
         values.append(subject)
     results = []
     for question in connection.execute(query + " ORDER BY priority DESC, id", values).fetchall():
-        row = connection.execute(
-            "SELECT * FROM findings WHERE question_id=? ORDER BY updated_at DESC, id DESC LIMIT 1",
-            (question["id"],),
-        ).fetchone()
+        row = current_finding_row(connection, question["id"])
         if row is None:
             continue
         finding = finding_dict(row)

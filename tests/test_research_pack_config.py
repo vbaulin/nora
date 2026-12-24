@@ -85,6 +85,50 @@ class ResearchPackConfigTest(unittest.TestCase):
         self.assertIn("station:D9", stations)
         self.assertEqual(record["params"]["entities"], ["n1", "n2"])
 
+    def test_differences_are_broken_down_by_month_and_explained_by_replay(self):
+        (self.repo / "agent_config.yaml").write_text(json.dumps({"fields": [
+            {"id": "n1", "name": "N1", "station_code": "W4"},
+        ]}))
+        self.history([("n1", "W4")], [("D9", "el Vendrell")])
+        questions = [q for q in PACK.declare_questions(self.context)
+                     if q["analysis"] == "explain_difference"]
+        powdery = {q["params"]["comparison"]: q["params"] for q in questions
+                   if q["params"]["study"] == "powdery_mildew"}
+        sites = powdery["sites"]
+        self.assertEqual(sites["breakdown"], "month")
+        own, other = sites["sides"]
+        self.assertNotIn("counterfactuals", own)
+        # The station is replayed with this field's conditions, one at a time.
+        self.assertEqual(
+            set(other["counterfactuals"]),
+            {"self", "all", "favourable_hours", "hot_stress", "ascospore"},
+        )
+        replay = other["counterfactuals"]["favourable_hours"]
+        self.assertEqual(replay["table"], "daily_counterfactual_history")
+        self.assertEqual(
+            replay["where_values"],
+            ["sites", "D9|04-01|09-30", "W4|04-01|09-30", "powdery_mildew", "favourable_hours"],
+        )
+        self.assertNotIn("replay", sites["drivers"][0])
+        seasons = powdery["seasons"]
+        self.assertEqual(seasons["breakdown"], "month")
+        this, last = seasons["sides"]
+        self.assertEqual((this["window"], last["window"]), ("season_to_date:04-01",) * 2)
+        self.assertEqual(last["shift_years"], -1)
+        self.assertEqual(last["name"], "n1@previous_year")
+        self.assertEqual(last["counterfactuals"]["self"]["where_values"][:3],
+                         ["seasons", "W4|04-01|09-30", "W4|04-01|09-30"])
+        # A treatment resets the board's index but not the weather-only replay.
+        event = powdery["record_vs_archive"]["known_events"][0]
+        self.assertEqual(event["name"], "treatment")
+        self.assertEqual(event["source"]["where_values"], ["n1", "treatment"])
+        downy = next(q["params"] for q in questions
+                     if q["params"]["study"] == "downy_mildew"
+                     and q["params"]["comparison"] == "sites")
+        self.assertEqual(
+            set(downy["sides"][1]["counterfactuals"]), {"self", "all", "moisture", "temperature"},
+        )
+
     def test_model_tables_are_declared_modelled_and_weather_only_drives(self):
         (self.repo / "agent_config.yaml").write_text(json.dumps({"fields": [{"id": "f"}]}))
         catalogue = PACK.catalog_sources(self.context)[0]

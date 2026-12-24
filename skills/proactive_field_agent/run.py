@@ -50,6 +50,13 @@ FIELD_CONDITION_INTERVAL_HOURS = 6 * 24
 # The research notebook: this month against earlier ones, other sites and the
 # record itself. Weekly, like the field-condition summary it accompanies.
 RESEARCH_STUDY_INTERVAL_HOURS = 6 * 24
+# A notebook is news while its data is. After the season the studies stop
+# moving, and the same notebook must not go out again every week.
+RESEARCH_STUDY_STALE_DAYS = 10
+# A research message nobody answered stops blocking later findings of its kind.
+RESEARCH_REPLY_DAYS = 14
+# Standing studies whose answer changes with every new day of data.
+STANDING_STUDY_ANALYSES = frozenset({"explain_difference", "period_comparison"})
 HISTORY_DB_NAME = "season_history.db"
 ALLOWED_DECISIONS = {"accepted", "rejected", "deferred", "corrected"}
 INVESTIGATION_KIND_PREFIX = "investigation:"
@@ -1768,6 +1775,43 @@ def deliverable_finding(finding):
     return str(finding.get("analysis") or "") not in ADAPTER_COVERED_ANALYSES
 
 
+def current_answer(research, finding):
+    """Is this finding still the answer of a question the board still asks?
+
+    A question re-run later may reach another verdict, and a question may be
+    withdrawn. Either way the old finding is history, not something to send.
+    """
+    question_id = finding.get("question_id")
+    if not question_id:
+        return True
+    question = research.execute(
+        "SELECT status FROM questions WHERE id=?", (question_id,),
+    ).fetchone()
+    if question is not None and question["status"] != "open":
+        return False
+    latest = research.execute(
+        "SELECT id FROM findings WHERE question_id=? ORDER BY updated_at DESC, id DESC LIMIT 1",
+        (question_id,),
+    ).fetchone()
+    return latest is None or int(latest["id"]) == int(finding.get("id") or 0)
+
+
+def stale_study(finding, now=None):
+    """Is this a standing study whose data ended too long ago to ask about?
+
+    "Do you see this in the vineyard?" is a question for the days the finding
+    describes. After the season the studies stop moving; their last answers
+    stay in the notebook and are not put to anyone as a question.
+    """
+    if finding.get("analysis") not in STANDING_STUDY_ANALYSES:
+        return False
+    end = parse_date(finding.get("window_end"))
+    if end is None:
+        return False
+    today = (now or utcnow()).date()
+    return end < today - dt.timedelta(days=RESEARCH_STUDY_STALE_DAYS)
+
+
 def research_findings(params, limit=5, *, field_id=None, include_board_wide=True,
                       excluded_evidence=(), excluded_analyses=(), excluded_kinds=()):
     """Open findings the general engine wants a person to see.
@@ -1819,6 +1863,10 @@ def research_findings(params, limit=5, *, field_id=None, include_board_wide=True
                 except (TypeError, ValueError):
                     continue
                 if not deliverable_finding(item):
+                    continue
+                if not current_answer(connection, item):
+                    continue
+                if stale_study(item):
                     continue
                 # A kind in its cooldown must not take a slot in the batch.
                 if research_kind(item) in blocked_kinds:
@@ -2339,6 +2387,7 @@ def render_research_study(profiles, params):
     distances = comparison_station_distances(repo)
     sections = []
     sources = []
+    data_ends = []
     title = None
     seen_stations = set()
     for profile in profiles:
@@ -2355,6 +2404,8 @@ def render_research_study(profiles, params):
             continue
         title = title or rendered["title"]
         sections.append(rendered["message"])
+        if rendered.get("data_end"):
+            data_ends.append(rendered["data_end"])
         sources.extend(
             {"research_finding_id": item.get("finding_id"), "analysis": item.get("analysis"),
              "study": item.get("study"), "updated_at": item.get("updated_at")}
@@ -2362,7 +2413,10 @@ def render_research_study(profiles, params):
         )
     if not sections:
         return None
-    return {"title": title, "message": "\n\n———\n\n".join(sections), "sources": sources}
+    return {
+        "title": title, "message": "\n\n———\n\n".join(sections), "sources": sources,
+        "data_end": max(data_ends) if data_ends else None,
+    }
 
 
 def write_research_study_artifact(repo_path, rendered):
@@ -2381,12 +2435,30 @@ def write_research_study_artifact(repo_path, rendered):
         pass
 
 
+def published_notebook_data_end(row):
+    """The last data day of an already published notebook, when it recorded one."""
+    try:
+        evidence = json.loads(row["evidence_json"] or "[]")
+    except (TypeError, ValueError):
+        return None
+    for item in evidence if isinstance(evidence, list) else []:
+        if isinstance(item, dict) and isinstance(item.get("notebook"), dict):
+            return parse_date(item["notebook"].get("data_end"))
+    return None
+
+
 def research_study_candidate(connection, profiles, params):
-    """Publish the research notebook at most once per six days."""
+    """Publish the research notebook weekly, while it has something new to say.
+
+    The studies follow the growing season. Once it ends their data stops
+    moving, and a board that kept its weekly rhythm would send the September
+    notebook every week until April. A notebook goes out only if its data is
+    recent and reaches further than the last one published.
+    """
     if not profiles:
         return None
     row = connection.execute(
-        "SELECT created_at FROM proposals WHERE kind='research_study_result' "
+        "SELECT created_at, evidence_json FROM proposals WHERE kind='research_study_result' "
         "ORDER BY created_at DESC LIMIT 1"
     ).fetchone()
     last = parse_datetime(row["created_at"]) if row else None
@@ -2395,6 +2467,13 @@ def research_study_candidate(connection, profiles, params):
         return None
     rendered = render_research_study(profiles, params)
     if not rendered:
+        return None
+    data_end = parse_date(rendered.get("data_end"))
+    stale_days = int(params.get("research_study_stale_days") or RESEARCH_STUDY_STALE_DAYS)
+    if data_end is None or data_end < utcnow().date() - dt.timedelta(days=stale_days):
+        return None
+    published = published_notebook_data_end(row) if row else None
+    if published is not None and data_end <= published:
         return None
     write_research_study_artifact(params.get("repo_path") or DEFAULT_REPO, rendered)
     return {
@@ -2408,7 +2487,7 @@ def research_study_candidate(connection, profiles, params):
             "The board's standing studies compare this month with earlier periods, "
             "nearby public stations and its own record; this is their current answer."
         ),
-        "evidence": rendered["sources"][:40],
+        "evidence": [{"notebook": {"data_end": rendered["data_end"]}}] + rendered["sources"][:40],
         "confidence": 0.8,
         "requires_confirmation": False,
         "cooldown_days": 0,
@@ -2416,13 +2495,24 @@ def research_study_candidate(connection, profiles, params):
 
 
 def research_proposal_evidence(finding, options):
+    metrics = finding.get("metrics") or {}
+    if finding.get("analysis") in STANDING_STUDY_ANALYSES:
+        # A standing study gains a day of data every day. What makes it a new
+        # thing to tell someone is a new conclusion: another cause, or another
+        # month that differs. The growing sample is not.
+        identity = {"conclusion": {
+            "comparison": metrics.get("comparison"), "cause": metrics.get("cause"),
+            "periods": metrics.get("material_periods") or [],
+        }}
+    else:
+        identity = {"sample_size": finding.get("sample_size")}
     return [{
         "research_finding_id": finding.get("id"),
         "subject": finding.get("subject"),
         "analysis": finding.get("analysis"),
         "verdict": finding.get("verdict"),
         "method": finding.get("method"),
-        "sample_size": finding.get("sample_size"),
+        **identity,
         "options": [option.get("id") for option in options],
         "option_costs": sorted({option.get("cost") for option in options if option.get("cost")}),
         "limitations": finding.get("limitations") or [],
@@ -3177,6 +3267,28 @@ def retire_autonomous_research_proposals(connection):
     return retired
 
 
+def close_unanswered_research_proposals(connection, now=None):
+    """Let go of research messages nobody answered.
+
+    A delivered research message waits for a reply, and while it waits no other
+    finding of its kind is sent. Silence is not a refusal: after two weeks the
+    message is closed, without a decision, so the next finding can be heard.
+    The same conclusion is not sent again; a new one may be.
+    """
+    moment = now or utcnow()
+    limit = (moment - dt.timedelta(days=RESEARCH_REPLY_DAYS)).isoformat()
+    cursor = connection.execute(
+        """
+        UPDATE proposals SET status='completed', updated_at=?
+        WHERE kind LIKE 'research:%' AND status='notified'
+          AND notified_at IS NOT NULL AND notified_at<=?
+        """,
+        (moment.isoformat(), limit),
+    )
+    connection.commit()
+    return int(cursor.rowcount or 0)
+
+
 def proposal_alert_diseases(proposal):
     diseases = set()
     for item in proposal.get("evidence") or []:
@@ -3739,6 +3851,7 @@ def mode_observe(connection, params, create=False):
         return {"status": "error", "error": "no configured fields found", "repo_path": repo_path}
     retired_source_reviews = retire_legacy_research_review_proposals(connection)
     retired_autonomous_research = retire_autonomous_research_proposals(connection)
+    close_unanswered_research_proposals(connection)
     changed_profiles = save_profiles(connection, profiles)
     profile_facts(connection, profiles)
     variety_research_queued = (

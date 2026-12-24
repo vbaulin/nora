@@ -114,8 +114,37 @@ class PeriodComparisonTest(ComparisonTestCase):
         self.assertEqual(earlier[2025]["end"], "2025-09-28")
         self.assertIn("persistent_high", {item["kind"] for item in metrics["patterns"]})
         self.assertIn("above_all_earlier", {item["kind"] for item in metrics["patterns"]})
-        # Three earlier seasons and a value above all of them: an anomaly.
+        # Above all three earlier seasons is a fact worth stating, and no more:
+        # against three seasons an ordinary year is an extreme half the time.
+        self.assertNotIn("anomaly", {item["kind"] for item in metrics["patterns"]})
+        self.assertEqual(finding["verdict"], ENGINE.VERDICT_RESOLVED)
+
+    def seasons_of_rain(self, current, earlier):
+        rows = []
+        for season, total in list(earlier.items()) + [(2026, current)]:
+            for day in days(dt.date(season, 9, 1), dt.date(season, 9, 28)):
+                rows.append(("a", day.isoformat(), total / 28.0, 0, 0, 24))
+        self.insert(rows)
+        return COMPARISONS.period_comparison(self.ctx({
+            "source": self.source("a", "risk"), "key": "risk", "measure": "sum",
+        }))
+
+    def test_an_anomaly_needs_enough_seasons_and_a_value_far_outside_them(self):
+        earlier = {2017 + index: 50.0 + 4 * (index % 5) for index in range(9)}
+        finding = self.seasons_of_rain(160.0, earlier)
+        anomaly = finding["metrics"]["anomaly"]
+        self.assertEqual(anomaly["direction"], "above")
+        self.assertEqual(anomaly["seasons"], 9)
+        self.assertGreater(anomaly["z"], 3)
         self.assertEqual(finding["verdict"], ENGINE.VERDICT_MATERIAL)
+
+    def test_just_beyond_nine_seasons_is_not_an_anomaly(self):
+        earlier = {2017 + index: 50.0 + 4 * (index % 5) for index in range(9)}
+        finding = self.seasons_of_rain(70.0, earlier)
+        kinds = {item["kind"] for item in finding["metrics"]["patterns"]}
+        self.assertIn("above_all_earlier", kinds)
+        self.assertNotIn("anomaly", kinds)
+        self.assertEqual(finding["verdict"], ENGINE.VERDICT_RESOLVED)
 
     def test_one_earlier_season_describes_but_does_not_alarm(self):
         rows = []
@@ -291,6 +320,307 @@ class ExplainDifferenceTest(ComparisonTestCase):
         self.assertEqual(sides["coast@previous_year"]["start"], "2025-09-01")
         self.assertEqual(sides["coast@previous_year"]["end"], "2025-09-28")
         self.assertEqual(finding["metrics"]["gap_days"], 28.0)
+
+
+class ReplayAttributionTest(ComparisonTestCase):
+    """A stateful outcome is explained by replaying it, month by month."""
+
+    def setUp(self):
+        super().setUp()
+        with sqlite3.connect(self.path) as connection:
+            connection.execute(
+                "CREATE TABLE replay(base TEXT, driver TEXT, day TEXT, value REAL)"
+            )
+            connection.execute("CREATE TABLE events(field TEXT, kind TEXT, at TEXT)")
+
+    def replay(self, driver):
+        return {
+            "kind": "sqlite", "path": str(self.path), "table": "replay",
+            "columns": ["value"], "time_column": "day",
+            "where": "base = ? AND driver = ?", "where_values": ["inland", driver],
+            "limit": 5000,
+        }
+
+    def build(self, self_matches=True):
+        """Coast is high in June and low in April; inland the reverse.
+
+        The index carries over from one day to the next: a hot day inland costs
+        the following days too, so no same-day table could find the cause.
+        """
+        rows, replays = [], []
+        for day in days(dt.date(2026, 4, 1), dt.date(2026, 6, 30)):
+            coast = 90.0 if day.month == 6 else 10.0
+            inland = 90.0 if day.month == 4 else 10.0
+            if day.month == 5:
+                coast = inland = 90.0 if day.day % 2 else 10.0
+            rows.append(("coast", day.isoformat(), coast, 8 if day.month == 6 else 2, 0, 24))
+            rows.append(("inland", day.isoformat(), inland, 8 if day.month == 4 else 2, 0, 24))
+            own = inland if self_matches or day.day > 3 else 90.0 - inland
+            replays.append(("inland", "self", day.isoformat(), own))
+            # Inland given the coast's favourable hours behaves like the coast;
+            # given the coast's heat days nothing changes.
+            replays.append(("inland", "favourable", day.isoformat(), coast))
+            replays.append(("inland", "hot", day.isoformat(), inland))
+        self.insert(rows)
+        with sqlite3.connect(self.path) as connection:
+            connection.executemany("INSERT INTO replay VALUES(?,?,?,?)", replays)
+
+    def params(self, **extra):
+        def side(name, replay=False):
+            item = {
+                "name": name, "label": name.capitalize(), "window": "season_to_date:04-01",
+                "outcome": self.source(name, "risk"),
+                "drivers": {"favourable": self.source(name, "favourable"),
+                            "hot": self.source(name, "hot")},
+                "coverage": self.source(name, "hours"),
+            }
+            if replay:
+                item["counterfactuals"] = {
+                    name: self.replay(name) for name in ("self", "favourable", "hot")
+                }
+            return item
+        params = {
+            "study": "powdery", "comparison": "sites", "breakdown": "month",
+            "outcome": {"key": "risk", "threshold": 70},
+            "drivers": [
+                {"name": "favourable", "key": "favourable",
+                 "condition": {"op": ">=", "value": 6}, "direction": "raises"},
+                {"name": "hot", "key": "hot",
+                 "condition": {"op": ">=", "value": 1}, "direction": "lowers"},
+            ],
+            "coverage": {"key": "hours", "min": 20, "mode": "column"},
+            "sides": [side("coast"), side("inland", replay=True)],
+            "options": [{"id": "observe_in_vineyard", "cost": "none", "params": {}}],
+            "anchor_day": "2026-06-30",
+        }
+        params.update(extra)
+        return params
+
+    def test_months_that_cancel_over_the_season_are_found_and_explained_by_replay(self):
+        self.build()
+        finding = COMPARISONS.explain_difference(self.ctx(self.params()))
+        metrics = finding["metrics"]
+        # 30 high days on each side: the season total hides everything.
+        self.assertEqual(metrics["gap_days"], 0.0)
+        self.assertEqual(finding["verdict"], ENGINE.VERDICT_MATERIAL)
+        self.assertEqual(metrics["material_periods"], ["2026-04-", "2026-06+"])
+        self.assertTrue(metrics["replay_consistent"])
+        june = next(item for item in metrics["periods"] if item["period"] == "2026-06")
+        self.assertEqual(june["sides"]["coast"]["outcome_days"], 30)
+        self.assertEqual(june["sides"]["inland"]["outcome_days"], 0)
+        top = june["drivers"][0]
+        self.assertEqual((top["name"], top["method"]), ("favourable", "replay"))
+        self.assertEqual(top["counterfactual_days"], 30)
+        self.assertEqual(top["explained_share"], 1.0)
+        self.assertEqual(top["sides"]["coast"]["condition_days"], 30)
+        hot = next(item for item in june["drivers"] if item["name"] == "hot")
+        self.assertEqual(hot["explained_share"], 0.0)
+        self.assertEqual(june["cause"], "conditions")
+        may = next(item for item in metrics["periods"] if item["period"] == "2026-05")
+        self.assertFalse(may["material"])
+        self.assertEqual(finding["headline"]["periods"], ["2026-04-", "2026-06+"])
+
+    def test_a_replay_that_does_not_reproduce_its_own_side_explains_nothing(self):
+        self.build(self_matches=False)
+        finding = COMPARISONS.explain_difference(self.ctx(self.params()))
+        metrics = finding["metrics"]
+        self.assertFalse(metrics["replay_consistent"])
+        june = next(item for item in metrics["periods"] if item["period"] == "2026-06")
+        self.assertEqual(june["cause"], "unexplained")
+        self.assertTrue(all(item["explained_share"] is None for item in june["drivers"]))
+        self.assertEqual(metrics["cause"], "unexplained")
+
+    def test_last_season_is_compared_day_for_day(self):
+        rows = []
+        for season, high in ((2025, 4), (2026, 6)):
+            for day in days(dt.date(season, 4, 1), dt.date(season, 6, 30)):
+                rows.append(("coast", day.isoformat(), 90.0 if day.month == high else 10.0,
+                             0, 0, 24))
+        self.insert(rows)
+        params = self.params(comparison="seasons", drivers=[], sides=[
+            {"name": "coast", "window": "season_to_date:04-01",
+             "outcome": self.source("coast", "risk")},
+            {"name": "coast@previous_year", "window": "season_to_date:04-01",
+             "shift_years": -1, "outcome": self.source("coast", "risk")},
+        ])
+        finding = COMPARISONS.explain_difference(self.ctx(params))
+        sides = finding["metrics"]["sides"]
+        self.assertEqual(sides["coast@previous_year"]["start"], "2025-04-01")
+        self.assertEqual(sides["coast@previous_year"]["end"], "2025-06-30")
+        self.assertEqual(finding["metrics"]["material_periods"], ["2026-04-", "2026-06+"])
+        april = finding["metrics"]["periods"][0]
+        self.assertEqual(april["sides"]["coast@previous_year"]["outcome_days"], 30)
+
+    def test_a_recorded_event_one_side_ignores_is_named_before_any_condition(self):
+        rows = []
+        for day in days(dt.date(2026, 9, 1), dt.date(2026, 9, 28)):
+            rows.append(("board", day.isoformat(), 10.0, 0, 0, 24))
+            rows.append(("archive", day.isoformat(), 90.0, 0, 0, 24))
+        self.insert(rows)
+        with sqlite3.connect(self.path) as connection:
+            connection.executemany("INSERT INTO events VALUES(?,?,?)", [
+                ("f", "treatment", "2026-08-27T08:00:00+00:00"),
+                ("f", "treatment", "2026-09-12T08:00:00+00:00"),
+                ("f", "treatment", "2026-03-01T08:00:00+00:00"),
+            ])
+        params = {
+            "comparison": "record_vs_archive", "outcome": {"key": "risk", "threshold": 70},
+            "coverage": {"key": "hours", "min": 20, "mode": "column"},
+            "option_causes": ["incomplete_record"],
+            "options": [{"id": "observe_in_vineyard"}],
+            "known_events": [{
+                "name": "treatment", "lookback_days": 14,
+                "source": {"kind": "sqlite", "path": str(self.path), "table": "events",
+                           "columns": ["at"], "time_column": "at",
+                           "where": "field = ? AND kind = ?", "where_values": ["f", "treatment"]},
+            }],
+            "sides": [
+                {"name": "board", "window": "current_month", "outcome": self.source("board", "risk"),
+                 "coverage": self.source("board", "hours")},
+                {"name": "archive", "window": "current_month",
+                 "outcome": self.source("archive", "risk"),
+                 "coverage": self.source("archive", "hours")},
+            ],
+        }
+        finding = COMPARISONS.explain_difference(self.ctx(params))
+        self.assertEqual(finding["metrics"]["cause"], "known_events")
+        self.assertEqual(finding["metrics"]["known_events"][0]["count"], 2)
+        # A treated field is not a fault in the record: nothing is asked.
+        self.assertEqual(finding["options"], [])
+
+
+class SameDayGuardTest(unittest.TestCase):
+    """Without a replay, a same-day rate must point the declared way and rest on days."""
+
+    def attribution(self, condition_a, condition_b, direction):
+        window = [dt.date(2026, 7, day) for day in range(1, 31)]
+        days_by_side = {"a": window, "b": window}
+        outcome = {"a": set(window[:25]), "b": set(window[:10])}
+        condition = {"a": set(window[:condition_a]), "b": set(window[:condition_b])}
+        return COMPARISONS.attribute(
+            {"name": "hot", "direction": direction}, ["a", "b"], outcome, condition, days_by_side,
+        )
+
+    def test_a_condition_more_frequent_on_the_side_it_works_against_is_refused(self):
+        item = self.attribution(20, 8, "lowers")
+        self.assertIsNone(item["explained_share"])
+        self.assertEqual(item["rejected"], "direction")
+        self.assertIsNotNone(self.attribution(20, 8, "raises")["explained_share"])
+
+    def test_a_rate_resting_on_a_single_day_is_refused(self):
+        window = [dt.date(2026, 7, day) for day in range(1, 31)]
+        item = COMPARISONS.attribute(
+            {"name": "rain"}, ["a", "b"],
+            {"a": set(window[:25]), "b": set(window[:10])},
+            {"a": set(window[:2]), "b": set(window[:1])},
+            {"a": window, "b": window},
+        )
+        self.assertIsNone(item["explained_share"])
+        self.assertEqual(item["rejected"], "too_few_days")
+
+
+class StudyLifecycleTest(ComparisonTestCase):
+    """Standing studies outlive replies, failed reads and changed answers."""
+
+    def study(self, connection):
+        return ENGINE.open_question(
+            connection, "site:a", "sites differ", "explain_difference",
+            {"recurring": True, "study": "risk", "comparison": "sites"},
+            origin="pack",
+        )
+
+    def finding(self, connection, question, verdict, cause):
+        return ENGINE.store_finding(connection, {
+            "question_id": question["id"], "subject": "site:a",
+            "analysis": "explain_difference", "claim": "sites differ", "method": "m",
+            "sample_size": 56, "verdict": verdict, "metrics": {"cause": cause},
+            "headline": {"cause": cause}, "options": [{"id": "observe"}],
+        })
+
+    def test_a_reply_does_not_end_a_standing_study(self):
+        for decision in ("accepted", "rejected"):
+            connection = ENGINE.connect(self.root / decision)
+            question = self.study(connection)
+            finding = self.finding(connection, question, ENGINE.VERDICT_MATERIAL, "conditions")
+            ENGINE.record_decision(connection, finding["id"], decision)
+            asked = ENGINE.question_by_id(connection, question["id"])
+            self.assertEqual(asked["status"], ENGINE.QUESTION_OPEN, decision)
+            self.assertEqual(len(ENGINE.study_results(connection, "site:a")), 1)
+            # The same conclusion is not open for delivery again.
+            again = self.finding(connection, question, ENGINE.VERDICT_MATERIAL, "conditions")
+            self.assertNotEqual(again["status"], "open")
+            connection.close()
+
+    def test_a_refusal_still_closes_a_one_off_question(self):
+        connection = ENGINE.connect(self.root / "state")
+        question = ENGINE.open_question(connection, "s", "c", "level_shift", {"key": "x"})
+        finding = ENGINE.store_finding(connection, {
+            "question_id": question["id"], "subject": "s", "analysis": "level_shift",
+            "claim": "c", "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
+        })
+        ENGINE.record_decision(connection, finding["id"], "rejected")
+        self.assertEqual(
+            ENGINE.question_by_id(connection, question["id"])["status"], ENGINE.QUESTION_CLOSED,
+        )
+        self.assertFalse(ENGINE.reopen_retired_question(connection, question["id"]))
+        connection.close()
+
+    def test_a_changed_answer_retires_the_old_one_and_a_return_reopens_it(self):
+        connection = ENGINE.connect(self.root / "state")
+        question = self.study(connection)
+        registry = {"explain_difference": None}
+        answers = iter([
+            (ENGINE.VERDICT_MATERIAL, "incomplete_record"),
+            (ENGINE.VERDICT_NOT_MATERIAL, "no_material_difference"),
+            (ENGINE.VERDICT_MATERIAL, "incomplete_record"),
+        ])
+
+        def analysis(ctx):
+            verdict, cause = next(answers)
+            return {"analysis": "explain_difference", "method": "m", "verdict": verdict,
+                    "metrics": {"cause": cause}, "headline": {"cause": cause}}
+
+        registry["explain_difference"] = analysis
+        asked = ENGINE.question_by_id(connection, question["id"])
+        first = ENGINE.run_question(connection, asked, registry, {})
+        second = ENGINE.run_question(connection, asked, registry, {})
+        statuses = dict(connection.execute("SELECT id, status FROM findings").fetchall())
+        self.assertEqual(statuses[first["id"]], "superseded")
+        self.assertEqual(statuses[second["id"]], "open")
+        third = ENGINE.run_question(connection, asked, registry, {})
+        self.assertEqual(third["id"], first["id"])
+        statuses = dict(connection.execute("SELECT id, status FROM findings").fetchall())
+        self.assertEqual(statuses[first["id"]], "open")
+        self.assertEqual(statuses[second["id"]], "superseded")
+        connection.close()
+
+    def test_a_pack_that_declares_nothing_once_gets_its_studies_back(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("research_run_lifecycle", SKILL / "run.py")
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        connection = ENGINE.connect(self.root / "state")
+        item = {"subject": "site:a", "claim": "c", "analysis": "period_comparison",
+                "params": {"recurring": True}, "priority": 40}
+        statuses = []
+        for declared in ([item], [], [item]):
+            pack = {"name": "pack", "questions": lambda context, declared=declared: declared}
+            runner.pack_questions(connection, [pack], {})
+            statuses.append(connection.execute("SELECT status FROM questions").fetchone()[0])
+        self.assertEqual(statuses, ["open", "closed", "open"])
+        connection.close()
+
+
+class ImportOrderTest(unittest.TestCase):
+    def test_either_module_can_be_imported_first(self):
+        import subprocess
+        for order in ("import comparisons, analyses", "import analyses, comparisons"):
+            result = subprocess.run(
+                [sys.executable, "-c",
+                 f"{order}; assert 'explain_difference' in analyses.BUILTIN_ANALYSES"],
+                cwd=SKILL, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class DailyCompletenessTest(ComparisonTestCase):

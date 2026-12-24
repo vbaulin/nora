@@ -78,21 +78,41 @@ cause attached: this month against the last one and against the same days of
 earlier years, this site against a nearby one, and why they differ.
 
 `period_comparison` always compares like with like. A month in progress is set
-against the same calendar days of earlier seasons, never against a whole month,
-and it names a pattern only when the record shows one, such as an indicator
-that has been high on nearly every day for months.
+against the same calendar days of earlier seasons, never against a whole month.
+It names a pattern only when the record shows one, such as an indicator that
+has been high on nearly every day for months. It is careful with the word
+"anomaly". Against three earlier seasons an ordinary year is the highest or
+the lowest of them half of the time, so a value beyond a few seasons is
+reported as exactly that. It becomes an anomaly, and a reason to write to
+someone, only against eight or more seasons and well outside their spread.
 
 `explain_difference` works through the possible causes in order:
 
 1. **The record.** It counts the hours behind every compared day. If one side
    holds only part of each day, the difference is probably an artefact of the
    record. With an independent recomputation, it measures by how much.
-2. **The conditions.** It tests each declared condition by substitution. The
-   second side keeps its own outcome rates and is given the first side's
-   frequency of the condition. The share of the gap this closes is that
-   condition's contribution.
-3. **Nothing tested.** If no condition accounts for most of the gap, the
+2. **Known events.** The pack may name things one side includes and the other
+   does not, such as a treatment the grower reported. Those are stated before
+   any condition is tested.
+3. **The conditions, by replay.** The pack supplies the second side recomputed
+   with one condition taken from the first. The share of the gap that replay
+   closes is that condition's contribution. A replay is trusted only if
+   replaying a side with its own conditions gives back that side's record.
+4. **Nothing tested.** If no condition accounts for most of the gap, the
    finding says so and keeps the question open.
+
+Replay matters because most indices carry over from one day to the next. A
+powdery mildew index that rises twenty points on a favourable day and falls
+ten on an unfavourable one depends on the whole run of days. Counting the
+days on which a condition held and comparing outcome rates on those days gives
+the wrong answer for such an index. The engine keeps that same-day method only
+for outcomes with no replay, and refuses it when the condition is more
+frequent on the side it is supposed to work against, or rests on fewer than
+five days.
+
+With `breakdown: "month"` the comparison is also made month by month.
+Differences of opposite sign cancel in a season total, so a season can look
+the same at two sites that differed in most of its months.
 
 A worked case from two vineyard boards, 25 km apart. One board showed powdery
 mildew risk on one September day while the other showed it on every day.
@@ -100,10 +120,22 @@ mildew risk on one September day while the other showed it on every day.
 between 00:00 and 07:30 for 27 of 28 days: the public archive was still
 publishing each day when the board fetched it, and the day was never fetched
 again. Recomputed from the complete record, both sites had high risk on every
-September day. The real difference between the sites was in July, when the
-inland site had six days at 35 °C, heat that stops the fungus in the model.
-The board now finds this kind of result on its own and reports what it found,
-the cause, and what it did.
+September day.
+
+The season totals were then almost equal, 143 high-risk days against 137, and
+hid three real differences:
+
+| | Apr | May | Jun | Jul | Aug | Sep |
+|---|---|---|---|---|---|---|
+| Coastal site | 4 | 17 | 30 | 31 | 31 | 30 |
+| Inland site | 21 | 17 | 17 | 21 | 31 | 30 |
+
+Replaying the inland site with the coastal site's run of hours at 21–29 °C
+gives the coastal numbers in all three months. Replaying it with the coastal
+site's days at 35 °C moves July from 21 to 23 and nothing else. The inland
+site swings from cool nights to hot afternoons and spends fewer consecutive
+hours in the band the fungus grows in. The same-day method had credited each of
+the two conditions with a quarter of the July gap and left half unexplained.
 
 ## Forming a hypothesis nobody wrote down
 

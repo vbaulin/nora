@@ -1746,37 +1746,308 @@ class ProactiveFieldAgentTest(unittest.TestCase):
         self.assertIn("35 °C", message)
         self.assertIn("80%", message)
 
-    def test_research_notebook_is_published_weekly_with_an_artifact(self):
-        engine, research, params = self.research_database()
-        connection = self.connection()
-        profiles = MODULE.field_profiles(str(self.repo))
+    def notebook_study(self, engine, research, end, value=28):
+        """A standing powdery study whose current month runs to ``end``."""
         question = engine.open_question(
             research, "vineyard:field_1", "powdery this month", "period_comparison",
             {"study": "powdery_mildew", "entity": "field_1", "entities": ["field_1"],
              "recurring": True},
         )
-        engine.store_finding(research, {
+        start = end.replace(day=1)
+        previous_end = start - dt.timedelta(days=1)
+        return engine.store_finding(research, {
             "question_id": question["id"], "subject": "vineyard:field_1",
             "analysis": "period_comparison", "claim": "powdery this month",
-            "method": "monthly windows", "verdict": "resolved_local", "sample_size": 28,
+            "method": "monthly windows", "verdict": "resolved_local", "sample_size": end.day,
             "metrics": {
-                "study": "powdery_mildew", "period": "2026-09",
-                "current": {"start": "2026-09-01", "end": "2026-09-28", "days": 28, "value": 28},
-                "previous": {"start": "2026-08-01", "end": "2026-08-31", "days": 31, "value": 31},
-                "earlier_seasons": [{"season": 2025, "days": 28, "value": 27, "coverage": 1.0}],
-                "patterns": [{"kind": "persistent_high", "months": 3, "since": "2026-07"}],
+                "study": "powdery_mildew", "period": start.strftime("%Y-%m"),
+                "current": {"start": start.isoformat(), "end": end.isoformat(),
+                            "days": end.day, "value": value},
+                "previous": {"start": previous_end.replace(day=1).isoformat(),
+                             "end": previous_end.isoformat(), "days": previous_end.day,
+                             "value": previous_end.day},
+                "earlier_seasons": [{"season": end.year - 1, "days": end.day, "value": 27,
+                                     "coverage": 1.0}],
+                "patterns": [{"kind": "persistent_high", "months": 3,
+                              "since": f"{end.year}-07"}],
             },
         })
-        candidate = MODULE.research_study_candidate(connection, profiles, self.params(**params))
-        self.assertEqual(candidate["kind"], "research_study_result")
-        self.assertFalse(candidate["requires_confirmation"])
-        self.assertIn("Quadern de recerca", candidate["title"])
-        self.assertIn("28 de 28 dies", candidate["message"])
-        self.assertIn("2025: 27", candidate["message"])
-        self.assertIn("des de juliol", candidate["message"])
-        self.assertTrue((self.results / "research_study_latest.md").exists())
-        MODULE.create_proposal(connection, candidate)
-        self.assertIsNone(MODULE.research_study_candidate(connection, profiles, self.params(**params)))
+
+    def test_research_notebook_is_published_weekly_with_an_artifact(self):
+        engine, research, params = self.research_database()
+        connection = self.connection()
+        profiles = MODULE.field_profiles(str(self.repo))
+        now = dt.datetime(2026, 9, 29, 7, tzinfo=dt.timezone.utc)
+        self.notebook_study(engine, research, dt.date(2026, 9, 28))
+        with mock.patch.object(MODULE, "utcnow", return_value=now):
+            candidate = MODULE.research_study_candidate(
+                connection, profiles, self.params(**params),
+            )
+            self.assertEqual(candidate["kind"], "research_study_result")
+            self.assertFalse(candidate["requires_confirmation"])
+            self.assertIn("Quadern de recerca", candidate["title"])
+            self.assertIn("28 de 28 dies", candidate["message"])
+            self.assertIn("2025: 27", candidate["message"])
+            self.assertIn("des de juliol", candidate["message"])
+            self.assertIn("no compta els tractaments", candidate["message"])
+            self.assertEqual(candidate["evidence"][0], {"notebook": {"data_end": "2026-09-28"}})
+            self.assertTrue((self.results / "research_study_latest.md").exists())
+            MODULE.create_proposal(connection, candidate)
+            self.assertIsNone(MODULE.research_study_candidate(
+                connection, profiles, self.params(**params),
+            ))
+
+    def test_the_same_notebook_is_not_sent_again_after_the_season(self):
+        engine, research, params = self.research_database()
+        connection = self.connection()
+        profiles = MODULE.field_profiles(str(self.repo))
+        self.notebook_study(engine, research, dt.date(2026, 9, 30), value=30)
+        sent = []
+        day = dt.datetime(2026, 10, 1, 7, tzinfo=dt.timezone.utc)
+        while day < dt.datetime(2027, 3, 1, tzinfo=dt.timezone.utc):
+            with mock.patch.object(MODULE, "utcnow", return_value=day), \
+                    mock.patch.object(MODULE, "iso_now", return_value=day.isoformat()):
+                candidate = MODULE.research_study_candidate(
+                    connection, profiles, self.params(**params),
+                )
+                if candidate:
+                    proposal = MODULE.create_proposal(connection, candidate)
+                    MODULE.mark_proposal_notified(connection, proposal["id"], completed=True)
+                    sent.append(day.date().isoformat())
+            day += dt.timedelta(days=3)
+        # Once, with the season's last days; never again until data moves on.
+        self.assertEqual(sent, ["2026-10-01"])
+
+    def test_a_notebook_published_before_the_fix_is_not_repeated_in_winter(self):
+        engine, research, params = self.research_database()
+        connection = self.connection()
+        profiles = MODULE.field_profiles(str(self.repo))
+        self.notebook_study(engine, research, dt.date(2026, 9, 30), value=30)
+        # A board that ran the earlier code: weekly copies without a data day.
+        early = dt.datetime(2026, 12, 1, 7, tzinfo=dt.timezone.utc)
+        with mock.patch.object(MODULE, "utcnow", return_value=early), \
+                mock.patch.object(MODULE, "iso_now", return_value=early.isoformat()):
+            MODULE.create_proposal(connection, {
+                "field_id": "field_1", "kind": "research_study_result", "target": "farmer",
+                "priority": 70, "title": "Quadern", "message": "old", "rationale": "old",
+                "evidence": [{"research_finding_id": 1}], "requires_confirmation": False,
+                "cooldown_days": 0,
+            })
+        later = dt.datetime(2026, 12, 24, 7, tzinfo=dt.timezone.utc)
+        with mock.patch.object(MODULE, "utcnow", return_value=later):
+            self.assertIsNone(MODULE.research_study_candidate(
+                connection, profiles, self.params(**params),
+            ))
+
+    def test_an_overturned_finding_is_not_delivered(self):
+        engine, research, params = self.research_database()
+        question = engine.open_question(
+            research, "vineyard:field_1", "record differs", "explain_difference",
+            {"recurring": True, "comparison": "record_vs_archive"},
+        )
+        old = self.difference_finding(engine, research, question_id=question["id"])
+        self.assertEqual(
+            [item["id"] for item in MODULE.research_findings(params, field_id="field_1")],
+            [old["id"]],
+        )
+        # The weather was repaired and the next run finds no difference. Even
+        # if the old row were still marked open, it is no longer the answer.
+        engine.store_finding(research, {
+            "question_id": question["id"], "subject": "vineyard:field_1",
+            "analysis": "explain_difference", "claim": "record differs", "method": "m",
+            "verdict": "not_material", "metrics": {"cause": "no_material_difference"},
+        })
+        self.assertEqual(MODULE.research_findings(params, field_id="field_1"), [])
+        engine.supersede_findings(research, question["id"], old["id"] + 1)
+        self.assertEqual(MODULE.research_findings(params, field_id="field_1"), [])
+
+    def test_a_finding_about_a_season_long_over_is_not_put_as_a_question(self):
+        engine, research, params = self.research_database()
+        self.difference_finding(engine, research, window_end="2026-09-30")
+        autumn = dt.datetime(2026, 10, 5, tzinfo=dt.timezone.utc)
+        winter = dt.datetime(2026, 12, 24, tzinfo=dt.timezone.utc)
+        with mock.patch.object(MODULE, "utcnow", return_value=autumn):
+            self.assertEqual(len(MODULE.research_findings(params, field_id="field_1")), 1)
+        with mock.patch.object(MODULE, "utcnow", return_value=winter):
+            self.assertEqual(MODULE.research_findings(params, field_id="field_1"), [])
+
+    def test_a_standing_finding_is_not_sent_again_for_growing_by_a_day(self):
+        engine, research, params = self.research_database()
+        connection = self.connection()
+        profile = MODULE.field_profiles(str(self.repo))[0]
+        self.difference_finding(engine, research)
+        candidate = MODULE.research_candidates(connection, profile, self.params(**params))[0]
+        proposal = MODULE.create_proposal(connection, candidate)
+        MODULE.mark_proposal_notified(connection, proposal["id"], completed=True)
+        connection.execute("UPDATE proposals SET cooldown_until=NULL")
+        connection.commit()
+        # Another day of the same conclusion.
+        self.difference_finding(engine, research, sample_size=58)
+        self.assertEqual(
+            MODULE.research_candidates(connection, profile, self.params(**params)), [],
+        )
+        # A different conclusion is news.
+        self.difference_finding(engine, research, metrics={"cause": "unexplained"})
+        self.assertEqual(
+            len(MODULE.research_candidates(connection, profile, self.params(**params))), 1,
+        )
+
+    def test_an_unanswered_research_message_stops_blocking_after_two_weeks(self):
+        engine, research, params = self.research_database()
+        connection = self.connection()
+        profile = MODULE.field_profiles(str(self.repo))[0]
+        self.difference_finding(engine, research)
+        sent = dt.datetime(2026, 9, 1, 7, tzinfo=dt.timezone.utc)
+        with mock.patch.object(MODULE, "utcnow", return_value=sent), \
+                mock.patch.object(MODULE, "iso_now", return_value=sent.isoformat()):
+            proposal = MODULE.create_proposal(
+                connection, MODULE.research_candidates(connection, profile, self.params(**params))[0],
+            )
+            MODULE.mark_proposal_notified(connection, proposal["id"])
+        kind = "research:explain_difference:record_vs_archive"
+        self.assertEqual(
+            MODULE.close_unanswered_research_proposals(connection, sent + dt.timedelta(days=13)), 0,
+        )
+        self.assertTrue(MODULE.cooldown_exists(connection, "field_1", kind))
+        self.assertEqual(
+            MODULE.close_unanswered_research_proposals(connection, sent + dt.timedelta(days=15)), 1,
+        )
+        self.assertFalse(MODULE.cooldown_exists(connection, "field_1", kind))
+
+    def test_a_record_that_overestimated_is_not_called_underestimated(self):
+        engine, research, params = self.research_database()
+        connection = self.connection()
+        profile = MODULE.field_profiles(str(self.repo))[0]
+        self.difference_finding(engine, research, metrics={
+            "study": "black_rot",
+            "sides": {
+                "board_record": {"label": "board record", "start": "2026-09-01",
+                                 "end": "2026-09-28", "days": 28, "outcome_days": 20},
+                "public_record": {"label": "complete public record", "start": "2026-09-01",
+                                  "end": "2026-09-28", "days": 28, "outcome_days": 3},
+            },
+            "completeness": {"board_record": {
+                "days": 28, "incomplete_days": 20, "median_hours": 12.0,
+                "clock_hours_on_incomplete_days": [12, 23],
+            }},
+            "known_events": [{"name": "leaf_wetness_confirmation", "count": 2}],
+        })
+        candidate = MODULE.research_candidates(connection, profile, self.params(**params))[0]
+        self.assertIn("sobreestimat", candidate["title"])
+        self.assertIn("lectures de 12 a 23 h", candidate["message"])
+        self.assertIn("una part de cada dia", candidate["message"])
+        self.assertNotIn("tarda", candidate["message"])
+        self.assertIn("2 observacions d'humectació confirmades", candidate["message"])
+
+    def replayed_sites_finding(self, engine, research):
+        def period(month, here, there, drivers=None):
+            item = {"period": f"2026-{month:02d}", "gap_days": float(here - there),
+                    "sides": {"field_1": {"days": 30, "outcome_days": here},
+                              "station:W4": {"days": 30, "outcome_days": there}},
+                    "material": drivers is not None}
+            if drivers is not None:
+                item.update({"drivers": drivers, "cause": "conditions"})
+            return item
+
+        def favourable(replayed, here, there, share=1.0):
+            return {"name": "favourable_hours", "method": "replay",
+                    "counterfactual_days": replayed, "explained_share": share,
+                    "sides": {"field_1": {"condition_days": here},
+                              "station:W4": {"condition_days": there}}}
+
+        heat = {"name": "hot_stress", "method": "replay", "counterfactual_days": 24,
+                "explained_share": 0.3,
+                "sides": {"field_1": {"condition_days": 2}, "station:W4": {"condition_days": 8}}}
+        return self.difference_finding(engine, research, comparison="sites", scope="sites", metrics={
+            "cause": "conditions", "incomplete_sides": [], "completeness": {},
+            "replay_consistent": True,
+            "material_periods": ["2026-04-", "2026-06+", "2026-07+"],
+            "sides": {
+                "field_1": {"label": "Camp Nord (D9)", "start": "2026-04-01",
+                            "end": "2026-07-31", "days": 122, "outcome_days": 82},
+                "station:W4": {"label": "la Granada", "start": "2026-04-01",
+                               "end": "2026-07-31", "days": 122, "outcome_days": 76},
+            },
+            "periods": [
+                period(4, 4, 21, [favourable(3, 11, 19)]),
+                period(5, 17, 17),
+                period(6, 30, 17, [favourable(30, 24, 14)]),
+                period(7, 31, 21, [favourable(31, 29, 23), heat]),
+            ],
+        })
+
+    def test_a_site_difference_is_told_month_by_month_with_its_replayed_cause(self):
+        engine, research, params = self.research_database()
+        connection = self.connection()
+        profile = MODULE.field_profiles(str(self.repo))[0]
+        self.replayed_sites_finding(engine, research)
+        message = MODULE.research_candidates(
+            connection, profile, self.params(**params),
+        )[0]["message"]
+        self.assertIn("per mesos (aquí / la Granada): abril 4/21; maig 17/17; juny 30/17; "
+                      "juliol 31/21. Total: 82 / 76.", message)
+        # Largest gap first; the cause is what the model gives with one
+        # condition swapped, and the day counts a grower can check.
+        self.assertLess(message.index("Abril (4 / 21)"), message.index("Juny (30 / 17)"))
+        self.assertIn("si recalculo l'altra estació amb les hores seguides entre 21 i 29 °C "
+                      "d'aquí, en surten 30 dies en lloc de 17: explica pràcticament tota la "
+                      "diferència (dies amb 6 hores seguides o més entre 21 i 29 °C: 24 aquí i "
+                      "14 allà).", message)
+        self.assertIn("També: els dies de 35 °C o més (30%).", message)
+        self.assertIn("canviant una sola condició", message)
+
+    def test_the_notebook_shows_the_months_behind_a_site_difference(self):
+        engine, research, params = self.research_database()
+        self.notebook_study(engine, research, dt.date(2026, 7, 31), value=31)
+        finding = self.replayed_sites_finding(engine, research)
+        results = [
+            {"analysis": "period_comparison", "study": "powdery_mildew", "entity": "field_1",
+             "entities": ["field_1"], "verdict": "resolved_local",
+             "metrics": engine.study_results(research, "vineyard:field_1")[0]["metrics"]},
+            {"analysis": "explain_difference", "study": "powdery_mildew", "comparison": "sites",
+             "verdict": "material_unresolved", "metrics": finding["metrics"]},
+        ]
+        rendered = MODULE.study_report.render_study("es", "Camp Nord", results)
+        self.assertEqual(rendered["data_end"], "2026-07-31")
+        self.assertIn("Frente a la Granada, desde el 1 de abril: oídio 82 frente a 76 días.",
+                      rendered["message"])
+        self.assertIn("Oídio por meses (aquí / allí): abr 4/21; may 17/17; jun 30/17; jul 31/21.",
+                      rendered["message"])
+        self.assertIn("Abril (4 / 21): si recalculo la otra estación", rendered["message"])
+
+    def test_few_seasons_are_a_range_and_many_an_anomaly(self):
+        def rain(patterns, seasons):
+            return {"analysis": "period_comparison", "study": "rain", "entity": "field_1",
+                    "entities": ["field_1"], "verdict": "resolved_local", "metrics": {
+                        "current": {"start": "2026-09-01", "end": "2026-09-28", "days": 28,
+                                    "value": 13.2},
+                        "earlier_seasons": [
+                            {"season": 2025 - index, "days": 28, "coverage": 1.0,
+                             "value": 60.0 + 5 * index} for index in range(seasons)
+                        ],
+                        "patterns": patterns,
+                    }}
+        engine, research, _ = self.research_database()
+        self.notebook_study(engine, research, dt.date(2026, 9, 28))
+        powdery = {"analysis": "period_comparison", "study": "powdery_mildew",
+                   "entity": "field_1", "entities": ["field_1"], "verdict": "resolved_local",
+                   "metrics": engine.study_results(research, "vineyard:field_1")[0]["metrics"]}
+        few = MODULE.study_report.render_study("en", "Camp Nord", [powdery, rain(
+            [{"kind": "below_all_earlier", "seasons": 3}], 3,
+        )])["message"]
+        self.assertIn("Outside the range of the previous 3 seasons (too few to call it an "
+                      "anomaly): this month is the driest (13 mm; before 60-70 mm).", few)
+        self.assertNotIn("I found an anomaly", few)
+        many = MODULE.study_report.render_study("en", "Camp Nord", [powdery, rain(
+            [{"kind": "below_all_earlier", "seasons": 9},
+             {"kind": "anomaly", "direction": "below", "seasons": 9, "z": -4.1}], 9,
+        )])["message"]
+        self.assertIn("I found an anomaly against the same days of the previous 9 seasons: "
+                      "this month is the driest (13 mm; before 60-100 mm).", many)
+        one = MODULE.study_report.render_study("en", "Camp Nord", [powdery, rain(
+            [{"kind": "below_all_earlier", "seasons": 1}], 1,
+        )])["message"]
+        self.assertNotIn("Outside the range", one)
 
 
 class DeliveryHelperVersionTest(unittest.TestCase):

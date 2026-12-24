@@ -251,9 +251,11 @@ HISTORY_DB_NAME = "season_history.db"
 STUDY_INTERVAL_SECONDS = 20 * 3600
 
 # Disease indices recomputed for every season and site, each with the model
-# inputs a comparison may test as the cause of a difference. Conditions are
-# stated in the model's own terms; the engine decides how much of a gap each
-# one accounts for.
+# inputs a comparison may test as the cause of a difference. Every model here
+# is stateful (an index builds up over days or hours), so a cause is read from
+# a replay: goidanich recomputes one side with one input taken from the other
+# (``replay``), and the engine measures how much of the gap that closes. The
+# daily ``condition`` only supplies the day counts a person can check.
 DISEASE_STUDIES = (
     {
         "study": "powdery_mildew", "key": "powdery_risk", "operational_table":
@@ -262,13 +264,22 @@ DISEASE_STUDIES = (
         "drivers": (
             {"name": "favourable_hours", "table": "daily_model_history",
              "key": "powdery_favourable_hours", "condition": {"op": ">=", "value": 6},
-             "direction": "raises", "unit": "h",
+             "direction": "raises", "unit": "h", "replay": True,
              "label": "days with 6 or more consecutive hours at 21-29 C"},
             {"name": "hot_stress", "table": "daily_model_history",
              "key": "powdery_hot_stress", "condition": {"op": ">=", "value": 1},
-             "direction": "lowers", "label": "days reaching 35 C"},
+             "direction": "lowers", "replay": True, "label": "days reaching 35 C"},
+            {"name": "ascospore", "table": "daily_model_history",
+             "key": "powdery_ascospore_risk", "condition": {"op": ">=", "value": 70},
+             "direction": "raises", "replay": True,
+             "label": "days with an ascospore wetness index of 70 or more"},
             {"name": "max_temperature", "table": "daily_weather_history",
              "key": "temp_max_c", "unit": "C", "label": "daily maximum temperature"},
+        ),
+        "known_events": (
+            {"name": "treatment", "label": "recorded treatments", "table": "farmer_feedback",
+             "time_column": "timestamp", "where": "field_id = ? AND feedback_type = ?",
+             "values": ("treatment",), "lookback_days": 14},
         ),
     },
     {
@@ -276,14 +287,18 @@ DISEASE_STUDIES = (
         "black_rot_daily_predictions", "operational_key": "infection_index",
         "threshold": BLACK_ROT_INFECTION_THRESHOLD, "label": "black rot infection days",
         "drivers": (
-            {"name": "wet_hours", "table": "daily_model_history",
+            {"name": "moisture", "table": "daily_model_history",
              "key": "black_rot_wet_hours", "condition": {"op": ">=", "value": 10},
-             "direction": "raises", "unit": "h", "label": "days with 10 or more wet hours"},
-            {"name": "rain_day", "table": "daily_weather_history", "key": "rain_mm",
-             "condition": {"op": ">=", "value": 2}, "direction": "raises", "unit": "mm",
-             "label": "days with 2 mm of rain or more"},
-            {"name": "mean_temperature", "table": "daily_weather_history",
-             "key": "temp_mean_c", "unit": "C", "label": "mean temperature"},
+             "direction": "raises", "unit": "h", "replay": True,
+             "label": "days with 10 or more wet hours"},
+            {"name": "temperature", "table": "daily_weather_history",
+             "key": "temp_mean_c", "unit": "C", "replay": True, "label": "hourly temperature"},
+        ),
+        "known_events": (
+            {"name": "leaf_wetness_confirmation", "label": "confirmed leaf-wetness observations",
+             "table": "leaf_wetness_observations", "time_column": "observed_at",
+             "where": "field_id = ? AND source = ?", "values": ("farmer_confirmed",),
+             "lookback_days": 3},
         ),
     },
     {
@@ -291,15 +306,13 @@ DISEASE_STUDIES = (
         "rossi_daily_predictions", "operational_key": "rossi_risk",
         "threshold": 70.0, "label": "downy mildew infection days",
         "drivers": (
-            {"name": "rain_day", "table": "daily_weather_history", "key": "rain_mm",
+            {"name": "moisture", "table": "daily_weather_history", "key": "rain_mm",
              "condition": {"op": ">=", "value": 2}, "direction": "raises", "unit": "mm",
-             "label": "days with 2 mm of rain or more"},
-            {"name": "wet_hours", "table": "daily_weather_history", "key": "wet_hours",
-             "condition": {"op": ">=", "value": 10}, "direction": "raises", "unit": "h",
-             "label": "days with 10 or more wet hours"},
-            {"name": "mean_temperature", "table": "daily_weather_history",
-             "key": "temp_mean_c", "unit": "C", "label": "mean temperature"},
+             "replay": True, "label": "days with 2 mm of rain or more"},
+            {"name": "temperature", "table": "daily_weather_history",
+             "key": "temp_mean_c", "unit": "C", "replay": True, "label": "hourly temperature"},
         ),
+        "known_events": (),
     },
 )
 WEATHER_STUDIES = (
@@ -332,6 +345,21 @@ def history_entities(repo):
     except sqlite3.Error:
         return []
     return [dict(row) for row in rows]
+
+
+def replay_source(repo, comparison, base_group, donor_group, study, driver):
+    """The base of a comparison recomputed with one condition of the donor."""
+    return {
+        "kind": "sqlite", "path": str(history_database(repo)),
+        "table": "daily_counterfactual_history", "columns": ["value"], "time_column": "day",
+        "where": (
+            "comparison = ? AND base_group = ? AND donor_group = ? "
+            "AND study = ? AND driver = ?"
+        ),
+        "where_values": [comparison, base_group, donor_group, study, driver],
+        "label": f"{study} replayed with the other side's {driver}", "limit": 2000,
+        "provenance": "modelled",
+    }
 
 
 def history_source(repo, table, key, entity_id=None, station=None, label=None):
@@ -398,7 +426,8 @@ def study_questions(context):
                         "season_start_month": 4,
                     }),
                 })
-            # Site against site, season to date, same models on public weather.
+            # Site against site over the season and month by month (opposite
+            # months cancel in a season total), same models on public weather.
             for station in stations:
                 questions.append({
                     "subject": subject,
@@ -412,18 +441,22 @@ def study_questions(context):
                                     "label": study["label"]},
                         "drivers": [driver_spec(driver) for driver in study["drivers"]],
                         "coverage": {"key": "hours", "min": 20, "mode": "column"},
+                        "breakdown": "month",
                         "sides": [
                             study_side(repo, study, anchor, site, f"season_to_date:{season_start}"),
-                            study_side(repo, study, station, station["label"],
-                                       f"season_to_date:{season_start}"),
+                            study_side(
+                                repo, study, station, station["label"],
+                                f"season_to_date:{season_start}",
+                                replay=("sites", station["group_key"], anchor["group_key"]),
+                            ),
                         ],
                         "options": [{"id": "observe_in_vineyard", "cost": "none", "params": {}}],
                     }),
                 })
-            # This month against the same days last season.
+            # This season against the same span of the last one, month by month.
             questions.append({
                 "subject": subject,
-                "claim": f"{study['label']} this month at {site} differ from last season",
+                "claim": f"{study['label']} this season at {site} differ from last season",
                 "analysis": "explain_difference",
                 "priority": 50,
                 "params": dict(base, **metadata, **{
@@ -433,9 +466,14 @@ def study_questions(context):
                                 "label": study["label"]},
                     "drivers": [driver_spec(driver) for driver in study["drivers"]],
                     "coverage": {"key": "hours", "min": 20, "mode": "column"},
+                    "breakdown": "month",
                     "sides": [
-                        study_side(repo, study, anchor, site, "current_month"),
-                        study_side(repo, study, anchor, site, "same_period_previous_year"),
+                        study_side(repo, study, anchor, site, f"season_to_date:{season_start}"),
+                        study_side(
+                            repo, study, anchor, site, f"season_to_date:{season_start}",
+                            shift_years=-1,
+                            replay=("seasons", anchor["group_key"], anchor["group_key"]),
+                        ),
                     ],
                     "options": [{"id": "observe_in_vineyard", "cost": "none", "params": {}}],
                 }),
@@ -457,6 +495,24 @@ def study_questions(context):
                                 "label": study["label"]},
                     "drivers": [],
                     "coverage": {"min": 20},
+                    # The recomputation is weather alone. What the grower told
+                    # the board (a treatment resets the powdery index) belongs
+                    # to the board's record only and is no fault in it.
+                    "known_events": [
+                        {
+                            "name": event["name"], "label": event["label"],
+                            "lookback_days": event["lookback_days"],
+                            "source": {
+                                "kind": "sqlite", "path": main_db, "table": event["table"],
+                                "columns": [event["time_column"]],
+                                "time_column": event["time_column"],
+                                "where": event["where"],
+                                "where_values": [anchor["entity_id"], *event["values"]],
+                                "label": event["label"], "limit": 400,
+                            },
+                        }
+                        for event in study["known_events"]
+                    ],
                     "sides": [
                         {
                             "name": "board_record", "label": "board record",
@@ -546,8 +602,8 @@ def study_questions(context):
 
 
 def driver_spec(driver):
-    """A driver as the engine sees it; its table is resolved per side."""
-    return {key: value for key, value in driver.items() if key != "table"}
+    """A driver as the engine sees it; its sources are resolved per side."""
+    return {key: value for key, value in driver.items() if key not in {"table", "replay"}}
 
 
 def station_readings(database, station):
@@ -560,16 +616,20 @@ def station_readings(database, station):
     }
 
 
-def study_side(repo, study, entity, label, window):
+def study_side(repo, study, entity, label, window, shift_years=0, replay=None):
+    """One side of a comparison: its outcome, daily conditions and record.
+
+    ``replay`` is ``(comparison, base_group, donor_group)`` for the side that
+    goidanich recomputes with the other side's conditions.
+    """
     drivers = {}
     for driver in study["drivers"]:
         drivers[driver["name"]] = history_source(
             repo, driver["table"], driver["key"],
             entity_id=entity["entity_id"], station=entity["station"],
         )
-    return {
-        "name": entity["entity_id"] if not window.startswith("same_period") else
-        f"{entity['entity_id']}@previous_year",
+    side = {
+        "name": f"{entity['entity_id']}@previous_year" if shift_years else entity["entity_id"],
         "label": label,
         "window": window,
         "outcome": history_source(
@@ -578,6 +638,16 @@ def study_side(repo, study, entity, label, window):
         "drivers": drivers,
         "coverage": history_source(repo, "daily_weather_history", "hours", station=entity["station"]),
     }
+    if shift_years:
+        side["shift_years"] = int(shift_years)
+    if replay:
+        names = ["self", "all"] + [
+            driver["name"] for driver in study["drivers"] if driver.get("replay")
+        ]
+        side["counterfactuals"] = {
+            name: replay_source(repo, *replay, study["study"], name) for name in names
+        }
+    return side
 
 
 def calibration_sources(context):

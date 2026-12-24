@@ -686,8 +686,11 @@ def mode_history(args):
     """Build the season history the research studies compare against.
 
     Past seasons are computed once, one station-season per step; the current
-    season is refreshed daily. Nothing is sent: the next research cycle reads
-    the dataset, and the proactive cycle decides what a person should see.
+    season is refreshed daily while it runs. A step that runs out of time is
+    continued by the next. Once the seasons are in, the step rebuilds the
+    replays the comparisons read their causes from. Nothing is sent: the next
+    research cycle reads the dataset, and the proactive cycle decides what a
+    person should see.
     """
     result = call_season_history(args.history_max_units, args.history_max_seconds)
     payload = result.get("stdout") or {}
@@ -696,6 +699,10 @@ def mode_history(args):
         "computed": [
             {key: item.get(key) for key in ("station", "season", "status", "coverage_pct", "errors")}
             for item in computed
+        ],
+        "replays": [
+            f"{item.get('comparison')}:{item.get('base')}<-{item.get('donor')}"
+            for item in payload.get("counterfactuals") or []
         ],
         "remaining_units": payload.get("remaining_units"),
         "complete": payload.get("complete"),
@@ -706,7 +713,8 @@ def mode_history(args):
         if result.get("stderr"):
             print(str(result["stderr"])[-1200:])
         return 1
-    print("Season history step completed." if computed else "Season history is current.")
+    worked = computed or summary["replays"]
+    print("Season history step completed." if worked else "Season history is current.")
     print(json.dumps(summary, ensure_ascii=False))
     return 0
 

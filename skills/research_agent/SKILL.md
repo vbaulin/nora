@@ -275,16 +275,25 @@ thresholds and the conditions worth testing.
   complete one. `window: "season_to_date:MM-DD"` compares the season so far
   instead. Patterns are named only when the record shows them: high on nearly
   every day for consecutive months, absent all season, or beyond every earlier
-  season. The last is material only with at least three earlier seasons.
+  season. Beyond a few seasons is a described fact. An `anomaly` pattern, and
+  a material verdict, need `min_anomaly_seasons` (8) earlier seasons and a
+  value `anomaly_z` (3) prediction-interval deviations from their mean.
 - `explain_difference` compares how often an outcome occurred on two sides over
-  matched windows. It first checks each side's record: a side with incomplete
-  days (fewer hours than required) makes the gap a likely artefact, quantified
-  against an independent recomputation when one is supplied. Otherwise each
-  declared condition is tested by substitution: the second side keeps its own
-  outcome rates with and without the condition and is given the first side's
-  frequency of it; the share of the gap this closes is the condition's
-  contribution. A gap no condition accounts for is reported as unexplained.
-  `option_causes` limits which causes are offered to a person.
+  matched windows (`shift_years: -1` on a side selects the same span of the
+  previous year). It first checks each side's record: a side with incomplete
+  days makes the gap a likely artefact. `known_events` sources name things one
+  side includes and the other does not; any inside the window are stated next.
+  Then each declared condition is tested. If the second side carries
+  `counterfactuals[<condition>]`, a source of that side recomputed with the
+  first side's condition, the share of the gap the replay closes is the
+  condition's contribution. `counterfactuals["self"]` must reproduce the
+  side's own record or no replay is used. Without a replay the engine falls
+  back to same-day substitution, and refuses it when the condition is more
+  frequent on the side its declared `direction` works against, or when a rate
+  would rest on fewer than five days. With `breakdown: "month"` every month is
+  compared too, material months carry their own causes, and the finding is
+  material even when the months cancel over the whole window. `option_causes`
+  limits which causes are offered to a person.
 - `daily_completeness` counts the distinct clock hours with a reading on each
   day. A day stored while its source was still publishing keeps only its first
   hours, and nothing downstream fails; this is how the board notices.
@@ -292,7 +301,12 @@ thresholds and the conditions worth testing.
 A question whose params carry `recurring: true` stays open after a
 `not_material` or `resolved_local` answer and is re-run on its own
 `min_interval_seconds`. Standing studies are kept current this way, and
-`mode=study` returns their latest answers.
+`mode=study` returns their latest answers. A person's decision is recorded on
+the finding and does not close a recurring question. When a question's answer
+changes, its earlier open findings become `superseded`, so an adapter never
+delivers a conclusion the board has overturned. A pack question closed only
+because one cycle did not declare it is reopened when it is declared again,
+unless a person refused it.
 
 ## Forming a hypothesis nobody wrote down
 

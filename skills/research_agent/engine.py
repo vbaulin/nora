@@ -579,6 +579,17 @@ def store_finding(connection, finding):
     existing = connection.execute(
         "SELECT * FROM findings WHERE fingerprint=?", (fingerprint,)
     ).fetchone()
+    if existing and existing["status"] == "superseded":
+        # The question has come back to a conclusion it had left: this is its
+        # current answer again, not history.
+        connection.execute(
+            "UPDATE findings SET status='open', updated_at=? WHERE fingerprint=?",
+            (now, fingerprint),
+        )
+        connection.commit()
+        existing = connection.execute(
+            "SELECT * FROM findings WHERE fingerprint=?", (fingerprint,)
+        ).fetchone()
     if existing and not finding_changed(existing, finding):
         # Same conclusion, same evidence window, same numbers that mean
         # anything. Leave the row alone.
@@ -624,6 +635,56 @@ def store_finding(connection, finding):
     record["created"] = True
     record["changed"] = True
     return record
+
+
+def supersede_findings(connection, question_id, current_id):
+    """Retire a question's earlier open answers once it has a newer one.
+
+    A finding is keyed by its verdict, so a question whose answer changes
+    leaves the old row behind. Left open, a conclusion the board itself has
+    overturned would still be delivered as current. Writes only when such a
+    row exists.
+    """
+    stale = connection.execute(
+        "SELECT 1 FROM findings WHERE question_id=? AND id!=? AND status='open' LIMIT 1",
+        (int(question_id), int(current_id)),
+    ).fetchone()
+    if stale is None:
+        return 0
+    cursor = connection.execute(
+        "UPDATE findings SET status='superseded', updated_at=? "
+        "WHERE question_id=? AND id!=? AND status='open'",
+        (iso_now(), int(question_id), int(current_id)),
+    )
+    connection.commit()
+    return int(cursor.rowcount or 0)
+
+
+def question_declined(connection, question_id):
+    """Did a person refuse a finding of this question?"""
+    return connection.execute(
+        "SELECT 1 FROM decisions d JOIN findings f ON f.id=d.finding_id "
+        "WHERE f.question_id=? AND d.decision='rejected' LIMIT 1",
+        (int(question_id),),
+    ).fetchone() is not None
+
+
+def reopen_retired_question(connection, question_id):
+    """Reopen a question that was closed only because nobody declared it.
+
+    A pack that cannot read its configuration for one cycle declares nothing,
+    and its standing questions are closed as withdrawn. When the pack declares
+    them again they must come back; a question a person refused must not.
+    """
+    row = connection.execute(
+        "SELECT status FROM questions WHERE id=?", (int(question_id),),
+    ).fetchone()
+    if row is None or row["status"] != QUESTION_CLOSED:
+        return False
+    if question_declined(connection, question_id):
+        return False
+    mark_question(connection, question_id, status=QUESTION_OPEN)
+    return True
 
 
 def list_findings(connection, subject=None, verdict=None, limit=20):
@@ -1032,11 +1093,16 @@ def record_decision(connection, finding_id, decision, option_id=None, note=None,
             connection, finding, drafts_dir, (finding.get("metrics") or {}).get("skill_candidate"),
         )
     if finding.get("question_id") and decision in {"accepted", "rejected"}:
-        connection.execute(
-            "UPDATE questions SET status=?, updated_at=? WHERE id=?",
-            (QUESTION_ANSWERED if decision == "accepted" else QUESTION_CLOSED,
-             now, finding["question_id"]),
-        )
+        asked = question_by_id(connection, finding["question_id"]) or {}
+        # A person answers the finding in front of them. A standing study (this
+        # month against earlier ones) goes on either way: the finding carries
+        # the answer, and the same conclusion is not raised with them again.
+        if not (asked.get("params") or {}).get("recurring"):
+            connection.execute(
+                "UPDATE questions SET status=?, updated_at=? WHERE id=?",
+                (QUESTION_ANSWERED if decision == "accepted" else QUESTION_CLOSED,
+                 now, finding["question_id"]),
+            )
         if decision == "accepted" and option_id in {DEEPER_ANALYSIS_OPTION, FORECAST_OPTION}:
             row = connection.execute(
                 "SELECT * FROM questions WHERE id=?", (finding["question_id"],)
@@ -1325,6 +1391,7 @@ def run_question(connection, question, registry, context):
     )
     finding["question_id"] = question["id"]
     record = store_finding(connection, finding)
+    supersede_findings(connection, question["id"], record["id"])
     # A recurring study (this month against earlier ones) is never finished:
     # its answer is kept current on the question's own interval instead.
     recurring = bool((question.get("params") or {}).get("recurring"))

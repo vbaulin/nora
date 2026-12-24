@@ -154,28 +154,42 @@ board's own station and one or more public comparison stations
 declares standing studies over that dataset:
 
 - disease pressure and weather this month, against the previous month and the
-  same days of the three previous seasons, and season to date;
-- the same comparisons for a nearby public station, with the difference
-  explained by the model's own conditions (hours in the fungus's temperature
-  band, heat days, wet hours, rain days);
+  same days of earlier seasons, and season to date;
+- this site against a nearby public station and this season against the last
+  one, over the season and month by month;
 - the board's own risk record against a recomputation from the complete public
   record, with a check of the hours stored for every day.
 
-Each week the adapter sends a research notebook built from these results. A
-material explained difference is sent when it is found, with its cause:
+For the second group, `season_history.py` also stores replays: the station
+recomputed with this field's run of favourable hours, with its heat days, with
+its wetness, and so on, one condition at a time. The engine reads the cause of
+a difference from those. The recomputation uses weather alone, so the pack
+tells the engine about treatments and leaf-wetness confirmations the grower
+reported; a sprayed field whose index was reset is not reported as a fault.
+
+Each week during the season the adapter sends a research notebook built from
+these results. It goes out only when its data reaches further than the last
+one, so nothing is repeated after the season ends. A material explained
+difference is sent when it is found, with its cause:
 
 ```text
-Research finding: powdery mildew risk at La Granada (N1-N5) was underestimated
+Research finding: powdery mildew, Avgvstvs Forum against la Granada
 
-What I found: powdery mildew high-risk days: my record shows 1 of 28; the
-complete record gives 28 of 28.
+What I found: powdery mildew high-risk days by month (here / la Granada):
+April 4/21; May 17/17; June 30/17; July 31/21; August 31/31; September 30/30.
+Total: 143 / 137.
 
-Cause: my stored weather is incomplete. 27 of 28 days hold only 8 of 24 hours
-(readings from 00 to 07 h), so the model was missing the afternoon hours.
+June (30 / 17): recomputing the other station with the consecutive hours at
+21-29 °C from here gives 30 days instead of 17: that accounts for practically
+all of the difference (days with 6 or more consecutive hours at 21-29 °C: 24
+here and 14 there).
 
-What I am doing: the board now downloads incomplete days again, and the next
-update recomputes the risk from complete days.
+How I know: I run the model again changing one condition at a time.
 ```
+
+A reply, yes or no, is recorded against that finding and the study carries
+on. The same conclusion is not sent again; a new cause or a new month is. A
+message nobody answers stops blocking later findings after two weeks.
 
 ## What Vineyard Guard adds beyond the pack
 

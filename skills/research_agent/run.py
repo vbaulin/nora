@@ -213,6 +213,9 @@ def pack_questions(connection, packs, context):
                     item.get("params"), source=item.get("source", engine.SOURCE_PACK),
                     origin=pack["name"], priority=int(item.get("priority", 50)),
                 )
+                if question.get("status") == engine.QUESTION_CLOSED and \
+                        engine.reopen_retired_question(connection, question["id"]):
+                    question["status"] = engine.QUESTION_OPEN
                 raised.append(question)
                 current_ids.add(int(question["id"]))
             # Packs describe standing model checks. When a pack stops declaring

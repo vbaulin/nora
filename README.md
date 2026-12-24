@@ -114,7 +114,7 @@ time alongside recurring studies.
 | Experiment execution | Ordered measurements, repeated sampling, retries and checks, with images and other outputs recorded together. |
 | Pattern discovery | Candidate questions generated from numeric channels, changes in their values and relationships across time. |
 | Continuing investigation | Local comparisons and eligible wider-window follow-ups performed on schedule. |
-| Comparative studies | Each month compared with the previous one and the same days of earlier seasons, one site with another, and each difference explained: an incomplete record first, then the conditions that account for the gap. |
+| Comparative studies | Each month compared with the previous one and the same days of earlier seasons, one site with another month by month, and each difference explained: an incomplete record first, then the conditions that close the gap when the model is replayed with them. |
 | Experimental memory | Methods, findings, previous decisions and confirmed observations available to subsequent studies. |
 | Reusable skills | Camera, audio, sensor, inference and analysis tools, plus a draft-and-test workflow for extending them. |
 | Human interaction | Current results through chat and the dashboard; application summaries and focused questions through Telegram. |
@@ -268,10 +268,11 @@ fruit development and field conditions, as well as disease monitoring.
 A season history recomputes earlier seasons, and a nearby public weather
 station, through the board's own disease models. The board compares disease
 pressure and weather month by month and season by season, and against the
-nearby site, then explains each difference it finds. A weekly research
-notebook reports the results. A material finding is sent when it is found,
-with its cause. For example, one board found that its own weather record had
-kept only the night hours of each day, so it had underestimated powdery mildew
+nearby site. It reads the cause of a difference by replaying the model with
+one condition swapped at a time. A weekly research notebook reports the
+results during the season. A material finding is sent when it is found, with
+its cause. For example, one board found that its own weather record had kept
+only the night hours of each day, so it had underestimated powdery mildew
 risk.
 
 Nearby boards exchange selected signals and model contributions through the

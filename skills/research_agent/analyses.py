@@ -1943,7 +1943,10 @@ BUILTIN_ANALYSES = {
 # module and build on the helpers above, so they are registered once those exist.
 import comparisons  # noqa: E402
 
-BUILTIN_ANALYSES.update(comparisons.ANALYSES)
+# When ``comparisons`` is the module imported first it is still initialising
+# here, and registers its analyses itself once it has defined them.
+if hasattr(comparisons, "ANALYSES"):
+    BUILTIN_ANALYSES.update(comparisons.ANALYSES)
 
 
 # ---------------------------------------------------------------------------

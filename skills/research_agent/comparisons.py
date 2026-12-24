@@ -14,9 +14,14 @@ what a person asks next, and what a study report is made of:
 
 All three are domain-neutral. A pack supplies the sources, thresholds, labels
 and the conditions worth testing as causes; the engine supplies the method.
-Explanations are statements about the records, not forecasts: a condition
-"accounts for" a gap when substituting one side's frequency of that condition
-into the other side's own outcome rates closes the gap.
+
+Explanations are statements about the records, not forecasts. The trusted way
+to read a cause is a replay: the pack supplies the second side recomputed with
+one condition taken from the first, and the share of the gap that replay closes
+is that condition's contribution. An outcome that builds up over days cannot
+be explained from the days on which a condition held, so the same-day
+substitution is kept only for outcomes with no replay, and only when the
+condition points the way it is declared to and rests on enough days.
 """
 
 import calendar
@@ -32,6 +37,18 @@ MIN_COMPARISON_DAYS = 10
 PERSISTENT_SHARE = 0.9
 INCOMPLETE_SHARE = 0.2
 EXPLAINED_SHARE = 0.5
+# Against three seasons an ordinary year is the highest or the lowest of them
+# half of the time. "Anomaly" needs enough seasons to know the spread, and a
+# value well outside it.
+MIN_ANOMALY_SEASONS = 8
+ANOMALY_Z = 3.0
+# A same-day rate read from fewer days than this is an anecdote.
+MIN_CONDITION_DAYS = 5
+# A month differs materially when the gap is at least this many days and this
+# share of the month.
+MIN_PERIOD_GAP_DAYS = 5
+PERIOD_GAP_SHARE = 0.25
+REPLAY_COVERAGE = 0.9
 OPERATORS = {
     ">=": lambda value, threshold: value >= threshold,
     ">": lambda value, threshold: value > threshold,
@@ -183,7 +200,9 @@ def period_comparison(ctx):
     per day) are compared, counts are reported. A pattern is named only when the
     record shows it: an indicator high on nearly every day for consecutive
     months, an outcome absent all season, or a value beyond every earlier
-    season on record.
+    season on record. Being beyond a few earlier seasons is reported as that
+    fact; it is an anomaly, and material, only against enough seasons and
+    well outside their spread.
     """
     params = ctx.get("params") or {}
     source = params.get("source") or {}
@@ -192,7 +211,7 @@ def period_comparison(ctx):
     threshold = engine.as_float(params.get("threshold"))
     op = str(params.get("op") or ">=")
     minimum_coverage = float(params.get("min_coverage") or 0.8)
-    history_seasons = int(params.get("history_seasons") or 3)
+    history_seasons = int(params.get("history_seasons") or 12)
     label = str(params.get("label") or key or "series")
     values = daily_values(
         ctx, source, key, params.get("time_key"), params.get("daily_statistic") or "max",
@@ -252,7 +271,8 @@ def period_comparison(ctx):
             measure, threshold, op,
         )
         summary["season"] = first.year - years
-        earlier.append(summary)
+        if summary["days"]:
+            earlier.append(summary)
     months = []
     cursor = month_start(shift_years(first, -1))
     while cursor <= first and not season:
@@ -323,15 +343,16 @@ def period_comparison(ctx):
             patterns.append({"kind": "above_all_earlier", "seasons": history["seasons"]})
         elif current_rate < float(history["min"]):
             patterns.append({"kind": "below_all_earlier", "seasons": history["seasons"]})
+    anomaly = seasonal_anomaly(
+        current_rate, [rate(item) for item in comparable_earlier], measure,
+        current["days"], params,
+    )
+    if anomaly:
+        metrics["anomaly"] = anomaly
+        patterns.append(dict(anomaly, kind="anomaly"))
     metrics["patterns"] = patterns
-    minimum_history = int(params.get("min_history_seasons") or 3)
-    unusual = [
-        item for item in patterns
-        if item["kind"] in {"above_all_earlier", "below_all_earlier"}
-        and item.get("seasons", 0) >= minimum_history
-    ]
     material_change = engine.as_float(params.get("material_change"))
-    if unusual and (
+    if anomaly and (
         material_change is None
         or abs(current_rate - float(history.get("mean") or 0.0)) >= material_change
     ):
@@ -344,6 +365,33 @@ def period_comparison(ctx):
         return finding
     finding.update({"verdict": engine.VERDICT_RESOLVED, "confidence": 0.8})
     return finding
+
+
+def seasonal_anomaly(current, history, measure, days, params):
+    """Is the current value far outside what earlier seasons showed?
+
+    Returns ``None`` unless there are enough seasons, the value lies beyond all
+    of them, and its distance from their mean is large against their spread
+    (allowing for the spread itself being an estimate from few seasons).
+    """
+    minimum = int(params.get("min_anomaly_seasons") or MIN_ANOMALY_SEASONS)
+    if current is None or len(history) < max(2, minimum):
+        return None
+    if min(history) <= current <= max(history):
+        return None
+    mean = sum(history) / len(history)
+    variance = sum((value - mean) ** 2 for value in history) / (len(history) - 1)
+    # A record that never varied gives no scale. One day's worth of a count, or
+    # a twentieth of the usual level, is the least that counts as a difference.
+    floor = (1.0 / days) if measure == "days_at_or_above" and days else abs(mean) * 0.05
+    spread = max(math.sqrt(variance), floor, 1e-9)
+    score = (current - mean) / (spread * math.sqrt(1.0 + 1.0 / len(history)))
+    if abs(score) < float(params.get("anomaly_z") or ANOMALY_Z):
+        return None
+    return {
+        "direction": "above" if score > 0 else "below",
+        "seasons": len(history), "z": rounded(score, 2),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -432,12 +480,13 @@ def side_coverage(ctx, side, coverage, first, last, compared=None):
 
 
 def attribute(driver, sides, outcome_days, condition_days, window_days):
-    """How much of the outcome gap one condition accounts for.
+    """Same-day substitution: how much of the gap one condition accounts for.
 
-    Side two keeps its own outcome rates with and without the condition, and
-    is given side one's frequency of the condition. The share of the gap this
-    substitution closes is the condition's contribution. It needs no model of
-    the mechanism, only the two records.
+    Side two keeps its own outcome rates with and without the condition and is
+    given side one's frequency of it. This reads a cause correctly only when
+    the outcome of a day depends on that day's condition. It is refused when
+    the condition is more frequent on the side it is declared to work against,
+    or when a rate would rest on fewer than ``MIN_CONDITION_DAYS`` days.
     """
     first, second = sides
     n1 = len(window_days[first])
@@ -445,10 +494,12 @@ def attribute(driver, sides, outcome_days, condition_days, window_days):
     met1 = sum(1 for day in window_days[first] if day in condition_days[first])
     met2 = sum(1 for day in window_days[second] if day in condition_days[second])
     rows = {}
+    strata = {}
     for side in sides:
         days = window_days[side]
         met = [day for day in days if day in condition_days[side]]
         unmet = [day for day in days if day not in condition_days[side]]
+        strata[side] = (met, unmet)
         rows[side] = {
             "condition_days": len(met),
             "outcome_when_met": rounded(
@@ -458,36 +509,51 @@ def attribute(driver, sides, outcome_days, condition_days, window_days):
                 sum(1 for day in unmet if day in outcome_days[side]) / len(unmet), 3,
             ) if unmet else None,
         }
-    pooled_met = [(side, day) for side in sides for day in window_days[side]
-                  if day in condition_days[side]]
-    pooled_unmet = [(side, day) for side in sides for day in window_days[side]
-                    if day not in condition_days[side]]
-    pooled_met_rate = (
-        sum(1 for side, day in pooled_met if day in outcome_days[side]) / len(pooled_met)
-        if pooled_met else 0.0
-    )
-    pooled_unmet_rate = (
-        sum(1 for side, day in pooled_unmet if day in outcome_days[side]) / len(pooled_unmet)
-        if pooled_unmet else 0.0
-    )
+    pooled_met = [(side, day) for side in sides for day in strata[side][0]]
+    pooled_unmet = [(side, day) for side in sides for day in strata[side][1]]
+
+    def pooled_rate(pairs):
+        return sum(1 for side, day in pairs if day in outcome_days[side]) / len(pairs)
+
     outcomes_total = sum(len([d for d in window_days[s] if d in outcome_days[s]]) for s in sides)
     with_condition = sum(
         1 for side in sides for day in window_days[side]
         if day in outcome_days[side] and day in condition_days[side]
     )
-    r1 = rows[second]["outcome_when_met"]
-    r0 = rows[second]["outcome_when_not_met"]
-    r1 = pooled_met_rate if r1 is None else r1
-    r0 = pooled_unmet_rate if r0 is None else r0
     observed1 = sum(1 for day in window_days[first] if day in outcome_days[first])
     observed2 = sum(1 for day in window_days[second] if day in outcome_days[second])
     gap = observed1 / n1 - observed2 / n2 if n1 and n2 else 0.0
-    substituted = met1 / n1 if n1 else 0.0
-    expected2 = r1 * substituted + r0 * (1.0 - substituted)
-    explained = (expected2 - observed2 / n2) / gap if gap and n2 else None
+    rejected = None
+    rates = []
+    for own, pooled in ((strata[second][0], pooled_met), (strata[second][1], pooled_unmet)):
+        if len(own) >= MIN_CONDITION_DAYS:
+            rates.append(sum(1 for day in own if day in outcome_days[second]) / len(own))
+        elif len(pooled) >= MIN_CONDITION_DAYS:
+            rates.append(pooled_rate(pooled))
+        elif not pooled:
+            # The condition never held (or always held) on either side: that
+            # stratum carries no weight in the substitution below.
+            rates.append(0.0)
+        else:
+            rejected = "too_few_days"
+            rates.append(0.0)
+    difference = (met1 / n1 - met2 / n2) if n1 and n2 else 0.0
+    declared = str(driver.get("direction") or "")
+    if rejected is None and gap and difference and (
+        (declared == "raises" and difference * gap < 0)
+        or (declared == "lowers" and difference * gap > 0)
+    ):
+        # More frequent on the side it is supposed to work against.
+        rejected = "direction"
+    explained = None
+    if rejected is None and gap and n1 and n2:
+        substituted = met1 / n1
+        expected2 = rates[0] * substituted + rates[1] * (1.0 - substituted)
+        explained = rounded(max(-1.0, min(2.0, (expected2 - observed2 / n2) / gap)), 3)
     return {
         "name": driver.get("name"),
         "label": driver.get("label") or driver.get("name"),
+        "method": "same_day",
         "condition": driver.get("condition"),
         "direction": driver.get("direction"),
         "unit": driver.get("unit"),
@@ -499,19 +565,129 @@ def attribute(driver, sides, outcome_days, condition_days, window_days):
         # Share of all outcome days on which the condition held. Near one
         # means the outcome practically never occurred without it.
         "necessity": rounded(with_condition / outcomes_total, 3) if outcomes_total else None,
-        "explained_share": rounded(max(-1.0, min(2.0, explained)), 3) if explained is not None else None,
+        "explained_share": explained,
+        **({"rejected": rejected} if rejected else {}),
     }
+
+
+def month_periods(first, last):
+    periods = []
+    cursor = first
+    while cursor <= last:
+        end = min(month_end(cursor), last)
+        periods.append((cursor, end))
+        cursor = end + dt.timedelta(days=1)
+    return periods
+
+
+def load_driver_evidence(ctx, drivers, names, sides_spec):
+    """Read once everything the attribution of each condition needs."""
+    replays = sides_spec[1].get("counterfactuals") or {}
+    evidence = []
+    for driver in drivers:
+        name = driver.get("name")
+        values = {}
+        for side_name, side in zip(names, sides_spec):
+            source = (side.get("drivers") or {}).get(name)
+            values[side_name] = daily_values(
+                ctx, source, driver.get("key"), driver.get("time_key"),
+                driver.get("daily_statistic") or "max",
+            ) if source else {}
+        replay = None
+        if replays.get(name):
+            replay = daily_values(
+                ctx, replays[name], driver.get("replay_key") or "value", None, "max",
+            )
+        evidence.append({"driver": driver, "values": values, "replay": replay})
+    return evidence
+
+
+def attribute_days(evidence, names, days, outcome_days, threshold, op, replay_ok):
+    """Contribution of every condition to the gap over one set of days."""
+    first, second = names
+    n1, n2 = len(days[first]), len(days[second])
+    observed = {
+        name: sum(1 for day in days[name] if day in outcome_days[name]) for name in names
+    }
+    gap = observed[first] / n1 - observed[second] / n2 if n1 and n2 else 0.0
+    items = []
+    for item in evidence:
+        driver = item["driver"]
+        condition = driver.get("condition") or {}
+        means = {}
+        condition_days = {}
+        for name in names:
+            values = item["values"].get(name) or {}
+            present = [values[day] for day in days[name] if day in values]
+            means[name] = rounded(sum(present) / len(present), 2) if present else None
+            if condition:
+                condition_days[name] = {
+                    day for day in days[name]
+                    if hit(values.get(day), condition.get("value"), condition.get("op") or ">=")
+                }
+        entry = {
+            "name": driver.get("name"), "label": driver.get("label") or driver.get("name"),
+            "unit": driver.get("unit"), "direction": driver.get("direction"),
+        }
+        if item["replay"] is not None:
+            series = item["replay"]
+            covered = [day for day in days[second] if day in series]
+            entry["method"] = "replay"
+            if condition:
+                entry["sides"] = {
+                    name: {"condition_days": len(condition_days[name])} for name in names
+                }
+            if not replay_ok or not covered or len(covered) < REPLAY_COVERAGE * n2:
+                entry.update({"explained_share": None, "rejected": "replay_unavailable"})
+            else:
+                replayed = sum(1 for day in covered if hit(series[day], threshold, op))
+                own = sum(1 for day in covered if day in outcome_days[second])
+                entry["counterfactual_days"] = replayed
+                entry["explained_share"] = rounded(max(-1.0, min(2.0, (
+                    (replayed - own) / len(covered)) / gap)), 3) if gap else None
+        elif condition:
+            entry.update(attribute(driver, names, outcome_days, condition_days, days))
+        entry["means"] = means
+        items.append(entry)
+    items.sort(key=lambda entry: -(
+        entry["explained_share"] if entry.get("explained_share") is not None else -9
+    ))
+    return items, observed, gap
+
+
+def explained_cause(items):
+    if items and (items[0].get("explained_share") or 0) >= EXPLAINED_SHARE:
+        return "conditions"
+    return "unexplained"
+
+
+def known_event_days(ctx, spec, first, last):
+    """Days, in or shortly before a window, of events known to change one side."""
+    source = spec.get("source") or {}
+    records = analyses.load_records(source, ctx.get("limits"))
+    time_key = spec.get("time_key") or source.get("time_column")
+    start = first - dt.timedelta(days=int(spec.get("lookback_days") or 0))
+    days = set()
+    for record in records:
+        moment = analyses.record_moment(record, time_key)
+        if moment is not None and start <= moment.date() <= last:
+            days.add(moment.date())
+    return sorted(days)
 
 
 def explain_difference(ctx):
     """Two sides differ in how often an outcome occurred. Why?
 
-    Three explanations are examined, in order. A side whose underlying record
-    is incomplete can differ for no reason in the world: the gap is reported as
-    an artefact, quantified against an independent recomputation when the pack
-    supplies one. Otherwise each declared condition is tested for how much of
-    the gap it accounts for. A gap no condition accounts for is reported as
-    unexplained rather than guessed at.
+    Explanations are examined in order. A side whose underlying record is
+    incomplete can differ for no reason in the world: the gap is reported as an
+    artefact. Events one side is known to include and the other not (declared
+    by the pack) come next. Otherwise each declared condition is tested for how
+    much of the gap it accounts for, by replay where the pack supplies one. A
+    gap nothing accounts for is reported as unexplained rather than guessed at.
+
+    With ``breakdown: "month"`` the window is also examined month by month, so
+    opposite differences that cancel over a season are still found, and each
+    material month carries its own causes.
     """
     params = ctx.get("params") or {}
     outcome = params.get("outcome") or {}
@@ -523,13 +699,13 @@ def explain_difference(ctx):
     finding = analyses.base_finding(
         ctx, "explain_difference",
         ctx.get("claim") or f"{label} differs between two records",
-        "Outcome days compared over matched windows; record completeness checked; "
-        "each declared condition tested by substituting one side's frequency of the "
-        "condition into the other side's outcome rates.",
+        "Outcome days compared over matched windows and by month; record completeness "
+        "checked; each declared condition tested by replaying the second side with the "
+        "first side's condition, or by same-day substitution where no replay exists.",
         0, (sides_spec[0].get("outcome") if sides_spec else {}) or {},
         [
-            "Contributions are computed from the two records over one window; a "
-            "condition that accounts for a gap is a candidate cause, not a controlled test.",
+            "A replay swaps one condition at a time; conditions that only act together "
+            "can each account for the whole gap, or for none of it.",
         ],
     )
     if len(sides_spec) != 2:
@@ -556,8 +732,13 @@ def explain_difference(ctx):
     window_days = {}
     outcome_days = {}
     summaries = {}
+    shifts = {}
     for name, side in zip(names, sides_spec):
         first, last = resolve_side_window(side.get("window"), anchor, minimum_days)
+        # The same span of another year: last season day for day.
+        shifts[name] = int(side.get("shift_years") or 0)
+        if shifts[name]:
+            first, last = shift_years(first, shifts[name]), shift_years(last, shifts[name])
         windows[name] = (first, last)
         days = [day for day in days_between(first, last) if day in series[name]]
         window_days[name] = days
@@ -628,7 +809,48 @@ def explain_difference(ctx):
         metrics["completeness"] = completeness
     if references:
         metrics["references"] = references
-    if abs(gap_days) < minimum_gap:
+    # Month by month: differences of opposite sign cancel over a season.
+    periods = []
+    if str(params.get("breakdown") or "") == "month":
+        delta = shifts[second_name] - shifts[first_name]
+        minimum_period_gap = float(params.get("min_period_difference_days") or MIN_PERIOD_GAP_DAYS)
+        for start, end in month_periods(*windows[first_name]):
+            other_start, other_end = shift_years(start, delta), shift_years(end, delta)
+            days = {
+                first_name: [d for d in window_days[first_name] if start <= d <= end],
+                second_name: [
+                    d for d in window_days[second_name] if other_start <= d <= other_end
+                ],
+            }
+            counts = {
+                name: sum(1 for day in days[name] if day in outcome_days[name]) for name in names
+            }
+            size1, size2 = len(days[first_name]), len(days[second_name])
+            period_gap = (
+                (counts[first_name] / size1 - counts[second_name] / size2) * size1
+                if size1 and size2 else 0.0
+            )
+            periods.append({
+                "period": start.strftime("%Y-%m"),
+                "start": start.isoformat(), "end": end.isoformat(),
+                "sides": {
+                    name: {"days": len(days[name]), "outcome_days": counts[name]}
+                    for name in names
+                },
+                "gap_days": rounded(period_gap, 1),
+                "material": bool(
+                    min(size1, size2) >= MIN_PERIOD_DAYS
+                    and abs(period_gap) >= max(minimum_period_gap, PERIOD_GAP_SHARE * size1)
+                ),
+                "_days": days,
+            })
+    material_periods = [period for period in periods if period["material"]]
+    overall_material = abs(gap_days) >= minimum_gap
+    if not overall_material and not material_periods:
+        for period in periods:
+            period.pop("_days", None)
+        if periods:
+            metrics["periods"] = periods
         metrics["cause"] = "no_material_difference"
         finding.update({"verdict": engine.VERDICT_NOT_MATERIAL, "confidence": 0.75})
         return finding
@@ -636,40 +858,65 @@ def explain_difference(ctx):
         name for name, check in completeness.items()
         if float(check.get("incomplete_share") or 0.0) >= INCOMPLETE_SHARE
     ]
+    # A replay is trusted only if replaying a side with its own conditions
+    # gives back that side's record.
+    replays = sides_spec[1].get("counterfactuals") or {}
+    replay_ok = True
+    if replays.get("self"):
+        own = daily_values(ctx, replays["self"], "value", None, "max")
+        covered = [day for day in window_days[second_name] if day in own]
+        replay_ok = bool(covered) and len(covered) >= REPLAY_COVERAGE * len(
+            window_days[second_name]
+        ) and all(
+            hit(own[day], threshold, op) == (day in outcome_days[second_name])
+            for day in covered
+        )
+        metrics["replay_consistent"] = replay_ok
+    evidence = load_driver_evidence(ctx, drivers, names, sides_spec)
     attributions = []
-    for driver in drivers:
-        condition = driver.get("condition") or {}
-        condition_days = {}
-        means = {}
-        for name, side in zip(names, sides_spec):
-            source = (side.get("drivers") or {}).get(driver.get("name"))
-            values = daily_values(
-                ctx, source, driver.get("key"), driver.get("time_key"),
-                driver.get("daily_statistic") or "max",
-            )
-            if condition:
-                condition_days[name] = {
-                    day for day in window_days[name]
-                    if hit(values.get(day), condition.get("value"), condition.get("op") or ">=")
-                }
-            present = [values[day] for day in window_days[name] if day in values]
-            means[name] = rounded(sum(present) / len(present), 2) if present else None
-        if condition:
-            item = attribute(driver, names, outcome_days, condition_days, window_days)
-        else:
-            item = {"name": driver.get("name"), "label": driver.get("label") or driver.get("name"),
-                    "unit": driver.get("unit"), "direction": driver.get("direction")}
-        item["means"] = means
-        attributions.append(item)
-    attributions.sort(key=lambda item: -(item.get("explained_share") or -9))
-    metrics["drivers"] = attributions
+    if overall_material:
+        attributions, _, _ = attribute_days(
+            evidence, names, window_days, outcome_days, threshold, op, replay_ok,
+        )
+        metrics["drivers"] = attributions
+    for period in periods:
+        days = period.pop("_days")
+        if not period["material"]:
+            continue
+        items, _, _ = attribute_days(
+            evidence, names, days, outcome_days, threshold, op, replay_ok,
+        )
+        period["drivers"] = items[:3]
+        period["cause"] = explained_cause(items)
+    if periods:
+        metrics["periods"] = periods
+        metrics["material_periods"] = [
+            f"{period['period']}{'+' if period['gap_days'] > 0 else '-'}"
+            for period in material_periods
+        ]
+    known = []
+    for spec in params.get("known_events") or []:
+        days = known_event_days(ctx, spec, *windows[first_name])
+        if days:
+            known.append({
+                "name": spec.get("name"), "label": spec.get("label") or spec.get("name"),
+                "count": len(days), "first_day": days[0].isoformat(),
+                "last_day": days[-1].isoformat(),
+            })
+    if known:
+        metrics["known_events"] = known
     if incomplete:
         metrics["cause"] = "incomplete_record"
         metrics["incomplete_sides"] = incomplete
-    elif attributions and (attributions[0].get("explained_share") or 0) >= EXPLAINED_SHARE:
-        metrics["cause"] = "conditions"
+    elif known:
+        metrics["cause"] = "known_events"
+    elif overall_material:
+        metrics["cause"] = explained_cause(attributions)
     else:
-        metrics["cause"] = "unexplained"
+        metrics["cause"] = (
+            "conditions" if any(period.get("cause") == "conditions" for period in material_periods)
+            else "unexplained"
+        )
     # A pack may offer a person choices only for some causes: a board that finds
     # its own record incomplete should say so; a small disagreement between two
     # complete computations is its own business.
@@ -679,7 +926,10 @@ def explain_difference(ctx):
         "verdict": engine.VERDICT_MATERIAL,
         "confidence": 0.8 if metrics["cause"] != "unexplained" else 0.5,
         # The explanation changes the message; the numbers inside it do not.
-        "headline": {"cause": metrics["cause"], "sides": names},
+        "headline": {
+            "cause": metrics["cause"], "sides": names,
+            "periods": metrics.get("material_periods") or [],
+        },
         "open_question": params.get("open_question")
         or f"whether the difference in {label} is visible in the field",
         "options": (params.get("options") or []) if offer else [],
@@ -777,3 +1027,5 @@ ANALYSES = {
     "explain_difference": explain_difference,
     "daily_completeness": daily_completeness,
 }
+
+analyses.BUILTIN_ANALYSES.update(ANALYSES)

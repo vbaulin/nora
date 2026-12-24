@@ -223,6 +223,37 @@ class VineyardGuardCronTest(unittest.TestCase):
         self.assertEqual(len(payload["media"]), 1)
         self.assertTrue(payload["include_daily_summary"])
 
+    def test_no_disease_summary_is_sent_outside_the_growing_season(self):
+        season = {"ok": True, "stdout": {
+            "status": "success", "active": False, "known": True,
+            "start": "2026-04-01", "end": "2026-09-30",
+        }}
+        args = types.SimpleNamespace(days=31, outbox="/tmp/test-outbox")
+        for mode in (MODULE.mode_alert, MODULE.mode_black_rot):
+            output = io.StringIO()
+            with mock.patch.object(MODULE, "call_proactive", return_value=season) as asked, \
+                    mock.patch.object(MODULE, "call_daily") as daily, \
+                    mock.patch.object(MODULE, "call_black_rot") as black, \
+                    mock.patch.object(MODULE, "call_farmer_notify") as notify, redirect_stdout(output):
+                status = mode(args)
+            self.assertEqual(status, 0)
+            self.assertEqual(asked.call_args.args[0]["mode"], "season")
+            self.assertEqual(asked.call_args.args[0]["lead_days"], MODULE.SEASON_FORECAST_LEAD_DAYS)
+            daily.assert_not_called()
+            black.assert_not_called()
+            notify.assert_not_called()
+            self.assertIn("Outside the growing season (2026-04-01 to 2026-09-30)", output.getvalue())
+
+    def test_a_season_check_that_fails_does_not_silence_warnings(self):
+        for answer in (
+            {"ok": False, "stdout": {}, "stderr": "cannot execute"},
+            {"ok": True, "stdout": {"status": "error", "error": "no configured fields found"}},
+            {"ok": True, "stdout": {"raw_stdout": "not json"}},
+        ):
+            with mock.patch.object(MODULE, "call_proactive", return_value=answer):
+                self.assertTrue(MODULE.board_season(7)["active"])
+                self.assertFalse(MODULE.out_of_season("disease summary"))
+
     def test_daily_alert_evaluates_three_diseases_and_packages_once(self):
         def daily(params):
             disease = params["disease"]

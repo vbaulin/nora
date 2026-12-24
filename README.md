@@ -257,7 +257,9 @@ Vineyard Guard applies nora to an entire growing season. Each field has an
 identity, weather history, disease reports, plots and a record of operations.
 Scheduled updates support a daily Telegram briefing, with disease-specific
 plots selected by the alert policy. Grower replies add dated observations and
-confirmed treatment records.
+confirmed treatment records. Outside the growing season the briefing, the
+disease alerts and the questions about the models stop; weather, models,
+studies and synchronization continue.
 
 The seasonal climate skill brings a longer view: rainfall received, daytime
 maxima, night-time minima, day-night temperature range, humidity and solar

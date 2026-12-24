@@ -1517,6 +1517,106 @@ class ProactiveFieldAgentTest(unittest.TestCase):
         )
         self.assertIsNone(repeated)
 
+    SEASON_GATE = (
+        "import datetime as dt\n"
+        "def active_season_window(day, task=None, field=None):\n"
+        "    metadata = (field or {}).get('metadata') or {}\n"
+        "    start = metadata.get('leaf_10cm_mm_dd') or '04-01'\n"
+        "    end = metadata.get('season_end_mm_dd') or '09-30'\n"
+        "    year = dt.date.fromisoformat(str(day)[:10]).year\n"
+        "    return {'start': dt.date.fromisoformat(f'{year}-{start}'),\n"
+        "            'end': dt.date.fromisoformat(f'{year}-{end}')}\n"
+    )
+
+    def define_season(self):
+        (self.repo / "season_gate.py").write_text(self.SEASON_GATE, encoding="utf-8")
+
+    def test_ripening_summary_waits_for_the_growing_season(self):
+        self.define_season()
+        connection = self.connection()
+        profiles = MODULE.field_profiles(str(self.repo))
+        artifact = self.results / "season_climate_field_1_2026.json"
+        artifact.write_text(json.dumps(self.season_condition_report()), encoding="utf-8")
+        winter = MODULE.field_condition_result_candidate(
+            connection, profiles, self.params(today="2026-12-24"),
+        )
+        self.assertIsNone(winter)
+        summer = MODULE.field_condition_result_candidate(
+            connection, profiles, self.params(today="2026-07-10"),
+        )
+        self.assertIsNotNone(summer)
+
+    def test_board_without_a_season_definition_keeps_its_messages(self):
+        profiles = MODULE.field_profiles(str(self.repo))
+        status = MODULE.growing_season(self.params(today="2026-12-24"), profiles)
+        self.assertTrue(status["active"])
+        self.assertFalse(status["known"])
+        (self.repo / "season_gate.py").write_text("raise RuntimeError('broken')\n", encoding="utf-8")
+        status = MODULE.growing_season(self.params(today="2026-12-24"), profiles)
+        self.assertTrue(status["active"])
+        self.assertFalse(status["known"])
+
+    def test_season_opens_early_for_forecasts_and_follows_the_latest_field(self):
+        self.define_season()
+        profiles = MODULE.field_profiles(str(self.repo))
+        late_march = self.params(today="2027-03-27")
+        self.assertFalse(MODULE.growing_season(late_march, profiles)["active"])
+        self.assertTrue(MODULE.growing_season(late_march, profiles, lead_days=7)["active"])
+        self.assertFalse(MODULE.growing_season(self.params(today="2027-03-20"), profiles, lead_days=7)["active"])
+        october = self.params(today="2026-10-10")
+        self.assertFalse(MODULE.growing_season(october, profiles)["active"])
+        late_field = {"field_id": "field_2", "profile": {"season_end_mm_dd": "10-20"}}
+        status = MODULE.growing_season(october, profiles + [late_field])
+        self.assertTrue(status["active"])
+        self.assertEqual((status["start"], status["end"]), ("2026-04-01", "2026-10-20"))
+
+    def test_out_of_season_tick_asks_nothing_about_the_models_and_withdraws_what_was_queued(self):
+        self.define_season()
+        connection = self.connection()
+        base = {
+            "field_id": "field_1", "target": "farmer", "priority": 72, "title": "t",
+            "message": "m", "rationale": "r", "evidence": [], "confidence": 0.8,
+            "requires_confirmation": False, "cooldown_days": 0,
+        }
+        kinds = (
+            "field_condition_result", "investigation:leaf_wetness_proxy",
+            "research:explain_difference:sites",
+        )
+        ids = {
+            kind: MODULE.create_proposal(connection, {**base, "kind": kind, "title": kind})["id"]
+            for kind in kinds
+        }
+        sent = MODULE.create_proposal(
+            connection, {**base, "kind": "investigation:alert_calibration", "title": "sent"},
+        )["id"]
+        connection.execute(
+            "UPDATE proposals SET status='notified', notified_at=? WHERE id=?",
+            (MODULE.iso_now(), sent),
+        )
+        connection.commit()
+        with mock.patch.object(MODULE, "run_field_investigations") as investigate:
+            result = MODULE.mode_observe(connection, self.params(today="2026-12-24"), create=True)
+        investigate.assert_not_called()
+        self.assertFalse(result["season"]["active"])
+        self.assertEqual(result["season"]["withdrawn_proposals"], 2)
+        rows = {
+            row["id"]: (row["status"], row["delivery_status"])
+            for row in connection.execute("SELECT id, status, delivery_status FROM proposals")
+        }
+        self.assertEqual(rows[ids["field_condition_result"]], ("completed", "out_of_season"))
+        self.assertEqual(rows[ids["investigation:leaf_wetness_proxy"]], ("completed", "out_of_season"))
+        self.assertEqual(rows[ids["research:explain_difference:sites"]][0], "pending")
+        self.assertEqual(rows[sent][0], "notified")
+        self.assertEqual(
+            [item["kind"] for item in result["proposals"] if item["kind"] in MODULE.SEASONAL_PROPOSAL_KINDS],
+            [],
+        )
+        with mock.patch.object(MODULE, "run_field_investigations", return_value=[]) as investigate:
+            summer = MODULE.mode_observe(connection, self.params(today="2026-07-10"), create=True)
+        investigate.assert_called()
+        self.assertTrue(summer["season"]["active"])
+        self.assertEqual(summer["season"]["withdrawn_proposals"], 0)
+
     def test_source_comparison_names_values_and_units(self):
         rendered = MODULE.investigations.render_anomaly("ca", "N2 Chardonnay", {
             "subject": "vineyard:field_2",

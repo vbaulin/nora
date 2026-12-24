@@ -191,6 +191,32 @@ A reply, yes or no, is recorded against that finding and the study carries
 on. The same conclusion is not sent again; a new cause or a new month is. A
 message nobody answers stops blocking later findings after two weeks.
 
+### Outside the growing season
+
+The disease models describe a crop in leaf. In December a "high" powdery index
+or a ripening summary says nothing about a dormant vine, so the adapter sends
+neither. Each field's season comes from the application's own definition
+(Goidanich's `season_gate.py`: 1 April to 30 September unless the field
+metadata says otherwise). The board is in season while any of its fields is,
+and seven days before the first of them starts, so a forecast that reaches
+into the season is reported.
+
+Outside that window the daily disease summary and the black-rot alert are not
+evaluated or sent, the ripening-conditions summary and the questions about
+the models (leaf wetness, a model that looks wrong) are not asked, and any of
+them still waiting in the queue is closed as `out_of_season`. The data keeps
+flowing: weather is fetched, the models and the season history are recomputed,
+the research studies run, and the shared database is synchronized. An
+investigation the grower asks for is always answered.
+
+```json
+{"mode":"season","lead_days":7}
+```
+
+returns the window and whether the board is inside it. A board whose season
+definition cannot be read behaves as in season: an unreadable file must not
+silence a warning.
+
 ## What Vineyard Guard adds beyond the pack
 
 - field definitions and stable covariates from YAML;

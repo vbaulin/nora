@@ -73,6 +73,7 @@ if [ -d "$GOIDANICH_ROOT" ]; then
     board_update_dashboard.py \
     black_rot.py \
     daily_update.py \
+    dashboard_publish.py \
     disease_tasks.py \
     disease_tasks.yaml \
     field_config.py \
@@ -87,6 +88,8 @@ if [ -d "$GOIDANICH_ROOT" ]; then
     record_feedback.py \
     rossi.py \
     season_gate.py \
+    season_history.py \
+    site_builder.py \
     stations.py \
     supabase_sync.py \
     train_personalized_model.py \

@@ -12,6 +12,9 @@ import sys
 
 REPO = "/root/.picoclaw/workspace/goidanich"
 SKILLS = "/root/.picoclaw/workspace/skills"
+# Disease warnings read a seven-day forecast, so they resume a week before the
+# first field's season opens.
+SEASON_FORECAST_LEAD_DAYS = 7
 
 
 def run_json(command, payload=None, env=None, timeout=1200, cwd=None):
@@ -230,6 +233,31 @@ def call_proactive(params):
     )
 
 
+def board_season(lead_days=0):
+    """Ask the field agent whether the board is inside its growing season.
+
+    A check that cannot be answered counts as in season: a broken season
+    definition must not silence a warning.
+    """
+    result = call_proactive({"mode": "season", "repo_path": REPO, "lead_days": lead_days})
+    payload = result.get("stdout") or {}
+    if not result.get("ok") or not isinstance(payload, dict) or payload.get("status") != "success":
+        return {"active": True, "known": False}
+    return payload
+
+
+def out_of_season(what):
+    """True, with a log line, when the board is outside its growing season."""
+    season = board_season(SEASON_FORECAST_LEAD_DAYS)
+    if season.get("active"):
+        return False
+    print(
+        f"Outside the growing season ({season.get('start')} to {season.get('end')}): "
+        f"no {what} is sent."
+    )
+    return True
+
+
 def call_research(params):
     return run_json(
         [os.path.join(SKILLS, "research_agent", "run.py")],
@@ -444,6 +472,8 @@ def black_rot_alert_payload(args):
 
 
 def mode_black_rot(args):
+    if out_of_season("black-rot prognosis"):
+        return 0
     payload = black_rot_alert_payload(args)
     if not payload.get("ok"):
         print("Vineyard Guard black-rot prognosis failed.")
@@ -476,6 +506,8 @@ def mode_black_rot(args):
 
 
 def mode_alert(args):
+    if out_of_season("disease summary"):
+        return 0
     disease_payloads = []
     for disease in ("downy_mildew", "powdery_mildew"):
         result = call_daily({

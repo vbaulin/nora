@@ -204,6 +204,14 @@ month-to-month evolution, matched 30-day and prior-year comparisons when data
 coverage is adequate, and the berry measurements required to interpret actual
 ripening. It does not expose research-engine bookkeeping.
 
+Outside the growing season `field_condition_result`, `leaf_wetness_research`
+and model investigations are not proposed, and a queued one that was never
+sent is closed with delivery status `out_of_season`. The season is the
+application's own (`season_gate.py` in the field repository); the board is in
+season while any field is. `{"mode":"season","lead_days":7}` reports the
+window. If the definition cannot be read the board is treated as in season.
+`mode=investigate`, asked for by a person, is not gated.
+
 A farmer-facing finding must report what was checked, over how much data, what
 came out, and what remains open, using its own numbers. Options are ordered by
 cost: an observation the farmer can make for free comes first, a comparison

@@ -34,6 +34,7 @@ if _ENGINE_DIR not in sys.path:
     sys.path.insert(0, _ENGINE_DIR)
 
 import investigations  # noqa: E402  (requires the sys.path bootstrap above)
+import season  # noqa: E402
 import study_report  # noqa: E402
 
 
@@ -60,6 +61,10 @@ RESEARCH_REPLY_DAYS = 14
 # Standing studies whose answer changes with every new day of data.
 STANDING_STUDY_ANALYSES = frozenset({"explain_difference", "period_comparison"})
 HISTORY_DB_NAME = "season_history.db"
+# Outside the growing season there are no leaves to infect and no fruit to
+# ripen: questions about the disease models and the ripening summary wait for
+# the next season. Research on the finished season is not seasonal.
+SEASONAL_PROPOSAL_KINDS = ("field_condition_result", "leaf_wetness_research")
 ALLOWED_DECISIONS = {"accepted", "rejected", "deferred", "corrected"}
 INVESTIGATION_KIND_PREFIX = "investigation:"
 # A rejected proposal is a decision, not a delay. The topic stays closed for a
@@ -2324,9 +2329,35 @@ def render_field_condition_result(language, reports):
     }
 
 
+def growing_season(params, profiles, lead_days=0):
+    """Season status of the board today; in season when it cannot be read."""
+    params = params or {}
+    return season.board_season(
+        params.get("repo_path") or DEFAULT_REPO, profiles,
+        day=params.get("today"), lead_days=lead_days,
+    )
+
+
+def close_out_of_season_proposals(connection):
+    """Withdraw seasonal messages that were queued but not sent before the season ended."""
+    kinds = ",".join("?" for _ in SEASONAL_PROPOSAL_KINDS)
+    cursor = connection.execute(
+        f"""
+        UPDATE proposals SET status='completed', delivery_status='out_of_season', updated_at=?
+        WHERE status='pending' AND notified_at IS NULL AND outbox_path IS NULL
+          AND target='farmer' AND (kind IN ({kinds}) OR kind LIKE ?)
+        """,
+        [iso_now(), *SEASONAL_PROPOSAL_KINDS, INVESTIGATION_KIND_PREFIX + "%"],
+    )
+    connection.commit()
+    return int(cursor.rowcount or 0)
+
+
 def field_condition_result_candidate(connection, profiles, params):
     """Publish an agronomic condition synthesis at most once per six days."""
     if not profiles:
+        return None
+    if not growing_season(params, profiles)["active"]:
         return None
     now = utcnow()
     row = connection.execute(
@@ -2677,6 +2708,7 @@ def generate_proposals(connection, profiles, investigation_records=None, params=
     created = []
     investigation_records = investigation_records or {}
     params = params or {}
+    in_season = growing_season(params, profiles)["active"]
     for profile in profiles:
         field_id = profile["field_id"]
         name = profile["name"]
@@ -2797,7 +2829,8 @@ def generate_proposals(connection, profiles, investigation_records=None, params=
             })
         records = investigation_records.get(field_id) or []
         apply_investigation_actions(connection, field_id, records)
-        candidates.extend(investigation_candidates(connection, profile, records))
+        if in_season:
+            candidates.extend(investigation_candidates(connection, profile, records))
         # Field findings stay with their field. Domain-neutral board findings
         # have no field route, so attach those once to the first profile.
         candidates.extend(research_candidates(
@@ -3885,10 +3918,17 @@ def mode_observe(connection, params, create=False):
     operations = ingest_operations(connection, repo_path, selected_field)
     derived_insights = derive_operation_insights(connection, profiles)
     reconciled_proposals = reconcile_proposals_from_operations(connection, profiles)
+    board_season = growing_season(params, profiles)
+    # The investigations question the disease models against the canopy. With
+    # no canopy they have nothing to compare, and their records would be noise.
     investigation_records = {
-        profile["field_id"]: run_field_investigations(connection, profile, repo_path)
+        profile["field_id"]: (
+            run_field_investigations(connection, profile, repo_path)
+            if board_season["active"] else []
+        )
         for profile in profiles
     }
+    withdrawn = 0 if board_season["active"] else close_out_of_season_proposals(connection)
     delivery = reconcile_deliveries(connection, params) if create else {}
     proposals = (
         generate_proposals(connection, profiles, investigation_records, params)
@@ -3914,6 +3954,7 @@ def mode_observe(connection, params, create=False):
             "reconciled_proposals": reconciled_proposals,
         },
         "investigations": compact_investigations(investigation_records),
+        "season": {**board_season, "withdrawn_proposals": withdrawn},
         "proposals": proposals,
         "delivery": delivery,
         "pending_proposal": next_proposal(connection, selected_field),
@@ -4855,6 +4896,14 @@ def main():
                         or DEFAULT_NOTIFICATION_THRESHOLD
                     ),
                 )
+        elif mode == "season":
+            result = {
+                "status": "success", "mode": mode,
+                **growing_season(
+                    params, field_profiles(params.get("repo_path") or DEFAULT_REPO),
+                    lead_days=int(params.get("lead_days") or 0),
+                ),
+            }
         elif mode == "investigate":
             result = mode_investigate(connection, params)
         elif mode == "investigations":

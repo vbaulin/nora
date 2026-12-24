@@ -23,7 +23,7 @@
           <p class="eyebrow">Chapter 6</p>
           <h1>Use Idle Time for Discovery</h1>
           <p>Let the observer form candidate questions from its journals, test them locally, and retain what it learns.</p>
-          <div class="chapter-meta">Chapter 6 of 8 / 15 min read</div>
+          <div class="chapter-meta">Chapter 6 of 8 / 16 min read</div>
         </header>
         
   <details class="mobile-nav">
@@ -146,31 +146,87 @@ weather: not "is it warm" but "is this season unlike the last several".</p>
 cause attached: this month against the last one and against the same days of
 earlier years, this site against a nearby one, and why they differ.</p>
 <p><code>period_comparison</code> always compares like with like. A month in progress is set
-against the same calendar days of earlier seasons, never against a whole month,
-and it names a pattern only when the record shows one, such as an indicator
-that has been high on nearly every day for months.</p>
+against the same calendar days of earlier seasons, never against a whole month.
+It names a pattern only when the record shows one, such as an indicator that
+has been high on nearly every day for months. It is careful with the word
+"anomaly". Against three earlier seasons an ordinary year is the highest or
+the lowest of them half of the time, so a value beyond a few seasons is
+reported as exactly that. It becomes an anomaly, and a reason to write to
+someone, only against eight or more seasons and well outside their spread.</p>
 <p><code>explain_difference</code> works through the possible causes in order:</p>
 <ol>
 <li><strong>The record.</strong> It counts the hours behind every compared day. If one side
    holds only part of each day, the difference is probably an artefact of the
    record. With an independent recomputation, it measures by how much.</li>
-<li><strong>The conditions.</strong> It tests each declared condition by substitution. The
-   second side keeps its own outcome rates and is given the first side's
-   frequency of the condition. The share of the gap this closes is that
-   condition's contribution.</li>
+<li><strong>Known events.</strong> The pack may name things one side includes and the other
+   does not, such as a treatment the grower reported. Those are stated before
+   any condition is tested.</li>
+<li><strong>The conditions, by replay.</strong> The pack supplies the second side recomputed
+   with one condition taken from the first. The share of the gap that replay
+   closes is that condition's contribution. A replay is trusted only if
+   replaying a side with its own conditions gives back that side's record.</li>
 <li><strong>Nothing tested.</strong> If no condition accounts for most of the gap, the
    finding says so and keeps the question open.</li>
 </ol>
+<p>Replay matters because most indices carry over from one day to the next. A
+powdery mildew index that rises twenty points on a favourable day and falls
+ten on an unfavourable one depends on the whole run of days. Counting the
+days on which a condition held and comparing outcome rates on those days gives
+the wrong answer for such an index. The engine keeps that same-day method only
+for outcomes with no replay, and refuses it when the condition is more
+frequent on the side it is supposed to work against, or rests on fewer than
+five days.</p>
+<p>With <code>breakdown: "month"</code> the comparison is also made month by month.
+Differences of opposite sign cancel in a season total, so a season can look
+the same at two sites that differed in most of its months.</p>
 <p>A worked case from two vineyard boards, 25 km apart. One board showed powdery
 mildew risk on one September day while the other showed it on every day.
 <code>daily_completeness</code> found that the first board had stored only the readings
 between 00:00 and 07:30 for 27 of 28 days: the public archive was still
 publishing each day when the board fetched it, and the day was never fetched
 again. Recomputed from the complete record, both sites had high risk on every
-September day. The real difference between the sites was in July, when the
-inland site had six days at 35 °C, heat that stops the fungus in the model.
-The board now finds this kind of result on its own and reports what it found,
-the cause, and what it did.</p>
+September day.</p>
+<p>The season totals were then almost equal, 143 high-risk days against 137, and
+hid three real differences:</p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Apr</th>
+<th>May</th>
+<th>Jun</th>
+<th>Jul</th>
+<th>Aug</th>
+<th>Sep</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Coastal site</td>
+<td>4</td>
+<td>17</td>
+<td>30</td>
+<td>31</td>
+<td>31</td>
+<td>30</td>
+</tr>
+<tr>
+<td>Inland site</td>
+<td>21</td>
+<td>17</td>
+<td>17</td>
+<td>21</td>
+<td>31</td>
+<td>30</td>
+</tr>
+</tbody>
+</table>
+<p>Replaying the inland site with the coastal site's run of hours at 21–29 °C
+gives the coastal numbers in all three months. Replaying it with the coastal
+site's days at 35 °C moves July from 21 to 23 and nothing else. The inland
+site swings from cool nights to hot afternoons and spends fewer consecutive
+hours in the band the fungus grows in. The same-day method had credited each of
+the two conditions with a quarter of the July gap and left half unexplained.</p>
 <h2 id="forming-a-hypothesis-nobody-wrote-down">Forming a hypothesis nobody wrote down</h2>
 <p>Everything above answers a question somebody registered. That makes the board a
 scheduler for a research catalogue: useful, but not a scientist. The step

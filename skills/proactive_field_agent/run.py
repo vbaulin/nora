@@ -53,6 +53,8 @@ RESEARCH_STUDY_INTERVAL_HOURS = 6 * 24
 # A notebook is news while its data is. After the season the studies stop
 # moving, and the same notebook must not go out again every week.
 RESEARCH_STUDY_STALE_DAYS = 10
+# Payload states in which the sender will not try a delivery again.
+TERMINAL_DELIVERY_FAILURES = frozenset({"delivery_failed", "delivery_uncertain"})
 # A research message nobody answered stops blocking later findings of its kind.
 RESEARCH_REPLY_DAYS = 14
 # Standing studies whose answer changes with every new day of data.
@@ -3548,7 +3550,7 @@ def proposal_retry_appropriate(connection, proposal, params):
 def reconcile_deliveries(connection, params):
     sender = delivery_sender()
     now = utcnow()
-    restored, delivered, expired, reactivated = [], [], [], []
+    restored, delivered, expired, reactivated, abandoned = [], [], [], [], []
     rows = connection.execute(
         "SELECT * FROM proposals WHERE outbox_path IS NOT NULL AND "
         "(status='pending' OR delivery_status IN ('queued','pending','deferred'))",
@@ -3580,6 +3582,19 @@ def reconcile_deliveries(connection, params):
                 continue
             if payload.get("status") not in {"pending", "expired"}:
                 sender.reconcile_proposal_receipt(payload)
+                if payload.get("status") in TERMINAL_DELIVERY_FAILURES:
+                    # The sender has given up (eight attempts, or a part it
+                    # cannot repeat safely). Left pending, the message would
+                    # never go out and would hold back every later message of
+                    # its kind: a network outage one week must not silence the
+                    # weekly notebook for the rest of the year.
+                    connection.execute(
+                        "UPDATE proposals SET status='completed', updated_at=? "
+                        "WHERE id=? AND status='pending'",
+                        (now.isoformat(), proposal["id"]),
+                    )
+                    connection.commit()
+                    abandoned.append(proposal["id"])
                 continue
             delivery = payload["delivery"]
             if now.timestamp() >= delivery["expires_at"] or payload["status"] == "expired":
@@ -3629,7 +3644,10 @@ def reconcile_deliveries(connection, params):
                 (now.isoformat(), proposal["id"]),
             )
     connection.commit()
-    return {"restored": restored, "delivered": delivered, "expired": expired, "reactivated": reactivated}
+    return {
+        "restored": restored, "delivered": delivered, "expired": expired,
+        "reactivated": reactivated, "abandoned": abandoned,
+    }
 
 
 def mark_proposal_notified(connection, proposal_id, completed=False):

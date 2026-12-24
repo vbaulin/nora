@@ -1401,6 +1401,27 @@ class ProactiveFieldAgentTest(unittest.TestCase):
         self.assertIsNone(stored["notified_at"])
         self.assertIsNone(stored["delivered_at"])
 
+    def test_a_delivery_that_finally_failed_stops_blocking_its_kind(self):
+        connection, proposal, path, params = self.receipt_delivery()
+        kind = proposal["kind"]
+        sender = MODULE.delivery_sender()
+        # Eight attempts during a network outage: the sender gives up.
+        payload = sender.load_payload(path)
+        payload.update(status="delivery_failed", send_attempts=8)
+        sender.save_payload(path, payload)
+        self.assertTrue(MODULE.cooldown_exists(connection, "field_1", kind))
+        result = MODULE.reconcile_deliveries(connection, params)
+        self.assertEqual(result["abandoned"], [proposal["id"]])
+        stored = MODULE.proposal_by_id(connection, proposal["id"])
+        self.assertEqual(stored["status"], "completed")
+        self.assertEqual(stored["delivery_status"], "delivery_failed")
+        self.assertIsNone(stored["delivered_at"])
+        connection.execute("UPDATE proposals SET cooldown_until=NULL")
+        connection.commit()
+        # The next message of that kind can be created again.
+        self.assertFalse(MODULE.cooldown_exists(connection, "field_1", kind))
+        self.assertEqual(MODULE.reconcile_deliveries(connection, params)["abandoned"], [])
+
     def test_expiry_does_not_retimestamp_date_specific_condition_result(self):
         connection, proposal, path, params = self.receipt_delivery()
         connection.execute(

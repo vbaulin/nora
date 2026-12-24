@@ -59,10 +59,11 @@ class ProactiveDeploymentContractTest(unittest.TestCase):
         self.assertIn("local_minute_of_day", tick)
         self.assertIn('"$local_minute_of_day" -ge 480', tick)
         self.assertIn('! done_stamp refresh && ! task_locked supabase', tick)
-        self.assertIn('&& retry_due refresh 900', tick)
+        # Base intervals as before; retry_wait lengthens them after each failure.
+        self.assertIn('&& retry_due refresh "$(retry_wait refresh 900)"', tick)
         self.assertIn('"$local_minute_of_day" -ge 495', tick)
         self.assertIn('done_stamp refresh && ! task_locked refresh', tick)
-        self.assertIn('! done_stamp alert && retry_due alert 300', tick)
+        self.assertIn('! done_stamp alert && retry_due alert "$(retry_wait alert 300)"', tick)
         self.assertIn("daily_pipeline_locked()", tick)
         self.assertIn("if daily_pipeline_locked; then", tick)
 

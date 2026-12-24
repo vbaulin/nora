@@ -29,7 +29,7 @@ echo delivery >> "$TEST_COMMANDS"
         self.executable(scripts / "date", """#!/bin/sh
 case "$1" in
     +%H%M) echo 0900 ;;
-    +%Y-%m-%d) echo 2026-09-09 ;;
+    +%Y-%m-%d) echo "${TEST_DATE:-2026-09-09}" ;;
     +%s) echo "${TEST_EPOCH:-1788944400}" ;;
     *) echo 2026-09-09T09:00:00+02:00 ;;
 esac
@@ -139,6 +139,66 @@ esac
         result, commands = self.tick()
         self.assertEqual(commands[-2:], ["research", "delivery"])
         self.assertEqual(commands.count("history"), 1)
+
+    def test_nothing_runs_while_the_clock_is_unset(self):
+        # A board that booted without a network still believes it is 1970.
+        self.env["TEST_DATE"] = "1970-01-15"
+        result, commands = self.tick()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(commands, [])
+        self.assertFalse(list(self.state.glob(".cron_*")))
+
+    def test_a_failing_refresh_waits_longer_after_every_failure(self):
+        self.env["TEST_EXIT"] = "3"
+        start = 1788944400
+        ran = []
+        for minutes in (0, 15, 30, 45, 60, 75, 90, 105, 120, 135, 150, 165, 180, 195, 210):
+            self.env["TEST_EPOCH"] = str(start + minutes * 60)
+            before = self.commands.read_text().count("refresh") if self.commands.exists() else 0
+            self.tick()
+            if self.commands.read_text().count("refresh") > before:
+                ran.append(minutes)
+        # 15 minutes after the first failure, 30 after the second, then 1 h, 2 h:
+        # four tries in three and a half hours where there used to be fifteen.
+        self.assertEqual(ran, [0, 15, 45, 105])
+        self.assertEqual((self.state / ".cron_refresh.failures").read_text().split()[1], "4")
+        # A success clears the count.
+        self.env["TEST_EXIT"] = "0"
+        self.env["TEST_EPOCH"] = str(start + 400 * 60)
+        self.tick()
+        self.assertFalse((self.state / ".cron_refresh.failures").exists())
+
+    def test_logs_in_tmp_are_cut_back_and_old_outbox_files_dropped(self):
+        log = Path(self.env["VINEYARD_CRON_LOG"])
+        log.write_text("".join(f"line {index} {'x' * 120}\n" for index in range(30000)))
+        gateway = self.root / "gateway.log"
+        gateway.write_text("".join(f"ERR lookup api.telegram.org {index}\n" for index in range(200000)))
+        ip_outbox = self.root / "ip_outbox"
+        ip_outbox.mkdir()
+        outbox = Path(self.env["PICOCLAW_OUTBOX_DIR"])
+        week_old = 1788944400 - 9 * 86400
+        for path in (ip_outbox / "old_ip_update.json", outbox / "old_briefing.png"):
+            path.write_text("old")
+            os.utime(path, (week_old, week_old))
+        recent = ip_outbox / "recent_ip_update.json"
+        recent.write_text("recent")
+        self.env.update(PICOCLAW_GATEWAY_LOG=str(gateway), PICOCLAW_IP_OUTBOX_DIR=str(ip_outbox))
+        self.lock("tick", os.getpid())  # even while a long duty holds the tick
+        result, commands = self.tick()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(commands, [])
+        self.assertLess(log.stat().st_size, 400 * 1024)
+        self.assertTrue(log.read_text().rstrip().endswith("line 29999 " + "x" * 120))
+        self.assertEqual(len(gateway.read_text().splitlines()), 2000)
+        self.assertFalse((ip_outbox / "old_ip_update.json").exists())
+        self.assertFalse((outbox / "old_briefing.png").exists())
+        self.assertTrue(recent.exists())
+        self.assertTrue((outbox / "pending.json").exists())
+        # Hourly: a second tick five minutes later leaves a regrown log alone.
+        log.write_text("".join(f"line {index} {'x' * 120}\n" for index in range(30000)))
+        self.env["TEST_EPOCH"] = "1788944700"
+        self.tick()
+        self.assertGreater(log.stat().st_size, 2 * 1024 * 1024)
 
 
 if __name__ == "__main__":

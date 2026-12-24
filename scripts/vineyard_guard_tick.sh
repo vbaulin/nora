@@ -17,10 +17,20 @@ LOG=${VINEYARD_CRON_LOG:-/tmp/vineyard_guard_cron.log}
 SENDER="$BASE/scripts/telegram_outbox_sender.py"
 TELEGRAM_ENV=${TELEGRAM_ENV_FILE:-/root/.picoclaw/telegram.env}
 OUTBOX=${PICOCLAW_OUTBOX_DIR:-/tmp/picoclaw_outbox}
+GATEWAY_LOG=${PICOCLAW_GATEWAY_LOG:-/tmp/picoclaw_gateway.log}
+IP_OUTBOX=${PICOCLAW_IP_OUTBOX_DIR:-/tmp/picoclaw_ip_outbox}
 
 mkdir -p "$STATE_DIR"
 
 local_date="$(date +%Y-%m-%d)"
+# A board that boots without a network keeps a 1970 clock until time is synced.
+# Every duty is keyed to the date and most of them use TLS, so on a clock that
+# cannot be right nothing is done: no stamps, no seasons of 1969, no retries.
+clock_year="${local_date%%-*}"
+case "$clock_year" in ''|*[!0-9]*) clock_year=0 ;; esac
+if [ "$clock_year" -lt 2024 ]; then
+    exit 0
+fi
 local_hm="$(date +%H%M)"
 local_hour="${local_hm%??}"
 local_minute="${local_hm#??}"
@@ -93,11 +103,46 @@ run_once() {
         echo "=== $(date -Iseconds) ${task} exit=${rc} ==="
         if [ "$rc" -eq 0 ]; then
             date -Iseconds > "$stamp"
+            rm -f "$STATE_DIR/.cron_${task}.failures"
+        else
+            note_failure "$task"
         fi
         release_lock "$lock"
     } >> "$LOG" 2>&1
     return "$rc"
 }
+
+# Failures of a daily duty today. One small file per duty, overwritten.
+failures_today() (
+    file="$STATE_DIR/.cron_${1}.failures"
+    day=""
+    count=0
+    if [ -f "$file" ]; then
+        read -r day count < "$file" || true
+    fi
+    case "$count" in ''|*[!0-9]*) count=0 ;; esac
+    [ "$day" = "$local_date" ] || count=0
+    echo "$count"
+)
+
+note_failure() {
+    echo "$local_date $(( $(failures_today "$1") + 1 ))" > "$STATE_DIR/.cron_${1}.failures"
+}
+
+# How long to wait before trying a daily duty again: the base interval, doubled
+# for every failure today, up to six hours. A duty that cannot succeed (the
+# season is over, the network is down) is tried a handful of times a day
+# instead of all day long, and the board keeps time for everything else.
+retry_wait() (
+    wait="$2"
+    count="$(failures_today "$1")"
+    while [ "$count" -gt 1 ] && [ "$wait" -lt 21600 ]; do
+        wait=$((wait * 2))
+        count=$((count - 1))
+    done
+    [ "$wait" -le 21600 ] || wait=21600
+    echo "$wait"
+)
 
 done_stamp() {
     task="$1"
@@ -209,6 +254,41 @@ send_pending() {
     "$SENDER" --once --outbox "$OUTBOX" >> "$LOG" 2>&1 || true
 }
 
+# /tmp is memory, about 100 MB of it, shared with SQLite's temporary files.
+# During an outage the gateway logs an error every few seconds and this log
+# records every failed duty; once /tmp is full every model run fails with
+# "database or disk is full". Logs are cut back to their tail and delivered
+# files are dropped after a few days. Hourly, and before the tick lock, so a
+# long duty cannot postpone it.
+trim_log() {
+    file="$1"
+    limit_kb="$2"
+    keep_lines="$3"
+    [ -f "$file" ] || return 0
+    size_kb=$(( $(wc -c < "$file") / 1024 ))
+    [ "$size_kb" -gt "$limit_kb" ] || return 0
+    # The tail is staged on the card: /tmp may have no room left for it.
+    if tail -n "$keep_lines" "$file" > "$STATE_DIR/.cron_trim.tmp" 2>/dev/null; then
+        cat "$STATE_DIR/.cron_trim.tmp" > "$file"
+    fi
+    rm -f "$STATE_DIR/.cron_trim.tmp"
+}
+
+prune_older() {
+    dir="$1"
+    days="$2"
+    [ -d "$dir" ] || return 0
+    find "$dir" -maxdepth 1 -type f -mtime +"$days" -exec rm -f {} \; 2>/dev/null || true
+}
+
+if retry_due hygiene 3600; then
+    date +%s > "$STATE_DIR/.cron_hygiene.attempt"
+    trim_log "$LOG" 2048 2000
+    trim_log "$GATEWAY_LOG" 4096 2000
+    prune_older "$OUTBOX" 7
+    prune_older "$IP_OUTBOX" 2
+fi
+
 # Serialize ticks, including delivery, while allowing the next invocation to
 # recover after an interrupted process. Per-duty locks retain compatibility
 # with a tick that was already running when this version was installed.
@@ -220,39 +300,40 @@ trap 'release_lock "$TICK_LOCK"' 0
 tick_status=0
 
 # Each duty remains eligible after its nominal start time. The daily stamps
-# make this idempotent, while retry markers prevent a persistent fault from
-# starting an expensive refresh every five minutes. This also catches up after
+# make this idempotent, while retry markers and the growing wait after each
+# failure keep a persistent fault from running an expensive refresh all day. This also catches up after
 # a late boot, a network outage, or a multi-field refresh that crosses 08:15.
 daily_task_ran=0
 if daily_pipeline_locked; then
     daily_task_ran=1
 elif [ "$local_minute_of_day" -ge 475 ] && [ "$local_minute_of_day" -lt 480 ] \
-        && ! done_stamp supabase && retry_due supabase 900; then
+        && ! done_stamp supabase && retry_due supabase "$(retry_wait supabase 900)"; then
     daily_task_ran=1
     run_once supabase "$SCRIPT" supabase || tick_status=$?
 elif [ "$local_minute_of_day" -ge 480 ] \
         && ! done_stamp refresh && ! task_locked supabase \
-        && retry_due refresh 900; then
+        && retry_due refresh "$(retry_wait refresh 900)"; then
     daily_task_ran=1
     run_once refresh "$SCRIPT" refresh || tick_status=$?
 elif [ "$local_minute_of_day" -ge 495 ] \
         && done_stamp refresh && ! task_locked refresh \
-        && ! done_stamp alert && retry_due alert 300; then
+        && ! done_stamp alert && retry_due alert "$(retry_wait alert 300)"; then
     daily_task_ran=1
     run_once alert "$SCRIPT" alert || tick_status=$?
 elif [ "$local_minute_of_day" -ge 515 ] \
         && done_stamp alert && ! task_locked alert \
-        && ! done_stamp proactive && retry_due proactive 900; then
+        && ! done_stamp proactive && retry_due proactive "$(retry_wait proactive 900)"; then
     daily_task_ran=1
     run_once proactive "$SCRIPT" proactive --research || tick_status=$?
 elif [ "$local_minute_of_day" -ge 475 ] \
-        && ! done_stamp supabase && retry_due supabase 900; then
+        && ! done_stamp supabase && retry_due supabase "$(retry_wait supabase 900)"; then
     daily_task_ran=1
     run_once supabase "$SCRIPT" supabase || tick_status=$?
 elif task_locked supabase; then
     daily_task_ran=1
 elif [ "$local_minute_of_day" -ge 1020 ] \
-        && ! done_stamp proactive_evening && retry_due proactive_evening 900; then
+        && ! done_stamp proactive_evening \
+        && retry_due proactive_evening "$(retry_wait proactive_evening 900)"; then
     daily_task_ran=1
     run_once proactive_evening "$SCRIPT" proactive || tick_status=$?
 fi

@@ -105,7 +105,7 @@ def answer(repo, field_id, feedback_type, day, written=None, disease="downy_mild
 
 def test_the_question_for_a_vineyard_of_five_parcels_reads_as_agreed(tmp_path):
     repo, connection, params = board(tmp_path)
-    [question] = questions(tick(connection, params()))
+    [question] = questions(tick(connection, params(today="2027-05-10")))
     assert question["message"] == (
         "Míldiu · La Granada (N1–N5)\n"
         "Heu vist ja les primeres taques d'oli aquesta campanya?\n"
@@ -113,14 +113,50 @@ def test_the_question_for_a_vineyard_of_five_parcels_reads_as_agreed(tmp_path):
         "Responeu, per exemple:\n"
         "  «primeres taques dimarts a N2»\n"
         "  «revisat ahir, tot net»\n"
-        "  «tractament el 02/04 amb coure 2 kg/ha, totes les parcel·les»\n"
+        "  «tractament el 07/05 amb coure 2 kg/ha, totes les parcel·les»\n"
         "  «no he revisat»"
     )
     assert question["title"] == "Míldiu · La Granada (N1–N5)"
     assert question["requires_confirmation"] and question["target"] == "farmer"
     assert question["priority"] >= AGENT.DEFAULT_NOTIFICATION_THRESHOLD
     asked = AGENT.first_symptom_question_of(question)
-    assert asked["fields"] == PARCELS and asked["disease"] == "downy_mildew" and asked["week"] == "2027-W14"
+    assert asked["fields"] == PARCELS and asked["disease"] == "downy_mildew" and asked["week"] == "2027-W19"
+
+
+def test_the_first_question_of_a_season_names_no_day_before_it(tmp_path):
+    """Monday 5 April 2027: last Tuesday was 30 March, and a record of that day is refused."""
+    repo, connection, params = board(tmp_path)
+    [question] = questions(tick(connection, params()))
+    assert question["message"].splitlines()[4:] == [
+        "  «primeres taques dijous a N2»",
+        "  «revisat ahir, tot net»",
+        "  «tractament el 02/04 amb coure 2 kg/ha, totes les parcel·les»",
+        "  «no he revisat»",
+    ]
+    assert AGENT.first_symptom_question_of(question)["week"] == "2027-W14"
+
+
+def test_the_first_question_waits_for_the_first_monday_in_season(tmp_path):
+    """1 April 2027 is a Thursday: that is a season opening, not a missed Monday."""
+    repo, connection, params = board(tmp_path)
+    for day in ("2027-04-01", "2027-04-02", "2027-04-03", "2027-04-04"):
+        assert questions(tick(connection, params(today=day))) == [], day
+    assert len(questions(tick(connection, params()))) == 1
+
+
+@pytest.mark.parametrize("language", ["ca", "es", "en"])
+@pytest.mark.parametrize("year", range(2027, 2034))
+def test_on_its_first_day_every_example_is_an_answer_the_season_rule_keeps(tmp_path, language, year):
+    opening = dt.date(year, 4, 1)
+    monday = opening + dt.timedelta(days=(7 - opening.weekday()) % 7)
+    repo = vineyard(tmp_path, language=language)
+    profiles = AGENT.field_profiles(str(repo))
+    shown = AGENT.render_first_symptom_question(language, profiles, [], monday, opening)["examples"]
+    kinds = ["detected_mildew", "clean_inspection", "treatment", "not_inspected"]
+    for example, feedback_type in zip(shown, kinds):
+        draft, _, _ = read_answer(repo, example, now=f"{monday.isoformat()}T09:30:00+02:00")
+        assert draft["feedback_type"] == feedback_type, example
+        assert opening.isoformat() <= draft["observed_day"] <= monday.isoformat(), (example, draft["observed_day"])
 
 
 def test_it_states_no_risk_and_predicts_nothing(tmp_path):
@@ -133,10 +169,10 @@ def test_it_states_no_risk_and_predicts_nothing(tmp_path):
 
 def test_one_field_gets_the_question_without_parcel_names(tmp_path):
     repo, connection, params = board(tmp_path, parcels=1)
-    [question] = questions(tick(connection, params()))
+    [question] = questions(tick(connection, params(today="2027-05-10")))
     assert question["message"].splitlines()[0] == "Míldiu · El Vendrell"
     assert "  «primeres taques dimarts»" in question["message"]
-    assert "  «tractament el 02/04 amb coure 2 kg/ha»" in question["message"]
+    assert "  «tractament el 07/05 amb coure 2 kg/ha»" in question["message"]
     assert "parcel·les" not in question["message"]
 
 

@@ -89,9 +89,11 @@ FIRST_SYMPTOM_TEXT = {
         "question": "Heu vist ja les primeres taques d'oli aquesta campanya?",
         "known": "Ja anotades: {items}.",
         "reply": "Responeu, per exemple:",
-        "spots": "primeres taques dimarts",
-        "spots_at": "primeres taques dimarts a {field}",
+        "weekdays": ["dilluns", "dimarts", "dimecres", "dijous", "divendres", "dissabte", "diumenge"],
+        "spots": "primeres taques {weekday}",
+        "spots_at": "primeres taques {weekday} a {field}",
         "clean": "revisat ahir, tot net",
+        "clean_today": "revisat avui, tot net",
         "treatment": "tractament el {date} amb coure 2 kg/ha",
         "treatment_all": "tractament el {date} amb coure 2 kg/ha, totes les parcel·les",
         "not_inspected": "no he revisat",
@@ -103,9 +105,11 @@ FIRST_SYMPTOM_TEXT = {
         "question": "¿Ha visto ya las primeras manchas de aceite esta campaña?",
         "known": "Ya anotadas: {items}.",
         "reply": "Responda, por ejemplo:",
-        "spots": "primeras manchas el martes",
-        "spots_at": "primeras manchas el martes en {field}",
+        "weekdays": ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"],
+        "spots": "primeras manchas el {weekday}",
+        "spots_at": "primeras manchas el {weekday} en {field}",
         "clean": "revisado ayer, todo limpio",
+        "clean_today": "revisado hoy, todo limpio",
         "treatment": "tratamiento el {date} con cobre 2 kg/ha",
         "treatment_all": "tratamiento el {date} con cobre 2 kg/ha, todas las parcelas",
         "not_inspected": "no he revisado",
@@ -117,9 +121,11 @@ FIRST_SYMPTOM_TEXT = {
         "question": "Have you seen the first oil spots this season?",
         "known": "Already recorded: {items}.",
         "reply": "Reply, for example:",
-        "spots": "first spots on Tuesday",
-        "spots_at": "first spots on Tuesday in {field}",
+        "weekdays": ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"],
+        "spots": "first spots on {weekday}",
+        "spots_at": "first spots on {weekday} in {field}",
         "clean": "checked yesterday, all clean",
+        "clean_today": "checked today, all clean",
         "treatment": "treatment on {date} with copper 2 kg/ha",
         "treatment_all": "treatment on {date} with copper 2 kg/ha, all fields",
         "not_inspected": "I have not checked",
@@ -2517,17 +2523,34 @@ def first_symptom_week(day):
     return f"{year}-W{week:02d}"
 
 
-def render_first_symptom_question(language, asked, known, day):
-    """The question as the grower reads it; every example is an answer the board understands."""
+def render_first_symptom_question(language, asked, known, day, season_start=None):
+    """The question as the grower reads it.
+
+    Every example is an answer the board understands and keeps when it is
+    sent back word for word on the day of the question. A record dated before
+    the season is refused, and in the first days of the season "Tuesday" and
+    "three days ago" are still before it: there the examples name the first
+    day of the season instead.
+    """
     lang = str(language or "en").lower()[:2]
     words = FIRST_SYMPTOM_TEXT.get(lang, FIRST_SYMPTOM_TEXT["en"])
     site = question_site(asked)
     heading = f"{words['disease']} · {site}"
     several = len(asked) > 1
-    date = (day - dt.timedelta(days=3)).strftime("%d/%m")
+
+    def in_season(candidate):
+        return max(candidate, season_start) if season_start else candidate
+
+    # The Tuesday a reply read on this day would mean.
+    spotted = in_season(day - dt.timedelta(days=(day.weekday() - 1) % 7))
+    weekday = words["weekdays"][spotted.weekday()]
+    date = in_season(day - dt.timedelta(days=3)).strftime("%d/%m")
+    yesterday_counts = in_season(day - dt.timedelta(days=1)) < day
     examples = [
-        words["spots_at"].format(field=short_field_label(asked[1])) if several else words["spots"],
-        words["clean"],
+        (words["spots_at"] if several else words["spots"]).format(
+            weekday=weekday, field=short_field_label(asked[1]) if several else "",
+        ),
+        words["clean"] if yesterday_counts else words["clean_today"],
         (words["treatment_all"] if several else words["treatment"]).format(date=date),
         words["not_inspected"],
     ]
@@ -2552,6 +2575,13 @@ def first_symptom_question_candidate(connection, profiles, params):
     week = first_symptom_week(today)
     if not week:
         return None
+    opening = parse_date(status.get("start"))
+    asking_day = today - dt.timedelta(days=(today.weekday() - FIRST_SYMPTOM_WEEKDAY) % 7)
+    # Catching up is for a board that was off on its asking day, not for a
+    # season that opens in the middle of a week: the first question waits
+    # for the first asking day in season.
+    if opening and asking_day < opening:
+        return None
     asked_before = connection.execute(
         "SELECT * FROM proposals WHERE kind=? ORDER BY id DESC LIMIT 8", (FIRST_SYMPTOM_KIND,),
     ).fetchall()
@@ -2569,7 +2599,7 @@ def first_symptom_question_candidate(connection, profiles, params):
         (short_field_label(profile), found[profile["field_id"]])
         for profile in profiles if profile["field_id"] in found
     ]
-    rendered = render_first_symptom_question(profiles[0]["language"], asked, known, today)
+    rendered = render_first_symptom_question(profiles[0]["language"], asked, known, today, opening)
     return {
         # One message for the board: it is kept under the board's first field.
         "field_id": profiles[0]["field_id"],

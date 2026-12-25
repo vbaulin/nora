@@ -246,9 +246,13 @@ Heu vist ja les primeres taques d'oli aquesta campanya?
 Responeu, per exemple:
   «primeres taques dimarts a N2»
   «revisat ahir, tot net»
-  «tractament el 02/04 amb coure 2 kg/ha, totes les parcel·les»
+  «tractament el 07/05 amb coure 2 kg/ha, totes les parcel·les»
   «no he revisat»
 ```
+
+The treatment date in the example is three days before the question. In the
+first week of a season the examples name no day before its first day, since a
+record dated outside the season is refused.
 
 The answer goes through the same two-step workflow. The board shows the day
 it understood and the parcels it will write to, and writes one record per

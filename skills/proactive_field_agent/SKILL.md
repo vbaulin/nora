@@ -337,8 +337,12 @@ treatments before it. Nobody volunteers those dates, so the board asks.
   fields still open: `La Granada (N1–N5)`, later `La Granada (N1, N3–N5)`.
 - Every Monday inside the growing season of the field repository's
   `season_gate`. A board that was off on Monday asks on the first day it runs
-  again, up to Thursday. Outside the season, or when the season cannot be
-  read, nothing is asked.
+  again, up to Thursday. A season that opens in the middle of a week is not a
+  missed Monday: the first question waits for the first Monday in season.
+  Outside the season, or when the season cannot be read, nothing is asked.
+- Every example can be sent back word for word and be kept. A record dated
+  before the season is refused, so in the first days of a season the examples
+  name its first day instead of "Tuesday" or a date three days back.
 - A field is no longer asked about once a first symptom of this season is on
   record for it (`detected_mildew` or a grade above 0). When every field has
   one, the question stops.

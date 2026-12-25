@@ -27,7 +27,7 @@ daily briefing skill checksum: d7b0c2a594394723e49a7879edb3384e060a7ea6b75d969cd
 vineyard scheduler checksum: fc7ac7d95f0b846a078534cbabee87332a26ee6a6969a60d18130af3ea3ed58c
 launcher checksum: 97a9f756b8d384ce0ab4dc464f6d966b79a8a781cd7916c5b95c4f71f72ad1c6
 nano-os-agent checksum: c7ddc09b6d0e4dd7636a0726718b4a9ea4e37358cfea8e6e7ff06e3ed10a8415
-dashboard password: rootroot
+dashboard password: <launcher-password>   (set on the board; not written in this repository)
 gateway init timezone: TZ=Europe/Madrid
 ```
 
@@ -495,7 +495,7 @@ jar = http.cookiejar.CookieJar()
 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 login = urllib.request.Request(
     base + "/api/auth/login",
-    data=json.dumps({"password": "rootroot"}).encode(),
+    data=json.dumps({"password": "<launcher-password>"}).encode(),
     headers={"Content-Type": "application/json"},
     method="POST",
 )
@@ -533,7 +533,7 @@ jar = http.cookiejar.CookieJar()
 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 login = urllib.request.Request(
     base + "/api/auth/login",
-    data=json.dumps({"password": "rootroot"}).encode(),
+    data=json.dumps({"password": "<launcher-password>"}).encode(),
     headers={"Content-Type": "application/json"},
     method="POST",
 )
@@ -565,7 +565,7 @@ jar = http.cookiejar.CookieJar()
 opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 login = urllib.request.Request(
     base + "/api/auth/login",
-    data=json.dumps({"password": "rootroot"}).encode(),
+    data=json.dumps({"password": "<launcher-password>"}).encode(),
     headers={"Content-Type": "application/json"},
     method="POST",
 )

@@ -117,7 +117,20 @@ Required/optional inputs:
 
 ### `daily_update`
 
-Runs:
+On a board this brings every field up to date with the board's own program,
+one field after the other:
+
+```bash
+python3 board_update_dashboard.py --field <field> --disease <disease> --start YYYY-MM-DD --end YYYY-MM-DD
+```
+
+A field that fails is named in `failed`, and the other fields are still done.
+
+A board has Python and no pandas, and the field repository's programs that
+need pandas (`daily_update.py`, `predict_period.py`, `rossi.py`,
+`powdery_mildew.py`, `agent_dashboard.py`, `plot_agent.py`, `plot_rossi.py`)
+are not copied to it. Only on a computer that has pandas and holds
+`daily_update.py` does this mode run:
 
 ```bash
 python3 daily_update.py --date YYYY-MM-DD --disease <disease>
@@ -132,8 +145,8 @@ Optional inputs:
 
 ### `cron_daily`
 
-Runs the same daily update through a local lock file in `results/` and then
-returns `current_status`. Use this from cron, systemd timers, or a picoClaw
+Runs the same daily update (on a board: the board's own program, as above)
+through a local lock file in `results/` and then returns `current_status`. Use this from cron, systemd timers, or a picoClaw
 scheduler when the task may be triggered automatically.
 
 Why this exists: if yesterday's weather/model job is still running, a new
@@ -251,8 +264,8 @@ Daily invariant:
   PMI.
 - the canonical plot is the rich `agent_dashboard.py`-style PNG with full
   disease-specific model lines, accumulated infection lines, forecast
-  projection, rain, meteorology, and status panel. This is the May-9
-  `predict_period.py` / `agent_dashboard.py` path. A simplified fallback PNG
+  projection, rain, meteorology, and status panel. On a board
+  `board_update_dashboard.py` draws it itself, without pandas. A simplified fallback PNG
   may be used only as an emergency diagnostic artifact; do not send it to the
   farmer as the finished dashboard.
 
@@ -324,7 +337,10 @@ boundary.
 
 ### `predict_period`
 
-Runs:
+On a board this is `board_plot`: it draws the period from what the daily
+refresh stored, and the answer says `"program": "board_plot"`.
+
+Only on a computer that has pandas and holds `predict_period.py` it runs:
 
 ```bash
 python3 predict_period.py --field <field> --start YYYY-MM-DD --end YYYY-MM-DD --key <key> --disease <disease>
@@ -394,7 +410,8 @@ Inputs:
   summarize.
 - Do not ask remote boards to open HTTP ports. Supabase is the coordination
   layer for neighbour discovery, feedback events, and released shared models.
-- On the LicheeRV Nano, prefer the compiled Go scorer for fast local inference.
-  Run the heavier Python/pandas daily pipeline on the board only if provisioned,
-  or on the colocated picoClaw/gateway machine with `repo_path` pointing to the
-  mounted Goidanich project.
+- A board (LicheeRV Nano) runs the field repository's `board_` programs. They
+  need Python alone, and they calculate every model and every forecast there.
+  The programs that need pandas are for a computer that has it, with
+  `repo_path` pointing to the Goidanich project; they are not copied to a
+  board, and no compiled scorer is installed on one.

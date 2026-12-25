@@ -1,6 +1,7 @@
 #!/bin/sh
 python3 - <<'PY'
 import datetime as dt
+import importlib.util
 import json
 import os
 import shutil
@@ -22,6 +23,47 @@ def script_accepts(repo, script, option):
             return option in handle.read()
     except OSError:
         return False
+
+
+# The field repository holds two sets of programs. The first were written for
+# a computer and need pandas. The board_* ones need Python alone, and they are
+# what a board runs: a board has no pandas and does not get the first set. A
+# mode named after a program of the first set therefore uses the board's own
+# program wherever that program cannot start.
+def starts_here(repo, script):
+    """Whether a program that needs pandas is in the repository and can start on this machine."""
+    if not os.path.exists(os.path.join(repo, script)):
+        return False
+    try:
+        return importlib.util.find_spec("pandas") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def repo_fields(repo):
+    """The ids of the fields this repository is set up for."""
+    path = os.path.join(repo, "agent_config.yaml")
+    try:
+        import yaml
+        with open(path, encoding="utf-8") as handle:
+            config = yaml.safe_load(handle) or {}
+        return [item.get("id") for item in config.get("fields") or [] if isinstance(item, dict) and item.get("id")]
+    except Exception:
+        pass
+    fields, inside = [], False
+    try:
+        with open(path, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return []
+    for raw in lines:
+        stripped = raw.strip()
+        if raw and not raw[0].isspace() and stripped.endswith(":"):
+            inside = stripped == "fields:"
+            continue
+        if inside and stripped.startswith("- id:"):
+            fields.append(stripped[len("- id:"):].strip().strip("'\""))
+    return [field for field in fields if field]
 
 
 def repo_path():
@@ -161,12 +203,15 @@ def locked_daily_update(repo, disease, field, today):
     try:
         os.write(lock_fd, f"{os.getpid()} {int(time.time())}\n".encode("utf-8"))
         os.close(lock_fd)
-        cmd = ["python3", "daily_update.py", "--date", env("DATE", today), "--disease", disease]
-        if field:
-            cmd += ["--field", field]
-        if env("SKIP_SUPABASE", "").lower() == "true":
-            cmd.append("--skip-supabase")
-        update = run(repo, cmd, timeout=int(env("TIMEOUT", "900")))
+        if starts_here(repo, "daily_update.py"):
+            cmd = ["python3", "daily_update.py", "--date", env("DATE", today), "--disease", disease]
+            if field:
+                cmd += ["--field", field]
+            if env("SKIP_SUPABASE", "").lower() == "true":
+                cmd.append("--skip-supabase")
+            update = run(repo, cmd, timeout=int(env("TIMEOUT", "900")))
+        else:
+            update = board_daily_update(repo, disease, field, today)
         status = latest_status(repo, disease)
         return {
             "ok": update["ok"] and status["ok"],
@@ -639,14 +684,84 @@ def board_plot(repo, disease, field):
     }
 
 
+def board_update(repo, disease, field, today):
+    """Bring one field up to date with the board's own programs."""
+    script = os.path.join(repo, "board_update_dashboard.py")
+    if not os.path.exists(script):
+        raise FileNotFoundError(f"board_update_dashboard.py missing in {repo}")
+    end = env("END") or today
+    start = env("START")
+    if not start:
+        days = int(env("DAYS", "31"))
+        start = (dt.date.fromisoformat(end) - dt.timedelta(days=days - 1)).isoformat()
+    cmd = [
+        "python3", "board_update_dashboard.py",
+        "--field", field,
+        "--disease", disease,
+        "--start", start,
+        "--end", end,
+        "--days", env("DAYS", "31"),
+        "--warm-start", env("WARM_START", season_start_for(end)),
+    ]
+    if env("DB_PATH"):
+        cmd += ["--db", env("DB_PATH")]
+    if env("OUTPUT_DIR"):
+        cmd += ["--output-dir", env("OUTPUT_DIR")]
+    if env("SKIP_PREDICT", "").lower() == "true":
+        cmd.append("--skip-predict")
+    if env("SKIP_MODEL_REFRESH", "").lower() == "true":
+        cmd.append("--skip-model-refresh")
+    if env("SKIP_FILL_GAPS", "").lower() == "true":
+        cmd.append("--skip-fill-gaps")
+    if env("SKIP_FORECAST", "").lower() == "true":
+        cmd.append("--skip-forecast")
+    if env("ALLOW_FALLBACK_PLOT", "").lower() == "true":
+        cmd.append("--allow-fallback-plot")
+    result = run(repo, cmd, timeout=int(env("TIMEOUT", "900")))
+    if isinstance(result.get("stdout"), dict) and isinstance(result["stdout"].get("plot"), str):
+        plot = result["stdout"]["plot"]
+        if plot and not os.path.isabs(plot):
+            result["stdout"]["plot"] = os.path.join(repo, plot)
+    return result
+
+
+def board_update_done(result):
+    """Whether the board's update ran and says itself that it went well."""
+    return bool(result["ok"] and isinstance(result.get("stdout"), dict) and result["stdout"].get("ok"))
+
+
+def board_daily_update(repo, disease, field, today):
+    """The daily update with the board's own programs: every field, each on its own.
+
+    A field that fails is told under its name, and the others are still done.
+    """
+    fields = [field] if field else repo_fields(repo)
+    done = {}
+    for one in fields:
+        try:
+            done[one] = board_update(repo, disease, one, env("DATE", today))
+            done[one]["ok"] = board_update_done(done[one])
+        except Exception as exc:
+            done[one] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:300]}
+    return {
+        "ok": bool(done) and all(item.get("ok") for item in done.values()),
+        "program": "board_update_dashboard.py",
+        "fields": done,
+        "failed": sorted(one for one, item in done.items() if not item.get("ok")),
+    }
+
+
 def health(repo):
     required = [
         "agent_config.yaml",
         "network_config.yaml",
         "disease_tasks.yaml",
-        "daily_update.py",
+        # What a board runs. The programs that need pandas are not asked for.
+        "board_update_dashboard.py",
+        "board_fill_gaps.py",
+        "board_rossi.py",
+        "board_predict.py",
         "black_rot.py",
-        "predict_period.py",
         "record_feedback.py",
         "personalized_predict.py",
         "goidanich.db",
@@ -675,12 +790,15 @@ def main():
             status = "success" if result["ok"] else "error"
 
         elif mode == "daily_update":
-            cmd = ["python3", "daily_update.py", "--date", env("DATE", today), "--disease", disease]
-            if field:
-                cmd += ["--field", field]
-            if env("SKIP_SUPABASE", "").lower() == "true":
-                cmd.append("--skip-supabase")
-            result = run(repo, cmd)
+            if starts_here(repo, "daily_update.py"):
+                cmd = ["python3", "daily_update.py", "--date", env("DATE", today), "--disease", disease]
+                if field:
+                    cmd += ["--field", field]
+                if env("SKIP_SUPABASE", "").lower() == "true":
+                    cmd.append("--skip-supabase")
+                result = run(repo, cmd)
+            else:
+                result = board_daily_update(repo, disease, field, today)
             status = "success" if result["ok"] else "error"
 
         elif mode == "current_status":
@@ -714,43 +832,8 @@ def main():
             status = "success" if result["ok"] and isinstance(result.get("stdout"), dict) and result["stdout"].get("ok") else "error"
 
         elif mode in ("board_update_dashboard", "update_dashboard_files"):
-            script = os.path.join(repo, "board_update_dashboard.py")
-            if not os.path.exists(script):
-                raise FileNotFoundError(f"board_update_dashboard.py missing in {repo}")
-            end = env("END") or today
-            start = env("START")
-            if not start:
-                days = int(env("DAYS", "31"))
-                start = (dt.date.fromisoformat(end) - dt.timedelta(days=days - 1)).isoformat()
-            cmd = [
-                "python3", "board_update_dashboard.py",
-                "--field", field,
-                "--disease", disease,
-                "--start", start,
-                "--end", end,
-                "--days", env("DAYS", "31"),
-                "--warm-start", env("WARM_START", season_start_for(end)),
-            ]
-            if env("DB_PATH"):
-                cmd += ["--db", env("DB_PATH")]
-            if env("OUTPUT_DIR"):
-                cmd += ["--output-dir", env("OUTPUT_DIR")]
-            if env("SKIP_PREDICT", "").lower() == "true":
-                cmd.append("--skip-predict")
-            if env("SKIP_MODEL_REFRESH", "").lower() == "true":
-                cmd.append("--skip-model-refresh")
-            if env("SKIP_FILL_GAPS", "").lower() == "true":
-                cmd.append("--skip-fill-gaps")
-            if env("SKIP_FORECAST", "").lower() == "true":
-                cmd.append("--skip-forecast")
-            if env("ALLOW_FALLBACK_PLOT", "").lower() == "true":
-                cmd.append("--allow-fallback-plot")
-            result = run(repo, cmd, timeout=int(env("TIMEOUT", "900")))
-            if isinstance(result.get("stdout"), dict) and isinstance(result["stdout"].get("plot"), str):
-                plot = result["stdout"]["plot"]
-                if plot and not os.path.isabs(plot):
-                    result["stdout"]["plot"] = os.path.join(repo, plot)
-            status = "success" if result["ok"] and isinstance(result.get("stdout"), dict) and result["stdout"].get("ok") else "error"
+            result = board_update(repo, disease, field, today)
+            status = "success" if board_update_done(result) else "error"
 
         elif mode == "cron_daily":
             result = locked_daily_update(repo, disease, field, today)
@@ -782,6 +865,12 @@ def main():
             neighbours_path = os.path.join(repo, env("NEIGHBOURS_FILE", "neighbours.yaml"))
             result = file_summary(neighbours_path)
             status = "success" if result["exists"] else "error"
+
+        elif mode == "predict_period" and not starts_here(repo, "predict_period.py"):
+            # The board's own program reads what the daily refresh stored.
+            result = board_plot(repo, disease, field)
+            result["program"] = "board_plot"
+            status = "success" if result["ok"] else "error"
 
         elif mode == "predict_period":
             key = env("KEY", "board_report")

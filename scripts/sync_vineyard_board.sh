@@ -65,6 +65,10 @@ scp_board "$ROOT_DIR/scripts/S32vineyard_guard_crond" "$BOARD:/tmp/S32vineyard_g
 scp_board "$ROOT_DIR/scripts/migrate_grapevine_black_rot_scope.py" "$BOARD:/tmp/migrate_grapevine_black_rot_scope.py"
 scp_board "$ROOT_DIR/tasks/028_proactive_field_reflection.yaml" "$BOARD:/tmp/028_proactive_field_reflection.yaml"
 
+# Only programs that start on a board are copied. A board has Python and no
+# pandas: the field repository's programs that need pandas (daily_update.py,
+# predict_period.py, rossi.py, powdery_mildew.py, agent_dashboard.py and the
+# plot_ ones) stay on the computer, and the board_ ones do their work there.
 if [ -d "$GOIDANICH_ROOT" ]; then
   echo "syncing board-safe Goidanich runtime from $GOIDANICH_ROOT"
   ssh_board "$BOARD" 'rm -rf /tmp/goidanich_sync && mkdir -p /tmp/goidanich_sync'
@@ -75,7 +79,6 @@ if [ -d "$GOIDANICH_ROOT" ]; then
     board_update_dashboard.py \
     black_rot.py \
     calendar_entries.py \
-    daily_update.py \
     dashboard_publish.py \
     disease_tasks.py \
     disease_tasks.yaml \
@@ -85,11 +88,9 @@ if [ -d "$GOIDANICH_ROOT" ]; then
     goidanich_agent.py \
     personalized_model.py \
     personalized_predict.py \
-    powdery_mildew.py \
     powdery_uc.py \
     product_catalog.py \
     record_feedback.py \
-    rossi.py \
     season_gate.py \
     season_history.py \
     site_builder.py \
@@ -250,6 +251,18 @@ if [ -d /tmp/goidanich_sync ]; then
     cp "$module" "/root/.picoclaw/workspace/goidanich/$(basename "$module")"
   done
 fi
+
+# A board keeps only programs that start on it. One that needs pandas, left
+# by an earlier copy, is put aside in the board's backup folder.
+aside="/root/.picoclaw/workspace/backup/$(date +%Y%m%d)_needs_pandas"
+for module in daily_update.py predict_period.py rossi.py powdery_mildew.py \
+  agent_dashboard.py plot_agent.py plot_rossi.py
+do
+  if [ -f "/root/.picoclaw/workspace/goidanich/$module" ]; then
+    mkdir -p "$aside"
+    mv "/root/.picoclaw/workspace/goidanich/$module" "$aside/$module"
+  fi
+done
 
 if [ -f /root/.picoclaw/workspace/goidanich/agent_config.yaml ]; then
   python3 /root/.picoclaw/workspace/scripts/migrate_grapevine_black_rot_scope.py \

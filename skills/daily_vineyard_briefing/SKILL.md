@@ -109,9 +109,12 @@ forecast projection window. Do not expand this into the winter cold period for
 farmer-facing disease reports unless the user explicitly asks for a season or
 historical report.
 
-The canonical plot is the rich May-9 `predict_period.py` /
-`agent_dashboard.py` PNG: full title, rain, model lines, accumulated infection
-lines, forecast projection window, local meteorology, and status panel. A
+The canonical plot is the rich dashboard PNG: full title, rain, model lines,
+accumulated infection lines, forecast projection window, local meteorology,
+and status panel. On a board it is drawn by the board's own program
+(`vineyard-disease-risk mode=board_update_dashboard`), which needs no pandas;
+`predict_period.py` and `agent_dashboard.py` draw the same on a computer that
+has pandas and are not on a board. A
 simple fallback PNG must not be presented to the farmer as the finished
 dashboard.
 
@@ -134,14 +137,13 @@ For user-requested Telegram delivery, call with `notify=true` and
 fields as `standard_report`.
 
 If any model layer is missing, `standard_report` must use
-`vineyard-disease-risk mode=board_update_dashboard`, which is a compatibility
-alias for the May-9 `predict_period.py` dashboard path, then compose the report
+`vineyard-disease-risk mode=board_update_dashboard`, the board's own program
+for every model layer and the dashboard, then compose the report
 from the repaired status. "not available" is only valid after this refresh path
 fails and the JSON includes that failure evidence.
 
-For `powdery_mildew`, use the May-9 `predict_period.py` / `agent_dashboard.py`
-path so the UC/Gubler-Thomas and PMI layers are plotted in the same style as
-the reference dashboards.
+For `powdery_mildew`, use the same `board_update_dashboard` mode: it plots
+the UC/Gubler-Thomas and PMI layers in the style of the reference dashboards.
 
 The skill writes a farmer notification package by default; picoClaw's existing
 Telegram transport reads the outbox payload and must send the PNG as a photo

@@ -5024,16 +5024,29 @@ def mode_remember(connection, params):
     return {"status": "success", "confirmed": confirmed, "source_ref": source_ref}
 
 
+# Compost, manure and fertilizer: soil work, with no product catalogue and no season.
+SOIL_AMENDMENT_TOKENS = (
+    "fertil", "abon", "adob", "compost", "esmena", "enmienda", "fems", "estiercol", "estiércol", "manure",
+)
+PLANT_PROTECTION_TOKENS = (
+    "spray", "tractament", "tratamiento", "fungic", "copper", "coure", "cobre", "sofre", "azufre",
+)
+APPLIED_TOKENS = ("aplicat", "aplicado")
+
+
 def infer_operation_type(raw_text):
     text = str(raw_text or "").lower()
+    # "Applied" does not say what was applied. With compost or manure in the
+    # sentence it is soil work unless a plant-protection product is named too.
+    amendment = any(token in text for token in SOIL_AMENDMENT_TOKENS)
     patterns = (
-        ("treatment", ("spray", "tractament", "tratamiento", "aplicat", "aplicado", "fungic", "copper", "sofre", "azufre")),
+        ("treatment", PLANT_PROTECTION_TOKENS if amendment else PLANT_PROTECTION_TOKENS + APPLIED_TOKENS),
         ("inspection", ("inspect", "scout", "revisat", "revisado", "dosser net", "canopy clean")),
         ("pruning", ("prun", "poda", "esporga")),
         ("mowing", ("mow", "sega", "desbross", "desbro")),
         ("soil_work", ("till", "cultivat", "llaur", "laboreo", "subsol")),
         ("irrigation", ("irrig", "regat", "riego")),
-        ("fertilization", ("fertil", "abon", "compost", "esmena")),
+        ("fertilization", SOIL_AMENDMENT_TOKENS),
         ("cover_crop", ("cover crop", "coberta vegetal", "cubierta vegetal", "sown", "sembr")),
         ("harvest", ("harvest", "verema", "vendimia", "collita")),
         ("planting", ("planting", "plantat", "plantado", "replant")),

@@ -86,6 +86,10 @@ fertilization, cover crop, harvest, planting, or sensor installation) use
 `proactive-field-agent mode=draft_operation`, followed by
 `mode=record_operation confirmed=true` only after the farmer confirms the
 field, date and structured details.
+Compost, manure and fertilizer are fertilization, on any day of the year, also
+when the farmer says they "applied" it. Only a named plant-protection product
+makes a treatment; if `farmer-feedback-capture` answers `status: redirect`,
+follow its route.
 
 Use `mode=investigate` to run the board's own bounded analyses over stored
 evidence before asking the farmer anything. Each finding carries its question,

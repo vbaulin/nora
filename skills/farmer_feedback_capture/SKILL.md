@@ -85,6 +85,15 @@ mode=proposal_context`. Pass its `field` and `disease` to this skill only when
 it resolves exactly one disease. If it returns `confirmation_required`, ask
 that question and do not write.
 
+## Compost and fertilizer are not treatments
+
+A message about compost, manure or fertilizer that names no plant-protection
+product comes back as `status: redirect` with `route: proactive-field-agent`,
+`next_mode: draft_operation` and `operation_type: fertilization`. Nothing is
+written. Call that mode with the same raw text. Soil work has no product
+catalogue and no season rule: compost spread in January is recorded like any
+other field operation.
+
 ## An answer about several fields
 
 `field` may hold several field ids separated by commas. That is what

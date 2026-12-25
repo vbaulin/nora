@@ -450,6 +450,31 @@ NOT_TREATED_WORDS = (
 )
 
 
+# Compost, manure and fertilizer are soil work, not plant protection.
+SOIL_AMENDMENT_WORDS = (
+    "fertil", "abon", "adob", "compost", "esmena", "enmienda", "fems", "estiercol", "estiércol", "manure",
+)
+PLANT_PROTECTION_WORDS = (
+    "treated", "treatment", "spray", "tractat", "tractament", "tratado", "traté", "tratamiento",
+    "sulfat", "pulveritz", "fungic", "copper", "coure", "cobre", "sofre", "azufre", "sulfur", "sulphur",
+)
+
+
+def soil_amendment_only(text):
+    """A sentence about compost, manure or fertilizer that names no plant protection.
+
+    "I applied compost" reads as a treatment by its verb alone. It is not
+    one: it has no product in the catalogue and no season, and the field
+    agent keeps it with the other field operations.
+    """
+    lower = str(text or "").lower()
+    if not any(word in lower for word in SOIL_AMENDMENT_WORDS):
+        return False
+    if any(word in lower for word in PLANT_PROTECTION_WORDS):
+        return False
+    return infer_feedback_type(text) in ("treatment", "")
+
+
 def says(lower, words):
     """Whole words only: "taca" is a spot, "atacat" is not."""
     return any(re.search(rf"(?<!\w){re.escape(word)}(?!\w)", lower) for word in words)
@@ -842,6 +867,22 @@ def direct_env_from_existing():
 def main():
     raw = env("RAW_TEXT") or env("MESSAGE") or env("TEXT")
     confirmed = env("CONFIRMED", "false").lower() in {"1", "true", "yes", "confirm", "confirmed", "sí", "si"}
+
+    if raw and soil_amendment_only(raw):
+        print(json.dumps({
+            "status": "redirect",
+            "mode": "parse_farmer_feedback",
+            "route": "proactive-field-agent",
+            "next_mode": "draft_operation",
+            "operation_type": "fertilization",
+            "raw_text": raw,
+            "reason": (
+                "Compost, manure and fertilizer are soil work, not a plant-protection treatment: "
+                "no product catalogue and no season rule apply. Record it as a field operation."
+            ),
+            "written": False,
+        }, ensure_ascii=False))
+        return
 
     if raw:
         draft, missing, confirmation = parse_raw_feedback(raw)

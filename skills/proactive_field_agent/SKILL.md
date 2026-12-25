@@ -135,7 +135,9 @@ If required disease state is absent or stale, create an internal
 - `draft_operation` / `record_operation`: structure and confirm general field
   operations such as pruning, mowing, soil work, irrigation, fertilization,
   cover-crop work or harvest. Treatments and disease inspections are redirected
-  to `farmer-feedback-capture`.
+  to `farmer-feedback-capture`. Compost, manure and fertilizer are
+  `fertilization`, on any day of the year, also when the farmer says they
+  "applied" it; only a named plant-protection product makes a treatment.
 - `remember`: store a farmer-confirmed or locally observed fact with provenance.
 - `notify`: package an existing pending proposal through `farmer-notify`.
 - `self_test`: validate SQLite integrity, configured-field discovery, disease

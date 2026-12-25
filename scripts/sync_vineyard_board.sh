@@ -74,6 +74,7 @@ if [ -d "$GOIDANICH_ROOT" ]; then
     board_rossi.py \
     board_update_dashboard.py \
     black_rot.py \
+    calendar_entries.py \
     daily_update.py \
     dashboard_publish.py \
     disease_tasks.py \
@@ -92,10 +93,12 @@ if [ -d "$GOIDANICH_ROOT" ]; then
     season_gate.py \
     season_history.py \
     site_builder.py \
+    site_messages.py \
     stations.py \
     supabase_sync.py \
     train_personalized_model.py \
-    validate_shared_model.py
+    validate_shared_model.py \
+    winter_pressure.py
   do
     if [ -f "$GOIDANICH_ROOT/$module" ]; then
       scp_board "$GOIDANICH_ROOT/$module" "$BOARD:/tmp/goidanich_sync/$module"

@@ -60,6 +60,7 @@ echo "syncing deterministic Vineyard Guard scheduler scripts"
 scp_board "$ROOT_DIR/scripts/vineyard_guard_cron.py" "$BOARD:/tmp/vineyard_guard_cron.py"
 scp_board "$ROOT_DIR/scripts/vineyard_guard_tick.sh" "$BOARD:/tmp/vineyard_guard_tick.sh"
 scp_board "$ROOT_DIR/scripts/telegram_outbox_sender.py" "$BOARD:/tmp/telegram_outbox_sender.py"
+scp_board "$ROOT_DIR/scripts/telegram_person.py" "$BOARD:/tmp/telegram_person.py"
 scp_board "$ROOT_DIR/scripts/S32vineyard_guard_crond" "$BOARD:/tmp/S32vineyard_guard_crond"
 scp_board "$ROOT_DIR/scripts/migrate_grapevine_black_rot_scope.py" "$BOARD:/tmp/migrate_grapevine_black_rot_scope.py"
 scp_board "$ROOT_DIR/tasks/028_proactive_field_reflection.yaml" "$BOARD:/tmp/028_proactive_field_reflection.yaml"
@@ -227,6 +228,7 @@ mkdir -p /root/.picoclaw/workspace/scripts /etc/crontabs
 cp /tmp/vineyard_guard_cron.py /root/.picoclaw/workspace/scripts/vineyard_guard_cron.py
 cp /tmp/vineyard_guard_tick.sh /root/.picoclaw/workspace/scripts/vineyard_guard_tick.sh
 cp /tmp/telegram_outbox_sender.py /root/.picoclaw/workspace/scripts/telegram_outbox_sender.py
+cp /tmp/telegram_person.py /root/.picoclaw/workspace/scripts/telegram_person.py
 cp /tmp/S32vineyard_guard_crond /etc/init.d/S32vineyard_guard_crond
 cp /tmp/migrate_grapevine_black_rot_scope.py /root/.picoclaw/workspace/scripts/migrate_grapevine_black_rot_scope.py
 cp /tmp/028_proactive_field_reflection.yaml /root/nano-os-agent/tasks/028_proactive_field_reflection.yaml
@@ -234,6 +236,7 @@ chmod +x \
   /root/.picoclaw/workspace/scripts/vineyard_guard_cron.py \
   /root/.picoclaw/workspace/scripts/vineyard_guard_tick.sh \
   /root/.picoclaw/workspace/scripts/telegram_outbox_sender.py \
+  /root/.picoclaw/workspace/scripts/telegram_person.py \
   /root/.picoclaw/workspace/scripts/migrate_grapevine_black_rot_scope.py \
   /etc/init.d/S32vineyard_guard_crond
 

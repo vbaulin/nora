@@ -15,6 +15,8 @@ SKILLS = "/root/.picoclaw/workspace/skills"
 # Disease warnings read a seven-day forecast, so they resume a week before the
 # first field's season opens.
 SEASON_FORECAST_LEAD_DAYS = 7
+# The local hours in which the website's messages may reach the grower.
+SITE_MESSAGE_HOURS = ("08:00", "21:00")
 
 
 def run_json(command, payload=None, env=None, timeout=1200, cwd=None):
@@ -627,6 +629,59 @@ def mode_supabase(args):
     return 0
 
 
+def call_site_messages(*arguments):
+    return run_json(
+        [sys.executable, os.path.join(REPO, "site_messages.py"), *arguments],
+        timeout=240,
+        cwd=REPO,
+    )
+
+
+def mode_messages(args):
+    """Hand the website's new messages for the grower to the outbox.
+
+    The website keeps short messages for a grower: a provider proposes a day,
+    a cellar agrees a harvest day. They go to the grower's own chat and to
+    nobody else, between 08:00 and 21:00, all year: they are appointments, not
+    disease warnings, and the silence of winter does not cover them. A message
+    counts as handed over once it is in the outbox, so one that could not be
+    packaged is fetched again.
+    """
+    fetched = call_site_messages("--fetch")
+    found = fetched.get("stdout") or {}
+    if not fetched["ok"] or found.get("status") not in {"ok", "no_key"}:
+        print("The website's messages could not be fetched.")
+        print(fetched.get("stderr") or json.dumps(found, ensure_ascii=False)[:800])
+        return 1
+    if found.get("status") == "no_key" or not found.get("count"):
+        return 0
+    # The website's name, as the field repository gives it, heads the text.
+    sender = str(found.get("title") or "").strip()
+    text = str(found.get("text") or "").strip()
+    notification = call_farmer_notify({
+        "title": sender or "Messages",
+        "message": f"{sender}\n\n{text}" if sender else text,
+        "dispatch_role": "site_messages",
+        "audience": "person",
+        "send_window": list(SITE_MESSAGE_HOURS),
+        "language": found.get("language") or "",
+        "outbox_dir": args.outbox,
+        "channel": "picoclaw_telegram",
+    })
+    packaged = notification.get("stdout") or {}
+    if not notification["ok"] or packaged.get("status") not in {"success", "skipped_duplicate"}:
+        print("The website's messages could not be packaged.")
+        print(notification.get("stderr") or json.dumps(packaged, ensure_ascii=False)[:800])
+        return 1
+    remembered = call_site_messages("--handed-over", ",".join(found.get("message_ids") or []))
+    if not remembered["ok"]:
+        print("The website's messages are in the outbox but could not be marked as handed over.")
+        print(remembered.get("stderr") or json.dumps(remembered.get("stdout"), ensure_ascii=False)[:800])
+        return 1
+    print(f"{found['count']} message(s) of the website are in the outbox for the grower's own chat.")
+    return 0
+
+
 def mode_proactive(args):
     result = call_proactive({
         "mode": "tick",
@@ -755,7 +810,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "mode",
-        choices=["supabase", "refresh", "alert", "black-rot", "proactive", "research", "history"],
+        choices=["supabase", "refresh", "alert", "black-rot", "proactive", "research", "history", "messages"],
     )
     parser.add_argument("--days", type=int, default=31)
     parser.add_argument("--outbox", default="/tmp/picoclaw_outbox")
@@ -782,6 +837,8 @@ def main():
         return mode_research(args)
     if args.mode == "history":
         return mode_history(args)
+    if args.mode == "messages":
+        return mode_messages(args)
     return mode_alert(args)
 
 

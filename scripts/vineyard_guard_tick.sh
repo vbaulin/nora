@@ -237,6 +237,11 @@ daily_pipeline_locked() {
     return 1
 }
 
+# Whether the person this board works for has a chat of their own with the bot.
+person_chat_set() {
+    [ -f "$TELEGRAM_ENV" ] && grep -Eq "^(export )?TELEGRAM_PERSON_CHAT_ID=[\"']?[0-9]" "$TELEGRAM_ENV"
+}
+
 send_pending() {
     if [ ! -f "$TELEGRAM_ENV" ] || [ ! -x "$SENDER" ]; then
         return 0
@@ -249,7 +254,7 @@ send_pending() {
     fi
     # shellcheck disable=SC1090
     . "$TELEGRAM_ENV"
-    export TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID TELEGRAM_CHAT_IDS
+    export TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID TELEGRAM_CHAT_IDS TELEGRAM_PERSON_CHAT_ID
     export PICOCLAW_CONFIG PICOCLAW_TELEGRAM_INCLUDE_ALLOW_FROM
     "$SENDER" --once --outbox "$OUTBOX" >> "$LOG" 2>&1 || true
 }
@@ -344,6 +349,17 @@ fi
 # the season history takes one step (a past season from the public archive, or
 # today's refresh of the current one) so the studies can compare periods and
 # sites; once complete, a step only refreshes the current season each day.
+# The website's messages for the grower (a provider proposes a day, a cellar
+# agrees a harvest day) are fetched every half hour between 08:00 and 21:00,
+# all year, and only on a board whose grower has a chat of their own. It is
+# one short request, and it takes the place of this tick's idle duty.
+if [ "$daily_task_ran" -eq 0 ] \
+        && [ "$local_minute_of_day" -ge 480 ] && [ "$local_minute_of_day" -lt 1260 ] \
+        && person_chat_set && interval_due messages 1800; then
+    daily_task_ran=1
+    run_interval messages 1800 "$SCRIPT" messages || tick_status=$?
+fi
+
 if [ "$daily_task_ran" -eq 0 ]; then
     case "$local_hm" in
         075[0-9]|08[0-4][0-9]|170[0-9]|171[0-4])

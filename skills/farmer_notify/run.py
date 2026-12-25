@@ -91,6 +91,10 @@ def main():
     meta_keys = (
         "delivery_group",
         "dispatch_role",
+        # "person": only the own chat of the person this device works for.
+        "audience",
+        # ["08:00", "21:00"]: the local hours in which it may be sent.
+        "send_window",
         "field",
         "field_scope",
         "disease",

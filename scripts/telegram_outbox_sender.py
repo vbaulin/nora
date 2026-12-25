@@ -92,6 +92,69 @@ def resolve_recipients(chat_id=None, chat_ids=None, config_path=None, include_al
     return unique
 
 
+PERSON = "person"
+
+
+def private_chat(chat_id):
+    """Whether a chat is one person's own chat with the bot.
+
+    Telegram numbers a person's chat with a positive number, and a group, a
+    supergroup or a channel with a negative one.
+    """
+    return bool(re.fullmatch(r"\d+", str(chat_id or "").strip()))
+
+
+def person_chat_id():
+    """The own chat of the person this device works for, or None.
+
+    The grower of a vineyard, the master of a cellar. It is one line in the
+    Telegram settings of the device, TELEGRAM_PERSON_CHAT_ID, and never a group.
+    """
+    chat_id = str(os.environ.get("TELEGRAM_PERSON_CHAT_ID") or "").strip()
+    return chat_id if private_chat(chat_id) else None
+
+
+def audience_of(payload):
+    return payload.get("audience") or (payload.get("meta") or {}).get("audience") or ""
+
+
+def recipients_for(payload, recipients):
+    """Who a payload goes to.
+
+    A payload marked for the person goes to that person's own chat and to
+    nobody else, whoever else the device writes to. Without such a chat it
+    goes to nobody.
+    """
+    if audience_of(payload) != PERSON:
+        return recipients
+    chat_id = person_chat_id()
+    return [chat_id] if chat_id else []
+
+
+def minutes_of(clock):
+    hours, minutes = str(clock).strip().split(":", 1)
+    return int(hours) * 60 + int(minutes)
+
+
+def within_send_window(payload, now=None):
+    """Whether the local hour allows sending a payload that names its hours.
+
+    ``send_window`` is two local times, for example ["08:00", "21:00"]. A
+    payload without one may go at any hour, and so may one whose window cannot
+    be read: a message must not be lost to a slip in its own header.
+    """
+    window = payload.get("send_window") or (payload.get("meta") or {}).get("send_window")
+    if not isinstance(window, (list, tuple)) or len(window) != 2:
+        return True
+    try:
+        start, end = minutes_of(window[0]), minutes_of(window[1])
+    except ValueError:
+        return True
+    moment = time.localtime(now)
+    minute = moment.tm_hour * 60 + moment.tm_min
+    return start <= minute < end if start <= end else minute >= start or minute < end
+
+
 def encode_multipart(fields, files):
     boundary = "----picoclaw-" + uuid.uuid4().hex
     body = bytearray()
@@ -218,7 +281,7 @@ def reconcile_proposal_receipt(payload):
 
 
 def delivery_due(payload):
-    return float(payload.get("next_attempt_at") or 0) <= time.time()
+    return float(payload.get("next_attempt_at") or 0) <= time.time() and within_send_window(payload)
 
 
 def failed_before_send(error):
@@ -421,6 +484,10 @@ def send_payload_to_recipients(path, token, recipients, dry_run=False, timeout=9
 
 def _send_payload_to_recipients(path, token, recipients, dry_run=False, timeout=90):
     payload = load_payload(path)
+    if audience_of(payload) == PERSON:
+        recipients = recipients_for(payload, recipients)
+        if not recipients:
+            raise RuntimeError("this message is for the person's own chat, and none is set on this device")
     if payload.get("delivery"):
         if not payload.get("recipient_chat_ids"):
             if not recipients:
@@ -663,7 +730,7 @@ def main():
     ).lower() not in {"0", "false", "no"}
     recipients = resolve_recipients(
         args.chat_id,
-        args.chat_ids,
+        [args.chat_ids, person_chat_id()],
         args.config,
         include_allow_from=include_allow_from,
     )
@@ -674,7 +741,7 @@ def main():
     if not recipients:
         print(json.dumps({
             "ok": False,
-            "error": "no Telegram recipients configured; set TELEGRAM_CHAT_ID/TELEGRAM_CHAT_IDS or numeric allow_from",
+            "error": "no Telegram recipients configured; set TELEGRAM_PERSON_CHAT_ID, TELEGRAM_CHAT_ID/TELEGRAM_CHAT_IDS or numeric allow_from",
         }))
         return 1
     if not args.dry_run and not args.token:

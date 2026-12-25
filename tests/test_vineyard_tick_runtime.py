@@ -28,7 +28,7 @@ echo delivery >> "$TEST_COMMANDS"
 """)
         self.executable(scripts / "date", """#!/bin/sh
 case "$1" in
-    +%H%M) echo 0900 ;;
+    +%H%M) echo "${TEST_HM:-0900}" ;;
     +%Y-%m-%d) echo "${TEST_DATE:-2026-09-09}" ;;
     +%s) echo "${TEST_EPOCH:-1788944400}" ;;
     *) echo 2026-09-09T09:00:00+02:00 ;;
@@ -139,6 +139,43 @@ esac
         result, commands = self.tick()
         self.assertEqual(commands[-2:], ["research", "delivery"])
         self.assertEqual(commands.count("history"), 1)
+
+    def daily_duties_done(self):
+        for task in ("supabase", "refresh", "alert", "proactive"):
+            (self.state / f".cron_{task}_2026-09-09.done").touch()
+
+    def test_the_websites_messages_are_fetched_for_a_person_with_a_chat_of_their_own(self):
+        self.daily_duties_done()
+        Path(self.env["TELEGRAM_ENV_FILE"]).write_text("TELEGRAM_BOT_TOKEN=x\nTELEGRAM_PERSON_CHAT_ID=4242\n")
+        result, commands = self.tick()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # One short request, in place of this tick's idle duty.
+        self.assertEqual(commands, ["messages", "delivery"])
+        # Not again within the half hour: the next tick goes back to research.
+        result, commands = self.tick()
+        self.assertEqual(commands, ["messages", "delivery", "research", "delivery"])
+
+    def test_without_a_chat_of_their_own_nothing_is_fetched(self):
+        self.daily_duties_done()
+        for content in ("", "TELEGRAM_CHAT_ID=4242\nTELEGRAM_CHAT_IDS=-100777\n", "TELEGRAM_PERSON_CHAT_ID=\n",
+                        "TELEGRAM_PERSON_CHAT_ID=-100777\n", "# TELEGRAM_PERSON_CHAT_ID=4242\n"):
+            Path(self.env["TELEGRAM_ENV_FILE"]).write_text(content)
+            result, commands = self.tick()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("messages", commands, content)
+
+    def test_the_websites_messages_are_not_fetched_at_night(self):
+        self.daily_duties_done()
+        (self.state / ".cron_proactive_evening_2026-09-09.done").touch()
+        Path(self.env["TELEGRAM_ENV_FILE"]).write_text("TELEGRAM_PERSON_CHAT_ID=4242\n")
+        for clock in ("2100", "2330", "0000", "0745"):
+            self.env["TEST_HM"] = clock
+            result, commands = self.tick()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("messages", commands, clock)
+        self.env["TEST_HM"] = "2055"
+        result, commands = self.tick()
+        self.assertIn("messages", commands)
 
     def test_nothing_runs_while_the_clock_is_unset(self):
         # A board that booted without a network still believes it is 1970.

@@ -179,7 +179,47 @@ Run the analyses without contacting anyone:
 printf '%s' '{"mode":"investigate"}' | /root/nano-os-agent/skills/proactive_field_agent/run.sh
 ```
 
+## The Person's Own Chat
+
+Each board works for one person: the grower of its vineyard. That person has a
+private chat with the board's bot. There they receive what the board sends and
+can answer it; a bot always receives every message of a private chat.
+
+The chat is one line of `/root/.picoclaw/telegram.env`,
+`TELEGRAM_PERSON_CHAT_ID`, set with `scripts/telegram_person.py` on the board:
+
+```text
+telegram_person.py allow NAME     let this Telegram user talk to the bot
+                                  (then restart the gateway)
+telegram_person.py find           after they wrote to the bot once: record their chat
+telegram_person.py drop-groups    stop writing to group chats
+telegram_person.py status         how many chats are set; no number or name is shown
+```
+
+`find` takes the one private chat that somebody not yet known opened during the
+last day. A group can never be the person's chat.
+
+A message marked `"audience": "person"` goes to that chat and to nobody else,
+whoever else the board writes to. A message with `"send_window": ["08:00",
+"21:00"]` is held outside those local hours and sent when they open.
+
+### Messages of the grower's website
+
+A grower's website can keep short messages for them: a provider proposes a day for
+the pruning, a cellar agrees a harvest day. Every half hour between 08:00 and
+21:00 the tick runs `vineyard_guard_cron.py messages`: it asks the Goidanich
+checkout for the messages not handed over yet (`site_messages.py --fetch`),
+packages them as one text for the person's own chat, and reports them as
+handed over. The website's name, as the checkout gives it, heads the text.
+These are appointments, not disease warnings, so they also go out from October
+to March. Nothing is fetched on a board without `TELEGRAM_PERSON_CHAT_ID`, and
+nothing is asked of the website before the board has its key. An answer is
+given on the person's page of the website, not in the chat.
+
 ## Telegram Groups
+
+The boards do not need a group: each person has a chat of their own. What
+follows explains how a bot behaves in one, for a device that uses a group.
 
 A bot in a Telegram group does not receive every message, and no board-side
 configuration changes that. Telegram enables **privacy mode** by default, and a

@@ -25,6 +25,7 @@ risk_alert_policy
 farmer_report_compose
 farmer_notify
 farmer_feedback_capture
+observation_time
 report_guard
 vineyard_guard_scheduler
 vineyard_model_explainer
@@ -140,6 +141,7 @@ for skill in \
   farmer_report_compose \
   farmer_notify \
   farmer_feedback_capture \
+  observation_time \
   report_guard \
   vineyard_guard_scheduler \
   vineyard_model_explainer \
@@ -161,6 +163,7 @@ for pair in \
   farmer-report-compose:farmer_report_compose \
   farmer-notify:farmer_notify \
   farmer-feedback-capture:farmer_feedback_capture \
+  observation-time:observation_time \
   report-guard:report_guard \
   vineyard-guard-scheduler:vineyard_guard_scheduler \
   vineyard-model-explainer:vineyard_model_explainer \
@@ -238,6 +241,7 @@ case "$1" in
       farmer_report_compose \
       farmer_notify \
       farmer_feedback_capture \
+      observation_time \
       report_guard \
       vineyard_guard_scheduler \
       vineyard_model_explainer \
@@ -260,6 +264,7 @@ case "$1" in
       farmer-report-compose:farmer_report_compose \
       farmer-notify:farmer_notify \
       farmer-feedback-capture:farmer_feedback_capture \
+      observation-time:observation_time \
       report-guard:report_guard \
       vineyard-guard-scheduler:vineyard_guard_scheduler \
       vineyard-model-explainer:vineyard_model_explainer \
@@ -288,6 +293,7 @@ case "$1" in
       farmer_report_compose \
       farmer_notify \
       farmer_feedback_capture \
+      observation_time \
       report_guard \
       vineyard_guard_scheduler \
       vineyard_model_explainer \
@@ -327,6 +333,7 @@ for old, new in {
     "risk_alert_policy": "risk-alert-policy",
     "farmer_report_compose": "farmer-report-compose",
     "farmer_feedback_capture": "farmer-feedback-capture",
+    "observation_time": "observation-time",
     "farmer_notify": "farmer-notify",
     "report_guard": "report-guard",
     "vineyard_guard_scheduler": "vineyard-guard-scheduler",

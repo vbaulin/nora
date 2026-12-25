@@ -28,6 +28,10 @@ parameters:
     type: string
   - name: observed_at
     type: string
+  - name: now
+    type: string
+  - name: timezone
+    type: string
   - name: product
     type: string
   - name: product_number
@@ -91,6 +95,33 @@ Do not default an ambiguous inspection reply to downy mildew. Explicit
 `cap símptoma` and `fals avís`, Spanish `sin síntomas` and `falsa alarma`, and
 their English equivalents are valid outcomes. If disease or field cannot be
 resolved from the message/current proposal, ask before writing.
+
+## The day of the observation
+
+A record belongs to the day the farmer saw or did the thing, not to the day
+the message was typed. The day is worked out by the shared `observation-time`
+skill and is part of every confirmation.
+
+- The `draft` carries `observed_day`, `observed_at` and `observed_at_source`:
+  `stated` (the farmer named the day: "ahir", "el martes", "12/05"), `given`
+  (you passed `observed_at`), or `assumed` (no day was named, so the day of
+  the message is proposed).
+- The `confirmation_question` ends with the day, for example
+  `Dia: dimecres 13/05/2026 (heu dit «ahir»).` Always show the farmer that
+  line. When the day was only assumed the line says so and invites a
+  correction.
+- If `missing` contains `observation_day`, the message named several days or
+  a day that has not come. Ask which day it was. Nothing is written.
+- In the confirming call pass `observed_at=<draft.observed_day>`, so that
+  "yesterday" still means the day the farmer was shown if the confirmation
+  arrives after midnight. If the farmer corrects the day, pass the corrected
+  day instead, as `YYYY-MM-DD`.
+- Pass `now` (ISO) when you know when the farmer's message was sent and it
+  was not just now. `timezone` defaults to the device's local time.
+
+The stored record says where its day came from (`observed_at_source`:
+`stated`, `given`, or `message_day` when no day was named), and when it was
+typed. Never guess a day yourself and pass it as `observed_at`.
 
 ## Treatment normalization
 

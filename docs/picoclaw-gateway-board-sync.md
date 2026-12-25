@@ -102,6 +102,7 @@ risk_alert_policy
 farmer_report_compose
 farmer_notify
 farmer_feedback_capture
+observation_time
 report_guard
 vineyard_guard_scheduler
 vineyard_model_explainer

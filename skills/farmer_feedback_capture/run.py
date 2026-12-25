@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import importlib.util
 import json
 import os
 import re
@@ -397,6 +398,57 @@ def feedback_language(text):
     return "en"
 
 
+def observation_time():
+    """Nora's shared reader of "when did it happen".
+
+    It is a skill of its own, beside this one. On an installation that does
+    not have it yet the feedback is taken as before, without a day.
+    """
+    here = os.path.abspath(__file__)
+    for start in (here, os.path.realpath(here)):
+        path = os.path.join(os.path.dirname(os.path.dirname(start)), "observation_time", "run.py")
+        if not os.path.exists(path):
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location("observation_time", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+        except Exception:
+            return None
+    return None
+
+
+def observed_day(text, language):
+    """The day the farmer's words are about, with the line that shows it."""
+    module = observation_time()
+    if module is None:
+        return None
+    try:
+        when = module.resolve(text, env("NOW") or None, env("TIMEZONE") or None, env("OBSERVED_AT") or None)
+        when["line"] = module.line(when, language)
+        return when
+    except Exception:
+        return None
+
+
+def observation_env(draft):
+    """What the record is told about its day.
+
+    A day the farmer named, or one the caller passed, is handed on. When no
+    day was named the record keeps its own clock, as it always did, and the
+    label says that the farmer saw that day before confirming.
+    """
+    source = draft.get("observed_at_source")
+    if not source:
+        return {}
+    told = {"SKILL_OBSERVED_AT_SOURCE": "message_day" if source == "assumed" else source}
+    named_another_moment = not draft.get("observed_on_message_day") or draft.get("observed_precision") == "minute"
+    if source in ("stated", "given") and draft.get("observed_at") and named_another_moment:
+        told["SKILL_OBSERVED_AT"] = draft["observed_at"]
+    return told
+
+
 def parse_raw_feedback(text):
     language = feedback_language(text)
     inferred_field, configured_fields = infer_field(text)
@@ -439,6 +491,9 @@ def parse_raw_feedback(text):
             missing.append("product_catalog_confirmation")
         if not area_ha and not all_product_doses_per_ha:
             missing.append("treated_area")
+    when = observed_day(text, language)
+    if when and when["needs_question"]:
+        missing.append("observation_day")
 
     draft = {
         "field": inferred_field,
@@ -455,6 +510,16 @@ def parse_raw_feedback(text):
         "products_json": json.dumps(products, ensure_ascii=False),
         "notes": text.strip(),
     }
+    if when:
+        draft.update({
+            "observed_day": when["day"],
+            "observed_at": when["observed_at"],
+            "observed_at_source": when["source"],
+            "observed_precision": when["precision"],
+            "observed_on_message_day": when["is_message_day"],
+            "observed_day_line": when["line"],
+        })
+    day_text = f" {when['line']}" if when else ""
 
     copy = {
         "ca": {
@@ -508,7 +573,7 @@ def parse_raw_feedback(text):
             f"field={draft['field'] or '<missing>'}; disease={disease}; "
             f"area={area_display or '<missing>'}; products={product_summary or '<missing>'}; "
             f"water={water_volume or '<missing>'}; method={draft['method'] or '<missing>'}."
-            f"{field_text}{candidate_text} "
+            f"{day_text}{field_text}{candidate_text} "
             f"{copy['reply']}"
         )
     else:
@@ -516,6 +581,7 @@ def parse_raw_feedback(text):
             f"{copy['feedback']}: "
             f"field={draft['field'] or '<missing>'}; disease={disease}; "
             f"type={feedback or '<missing>'}; grade={grade if grade is not None else '-'}."
+            f"{day_text}"
         )
     return draft, missing, confirm
 
@@ -588,16 +654,24 @@ def main():
             "SKILL_DISEASE": draft["disease"],
             "SKILL_FEEDBACK_TYPE": draft["feedback_type"],
             "SKILL_NOTES": draft["notes"],
-            "SKILL_AREA": draft["area"],
-            "SKILL_METHOD": draft["method"],
-            "SKILL_WATER_VOLUME": draft.get("water_volume", ""),
-            "SKILL_TARGET": draft["target"],
-            "SKILL_TREATMENT_TYPE": draft["treatment_type"],
-            "SKILL_PRODUCTS_JSON": draft["products_json"],
         }
+        # Treatment details belong to a treatment. The field repository
+        # refuses them with an inspection result, and every confirmed
+        # "clean" or "symptoms" reply used to fail there because the target
+        # disease was always sent along.
+        is_treatment = draft["feedback_type"] == "treatment"
+        extra.update({
+            "SKILL_AREA": draft["area"] if is_treatment else "",
+            "SKILL_METHOD": draft["method"] if is_treatment else "",
+            "SKILL_WATER_VOLUME": draft.get("water_volume", "") if is_treatment else "",
+            "SKILL_TARGET": draft["target"] if is_treatment else "",
+            "SKILL_TREATMENT_TYPE": draft["treatment_type"] if is_treatment else "",
+            "SKILL_PRODUCTS_JSON": draft["products_json"] if is_treatment else "",
+        })
         for passthrough in ("SKIP_SUPABASE", "SKIP_DASHBOARD_UPDATE", "DB_PATH", "DAYS"):
             if env(passthrough):
                 extra[f"SKILL_{passthrough}"] = env(passthrough)
+        extra.update(observation_env(draft))
         if draft["grade"] is not None:
             extra["SKILL_GRADE"] = str(draft["grade"])
         written = run_vineyard_risk(extra)

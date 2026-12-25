@@ -15,6 +15,15 @@ def env(name, default=""):
     return os.environ.get("SKILL_" + name, default)
 
 
+def script_accepts(repo, script, option):
+    """True when a script of the field repository knows this option."""
+    try:
+        with open(os.path.join(repo, script), encoding="utf-8", errors="replace") as handle:
+            return option in handle.read()
+    except OSError:
+        return False
+
+
 def repo_path():
     configured = env("REPO_PATH", "/root/.picoclaw/workspace/goidanich")
     if os.path.isdir(configured):
@@ -812,6 +821,10 @@ def main():
                 cmd += ["--notes", env("NOTES")]
             if env("OBSERVED_AT"):
                 cmd += ["--observed-at", env("OBSERVED_AT")]
+            # Where the day came from. A field repository that does not know
+            # the option yet is served as before, without it.
+            if env("OBSERVED_AT_SOURCE") and script_accepts(repo, "record_feedback.py", "--observed-at-source"):
+                cmd += ["--observed-at-source", env("OBSERVED_AT_SOURCE")]
             if env("PRODUCT"):
                 cmd += ["--product", env("PRODUCT")]
             if env("PRODUCT_NUMBER"):

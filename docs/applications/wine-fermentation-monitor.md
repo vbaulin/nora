@@ -61,6 +61,7 @@ This lets picoClaw ask useful questions:
 - `turbidity_index`: cloudiness and clearing estimate.
 - `ph_temperature_probe`: attached pH/temperature sensors or manual input.
 - `brix_manual_entry`: structured human-entered hydrometer/Brix readings.
+- `observation_time` (in this repository): the day or minute a manual reading or cellar operation is about ("racked tank 4 yesterday", "Brix a las 10:30"), so that it lines up with the sensor trend and not with the moment it was typed.
 - `fermentation_kg_update`: batch/trend/risk/action graph relationships.
 - `fermentation_stall_detector`: learned stall-risk classifier.
 - `batch_daily_summary`: daily trend summary and evidence links.

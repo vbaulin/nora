@@ -235,15 +235,64 @@ wizard on the board.
 
 Not done by this command, because it is in neither repository:
 
-- The base system: the agent's programs under `/opt/picoclaw` and
-  `/root/nano-os-agent`, their libraries and boot scripts. The command reports
-  which programs are missing and goes on. The schedule and the models are
-  Python and do not use them; answering in the chat does.
+- The base system, described in the next section. The command reports which
+  of the agent's programs are missing and goes on. The schedule and the models
+  are Python and do not use them; answering in the chat does.
 - `/root/.picoclaw/telegram.env` with the bot token and the chat. Without it
   the board sends no messages.
 - `METEOCAT_API_KEY` in the board's `.env`, if there is one. Without it
   forecasts come from Open-Meteo.
 - Wi-Fi.
+
+## What The Card Needs First
+
+`scripts/init_vineyard_board.py` starts from a board that runs and answers
+over ssh. This is what the two working boards have underneath, read from both
+on 2026-12-25. They are alike in every point below.
+
+In the system image, nothing to install:
+
+- The image is Sipeed's `maixcam-2026-04-07-maixpy-v4.12.5` (Buildroot
+  2023.11.2, Linux 5.10). It uses 4 GB of a 32 GB card.
+- Python 3.11.6 with PyYAML 6.0.1, `requests`, `numpy`, `sqlite3` and `ssl`.
+- BusyBox `crond`, the clock from the network, and `sshd`.
+
+Written by hand on each card:
+
+- Wi-Fi: `wifi.ssid`, `wifi.pass` and an empty `wifi.sta` on the boot
+  partition.
+- The ssh key of the computer that sets the board up.
+- `/root/.picoclaw/config.json`, `/root/.picoclaw/.security.yml` and
+  `/root/.picoclaw/telegram.env`. They hold keys: see Secrets.
+
+Built from source and copied to the board:
+
+- `/opt/picoclaw/picoclaw` (the chat gateway) and
+  `/opt/picoclaw/picoclaw-launcher`, with links in `/usr/bin`: sipeed/picoclaw
+  with the patches in `patches/`, as
+  [picoclaw-gateway-board-sync.md](picoclaw-gateway-board-sync.md) describes.
+- `/root/nano-os-agent/nano-os-agent`: this repository, as
+  [INSTALL_BOARD.md](../INSTALL_BOARD.md) describes.
+
+Installed by `scripts/sync_vineyard_board.sh`, so by the one command too:
+
+- The screen app in `/opt/app_picoclaw` (from `pico/`), the skills, the
+  scheduler scripts and goidanich's models.
+- The boot scripts `S32vineyard_guard_crond` and `S96picoclaw_skill_mounts`.
+
+On the two boards and in no repository:
+
+- The boot scripts `S95picoclaw_ip_notify`, `S97picoclaw_gateway`,
+  `S98picoclaw_launcher`, `S99picoclaw_app` and `S99vineyard_guard_crond`.
+  `S98picoclaw_launcher` holds the launcher's access token.
+- `/root/.picoclaw/workspace/scripts/picoclaw_ip_notify.py`, which sends the
+  board's address to the chat when it changes.
+
+What follows from this, not yet tried on a blank card: the image, Wi-Fi and
+an ssh key are enough for the one command to give a board that reads weather,
+runs the models and publishes to the shared database. Messages need
+`telegram.env`. Answering in the chat needs the three programs, their boot
+scripts and `config.json`.
 
 ## Secrets
 

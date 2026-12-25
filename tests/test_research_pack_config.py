@@ -2,6 +2,7 @@ import datetime as dt
 import importlib.util
 import json
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,21 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("vineyard_pack_config", ROOT / "skills/proactive_field_agent/pack.py")
 PACK = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PACK)
+
+SKILL = ROOT / "skills/research_agent"
+sys.path.insert(0, str(SKILL))
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+ENGINE = sys.modules.get("engine") or load("engine", SKILL / "engine.py")
+ANALYSES = sys.modules.get("analyses") or load("analyses", SKILL / "analyses.py")
 
 
 class ResearchPackConfigTest(unittest.TestCase):
@@ -138,6 +154,42 @@ class ResearchPackConfigTest(unittest.TestCase):
         self.assertEqual(metadata["meteo_raw"]["role"], "driver")
         self.assertEqual(metadata["farmer_feedback"]["role"], "response")
         self.assertIn("sync_state", catalogue["exclude_tables"])
+
+    def test_the_boards_own_bookkeeping_is_not_studied_as_a_measurement(self):
+        """Which weather days were re-checked is not something that happens in a vineyard."""
+        (self.repo / "agent_config.yaml").write_text(json.dumps({"fields": [{"id": "f"}]}))
+        start = dt.date(2026, 6, 1)
+        with sqlite3.connect(self.repo / "goidanich.db") as connection:
+            connection.execute(
+                "CREATE TABLE meteo_raw(codi_estacio TEXT, codi_variable INTEGER, "
+                "data_lectura TEXT, valor_lectura REAL)"
+            )
+            connection.execute(
+                "CREATE TABLE weather_validation(station TEXT, day TEXT, checked_at TEXT, "
+                "corrected INTEGER, PRIMARY KEY(station, day))"
+            )
+            # A table a later version adds, which nobody has classified yet.
+            connection.execute(
+                "CREATE TABLE upload_queue(station TEXT, day TEXT, waiting INTEGER, "
+                "PRIMARY KEY(station, day))"
+            )
+            for offset in range(60):
+                day = (start + dt.timedelta(days=offset)).isoformat()
+                connection.execute(
+                    "INSERT INTO meteo_raw VALUES('W4', 32, ?, ?)",
+                    (f"{day}T12:00:00", 18.0 + offset % 9),
+                )
+                connection.execute(
+                    "INSERT INTO weather_validation VALUES('W4', ?, '2026-12-24T18:00:00', ?)",
+                    (day, offset % 7),
+                )
+                connection.execute(
+                    "INSERT INTO upload_queue VALUES('W4', ?, ?)", (day, offset % 5),
+                )
+        catalogue = dict(PACK.catalog_sources(self.context)[0], cache=False)
+        tables = {item["source"]["table"] for item in ANALYSES.discover_sqlite_series(catalogue)}
+        self.assertEqual(tables, {"meteo_raw"})
+        self.assertIn("weather_validation", PACK.NON_MEASUREMENT_TABLES)
 
     def test_absent_application_declares_no_questions(self):
         self.assertEqual(PACK.declare_questions({"params_in": {"repo_path": str(self.repo / "absent")}}), [])

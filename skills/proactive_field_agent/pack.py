@@ -706,11 +706,17 @@ FORECAST_TABLES = (
     "goidanich_forecast_line_projections", "model_forecast_projections",
     "weather_forecast_daily", "weather_forecast_hourly",
 )
-# Configuration, synchronisation state and catalogues are not measurements.
+# Configuration, synchronisation state, catalogues and the board's notes about
+# its own work (which weather was fetched or re-checked) are not measurements.
 NON_MEASUREMENT_TABLES = (
     "season_climate_metrics", "sync_state", "product_catalog", "topology",
     "federated_messages", "peer_model_deltas", "weather_fetch_attempts",
+    "weather_validation",
 )
+# Discovery reads the tables classified above and no other. A table a later
+# version adds is bookkeeping until it is listed here: paired with the weather,
+# "days re-checked" was reported as something the weather precedes.
+MEASUREMENT_TABLES = OBSERVED_TABLES + MODELLED_TABLES + FORECAST_TABLES
 
 
 def table_metadata():
@@ -748,6 +754,7 @@ def catalog_sources(context):
         "max_series": 240,
         "max_categories": 32,
         "max_partitions_per_table": 128,
+        "include_tables": list(MEASUREMENT_TABLES),
         "exclude_tables": list(NON_MEASUREMENT_TABLES),
         "table_metadata": table_metadata(),
     }]

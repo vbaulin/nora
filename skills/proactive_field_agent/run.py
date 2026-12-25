@@ -64,7 +64,69 @@ HISTORY_DB_NAME = "season_history.db"
 # Outside the growing season there are no leaves to infect and no fruit to
 # ripen: questions about the disease models and the ripening summary wait for
 # the next season. Research on the finished season is not seasonal.
-SEASONAL_PROPOSAL_KINDS = ("field_condition_result", "leaf_wetness_research")
+SEASONAL_PROPOSAL_KINDS = (
+    "field_condition_result", "leaf_wetness_research", "first_symptom_question",
+)
+# The weekly question for the day a disease first showed. A model that times
+# infections from weather can only be checked against the day the grower saw
+# the first symptom, with the clean inspections and the treatments before it.
+# Nobody volunteers those; the board asks, once a week, one message for the
+# whole vineyard, and stops asking about a field once its first symptom is
+# on record.
+FIRST_SYMPTOM_KIND = "first_symptom_question"
+FIRST_SYMPTOM_DISEASE = "downy_mildew"
+FIRST_SYMPTOM_WEEKDAY = 0  # Monday
+# A board that was off on Monday still asks, up to Thursday; later the week's
+# question is dropped so that two never come within days of each other.
+FIRST_SYMPTOM_CATCH_UP_DAYS = 3
+FIRST_SYMPTOM_PRIORITY = 80
+FIRST_SYMPTOM_TYPES = ("detected_mildew", "grade_1", "grade_2", "grade_3", "grade_4")
+# Records dated this long before the season opens still count as this year's.
+FIRST_SYMPTOM_LOOKBACK_DAYS = 60
+FIRST_SYMPTOM_TEXT = {
+    "ca": {
+        "disease": "Míldiu",
+        "question": "Heu vist ja les primeres taques d'oli aquesta campanya?",
+        "known": "Ja anotades: {items}.",
+        "reply": "Responeu, per exemple:",
+        "spots": "primeres taques dimarts",
+        "spots_at": "primeres taques dimarts a {field}",
+        "clean": "revisat ahir, tot net",
+        "treatment": "tractament el {date} amb coure 2 kg/ha",
+        "treatment_all": "tractament el {date} amb coure 2 kg/ha, totes les parcel·les",
+        "not_inspected": "no he revisat",
+        "quote": "«{}»",
+        "context": "He relacionat la resposta amb la pregunta setmanal de míldiu de {site}. Encara no s'ha desat res; confirmeu l'esborrany estructurat.",
+    },
+    "es": {
+        "disease": "Mildiu",
+        "question": "¿Ha visto ya las primeras manchas de aceite esta campaña?",
+        "known": "Ya anotadas: {items}.",
+        "reply": "Responda, por ejemplo:",
+        "spots": "primeras manchas el martes",
+        "spots_at": "primeras manchas el martes en {field}",
+        "clean": "revisado ayer, todo limpio",
+        "treatment": "tratamiento el {date} con cobre 2 kg/ha",
+        "treatment_all": "tratamiento el {date} con cobre 2 kg/ha, todas las parcelas",
+        "not_inspected": "no he revisado",
+        "quote": "«{}»",
+        "context": "He relacionado la respuesta con la pregunta semanal de mildiu de {site}. Aún no se ha guardado nada; confirme el borrador estructurado.",
+    },
+    "en": {
+        "disease": "Downy mildew",
+        "question": "Have you seen the first oil spots this season?",
+        "known": "Already recorded: {items}.",
+        "reply": "Reply, for example:",
+        "spots": "first spots on Tuesday",
+        "spots_at": "first spots on Tuesday in {field}",
+        "clean": "checked yesterday, all clean",
+        "treatment": "treatment on {date} with copper 2 kg/ha",
+        "treatment_all": "treatment on {date} with copper 2 kg/ha, all fields",
+        "not_inspected": "I have not checked",
+        "quote": '"{}"',
+        "context": "I linked the reply to the weekly downy mildew question for {site}. Nothing has been stored yet; confirm the structured draft.",
+    },
+}
 ALLOWED_DECISIONS = {"accepted", "rejected", "deferred", "corrected"}
 INVESTIGATION_KIND_PREFIX = "investigation:"
 # A rejected proposal is a decision, not a delay. The topic stays closed for a
@@ -1076,8 +1138,24 @@ def field_operations(connection, field_id):
             item["payload"] = {}
         item["operation_type"] = str(item.get("operation_type") or "").lower()
         item["occurred_datetime"] = parse_datetime(item.get("occurred_at"))
+        item["recorded_datetime"] = operation_recorded_at(item)
         result.append(item)
     return result
+
+
+def operation_recorded_at(operation):
+    """When a record was written, which is not the day it is about.
+
+    A grower who answers today that the vines were clean yesterday has
+    answered today's question. Records that do not say when they were written
+    are older ones, whose time was the moment of writing.
+    """
+    payload = operation.get("payload") if isinstance(operation.get("payload"), dict) else {}
+    metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+    return (
+        parse_datetime(metadata.get("recorded_at"))
+        or parse_datetime(operation.get("occurred_at"))
+    )
 
 
 def operation_outcome_after(operations, operation):
@@ -2353,6 +2431,229 @@ def close_out_of_season_proposals(connection):
     return int(cursor.rowcount or 0)
 
 
+def board_day(params):
+    """Today on the board's own calendar."""
+    return parse_date((params or {}).get("today")) or dt.date.today()
+
+
+def first_symptom_enabled(params):
+    """The question is on unless the board's configuration turns it off.
+
+    ``notifications.first_symptom_question: false`` in the field repository's
+    configuration, or the same parameter on a call, switches it off.
+    """
+    params = params or {}
+    if params.get("first_symptom_question") not in (None, ""):
+        return as_bool(params.get("first_symptom_question"), True)
+    config = load_yaml(os.path.join(params.get("repo_path") or DEFAULT_REPO, "agent_config.yaml"))
+    setting = (config.get("notifications") or {}).get("first_symptom_question")
+    if isinstance(setting, dict):
+        setting = setting.get("enabled")
+    return True if setting is None else as_bool(setting, True)
+
+
+def short_field_label(profile):
+    return str(
+        (profile.get("profile") or {}).get("block")
+        or profile.get("name") or profile.get("field_id") or ""
+    )
+
+
+def compact_labels(labels):
+    """N1, N2, N3, N5 reads as N1–N3, N5."""
+    parts = [re.fullmatch(r"(\D*)(\d+)", label) for label in labels]
+    shown = []
+    index = 0
+    while index < len(labels):
+        end = index
+        while (
+            parts[end] and end + 1 < len(labels) and parts[end + 1]
+            and parts[end + 1].group(1) == parts[end].group(1)
+            and int(parts[end + 1].group(2)) == int(parts[end].group(2)) + 1
+        ):
+            end += 1
+        if end - index >= 2:
+            shown.append(f"{labels[index]}–{labels[end]}")
+        else:
+            shown.extend(labels[index:end + 1])
+        index = end + 1
+    return ", ".join(shown)
+
+
+def question_site(profiles):
+    """How the fields a question covers are named in its heading."""
+    places = {str(profile.get("location") or "").split(",")[0].strip() for profile in profiles}
+    place = places.pop() if len(places) == 1 else ""
+    if len(profiles) == 1:
+        block = str((profiles[0].get("profile") or {}).get("block") or "")
+        if place and block:
+            return f"{place} ({block})"
+        return place or str(profiles[0]["name"])
+    labels = compact_labels([short_field_label(profile) for profile in profiles])
+    return f"{place} ({labels})" if place else labels
+
+
+def first_symptom_days(connection, profiles, since):
+    """For each field, the earliest day this season's first symptom is recorded for."""
+    marks = ",".join("?" for _ in FIRST_SYMPTOM_TYPES)
+    found = {}
+    for profile in profiles:
+        row = connection.execute(
+            f"SELECT MIN(occurred_at) AS day FROM operations WHERE field_id=? AND disease_id=? "
+            f"AND lower(operation_type) IN ({marks}) AND occurred_at>=?",
+            [profile["field_id"], FIRST_SYMPTOM_DISEASE, *FIRST_SYMPTOM_TYPES, since],
+        ).fetchone()
+        if row and row["day"]:
+            found[profile["field_id"]] = str(row["day"])[:10]
+    return found
+
+
+def first_symptom_week(day):
+    """The week a question belongs to, or nothing on a day it is not asked."""
+    late = (day.weekday() - FIRST_SYMPTOM_WEEKDAY) % 7
+    if late > FIRST_SYMPTOM_CATCH_UP_DAYS:
+        return None
+    year, week, _ = (day - dt.timedelta(days=late)).isocalendar()
+    return f"{year}-W{week:02d}"
+
+
+def render_first_symptom_question(language, asked, known, day):
+    """The question as the grower reads it; every example is an answer the board understands."""
+    lang = str(language or "en").lower()[:2]
+    words = FIRST_SYMPTOM_TEXT.get(lang, FIRST_SYMPTOM_TEXT["en"])
+    site = question_site(asked)
+    heading = f"{words['disease']} · {site}"
+    several = len(asked) > 1
+    date = (day - dt.timedelta(days=3)).strftime("%d/%m")
+    examples = [
+        words["spots_at"].format(field=short_field_label(asked[1])) if several else words["spots"],
+        words["clean"],
+        (words["treatment_all"] if several else words["treatment"]).format(date=date),
+        words["not_inspected"],
+    ]
+    lines = [heading, words["question"]]
+    if known:
+        lines.append(words["known"].format(items=", ".join(
+            f"{label} ({found[8:10]}/{found[5:7]})" for label, found in known
+        )))
+    lines += ["", words["reply"]] + ["  " + words["quote"].format(example) for example in examples]
+    return {"title": heading, "message": "\n".join(lines), "site": site, "examples": examples}
+
+
+def first_symptom_question_candidate(connection, profiles, params):
+    """Ask once a week, in season, about the fields whose first symptom is not on record."""
+    if not profiles or not first_symptom_enabled(params):
+        return None
+    status = growing_season(params, profiles)
+    # A season that cannot be read is no licence to ask all year.
+    if not (status.get("active") and status.get("known")):
+        return None
+    today = board_day(params)
+    week = first_symptom_week(today)
+    if not week:
+        return None
+    asked_before = connection.execute(
+        "SELECT * FROM proposals WHERE kind=? ORDER BY id DESC LIMIT 8", (FIRST_SYMPTOM_KIND,),
+    ).fetchall()
+    if any((first_symptom_question_of(proposal_dict(row)) or {}).get("week") == week for row in asked_before):
+        return None
+    since = (
+        (parse_date(status.get("start")) or dt.date(today.year, 1, 1))
+        - dt.timedelta(days=FIRST_SYMPTOM_LOOKBACK_DAYS)
+    ).isoformat()
+    found = first_symptom_days(connection, profiles, since)
+    asked = [profile for profile in profiles if profile["field_id"] not in found]
+    if not asked:
+        return None
+    known = [
+        (short_field_label(profile), found[profile["field_id"]])
+        for profile in profiles if profile["field_id"] in found
+    ]
+    rendered = render_first_symptom_question(profiles[0]["language"], asked, known, today)
+    return {
+        # One message for the board: it is kept under the board's first field.
+        "field_id": profiles[0]["field_id"],
+        "kind": FIRST_SYMPTOM_KIND,
+        "target": "farmer",
+        "priority": FIRST_SYMPTOM_PRIORITY,
+        "title": rendered["title"],
+        "message": rendered["message"],
+        "rationale": (
+            "The day of the first symptom, with the clean inspections and treatments "
+            "before it, is the observation an infection model is checked against. "
+            "It is asked for; no risk is stated."
+        ),
+        "evidence": [
+            {"first_symptom_question": {
+                "disease": FIRST_SYMPTOM_DISEASE,
+                "week": week,
+                "site": rendered["site"],
+                "fields": [profile["field_id"] for profile in asked],
+                "recorded": found,
+            }},
+            {"alert_diseases": [FIRST_SYMPTOM_DISEASE]},
+        ],
+        "confidence": 1.0,
+        "requires_confirmation": True,
+        # One a week is enforced above, by the week itself.
+        "cooldown_days": 0,
+    }
+
+
+def first_symptom_question_of(proposal):
+    """The fields and disease a weekly question was put about."""
+    if not proposal or proposal.get("kind") != FIRST_SYMPTOM_KIND:
+        return None
+    for item in proposal.get("evidence") or []:
+        if isinstance(item, dict) and isinstance(item.get("first_symptom_question"), dict):
+            return item["first_symptom_question"]
+    return None
+
+
+def close_first_symptom_questions(connection, current_week=None):
+    """Close weekly questions that were answered, or that belong to another week.
+
+    An answer is any record for the question's disease and fields written
+    after the question was put, whatever day the record is about. With a
+    current week named, a question of any other week is closed as well; an
+    empty name closes them all, which is how the season ends.
+    """
+    rows = connection.execute(
+        "SELECT * FROM proposals WHERE kind=? AND status IN ('pending','notified','deferred')",
+        (FIRST_SYMPTOM_KIND,),
+    ).fetchall()
+    closed = []
+    for row in rows:
+        proposal = proposal_dict(row)
+        question = first_symptom_question_of(proposal) or {}
+        created = parse_datetime(proposal.get("created_at"))
+        replaced = current_week is not None and question.get("week") != current_week
+        answered = False
+        if not replaced:
+            for field_id in question.get("fields") or []:
+                for operation in field_operations(connection, field_id):
+                    if str(operation.get("disease_id") or "") != question.get("disease"):
+                        continue
+                    written = operation.get("recorded_datetime")
+                    if written and created and written > created:
+                        answered = True
+                        break
+                if answered:
+                    break
+        if not (replaced or answered):
+            continue
+        # An unsent question that a new week replaces was never asked.
+        unsent = not proposal.get("notified_at") and not proposal.get("outbox_path")
+        connection.execute(
+            "UPDATE proposals SET status='completed', cooldown_until=?, updated_at=?, "
+            "delivery_status=CASE WHEN ? THEN 'superseded' ELSE delivery_status END WHERE id=?",
+            (iso_now(), iso_now(), 1 if (replaced and unsent) else 0, proposal["id"]),
+        )
+        closed.append(proposal["id"])
+    connection.commit()
+    return closed
+
+
 def field_condition_result_candidate(connection, profiles, params):
     """Publish an agronomic condition synthesis at most once per six days."""
     if not profiles:
@@ -2856,6 +3157,13 @@ def generate_proposals(connection, profiles, investigation_records=None, params=
                     connection.commit()
                 created.append(proposal)
                 break
+    question = first_symptom_question_candidate(connection, profiles, params)
+    if question:
+        # Last week's question, answered or not, makes way for this week's.
+        close_first_symptom_questions(connection, current_week=first_symptom_week(board_day(params)))
+        proposal = create_proposal(connection, question)
+        if proposal:
+            created.append(proposal)
     field_condition = field_condition_result_candidate(connection, profiles, params)
     if field_condition:
         proposal = create_proposal(connection, field_condition)
@@ -3376,7 +3684,8 @@ def reconcile_proposals_from_operations(connection, profiles):
             match = None
             for operation in operations:
                 occurred = operation.get("occurred_datetime")
-                if not occurred or (created and occurred <= created):
+                answered = operation.get("recorded_datetime") or occurred
+                if not occurred or (created and answered <= created):
                     continue
                 operation_type = operation.get("operation_type")
                 if proposal["kind"] == "field_check":
@@ -3573,6 +3882,16 @@ def proposal_retry_appropriate(connection, proposal, params):
             return False
         latest = investigations.list_investigations(connection, proposal["field_id"], record["topic"], 1)
         return bool(latest and latest[0]["id"] == record["id"])
+    if kind == FIRST_SYMPTOM_KIND:
+        # Still this week's question, on a day it may still be asked.
+        week = first_symptom_week(board_day(params))
+        status = growing_season(
+            params, field_profiles((params or {}).get("repo_path") or DEFAULT_REPO),
+        )
+        return bool(
+            week and (first_symptom_question_of(proposal) or {}).get("week") == week
+            and status.get("active") and status.get("known")
+        )
     # Date-specific alerts and climate summaries require a newly generated
     # proposal, not a fresh timestamp on an old message.
     return False
@@ -3918,6 +4237,7 @@ def mode_observe(connection, params, create=False):
     operations = ingest_operations(connection, repo_path, selected_field)
     derived_insights = derive_operation_insights(connection, profiles)
     reconciled_proposals = reconcile_proposals_from_operations(connection, profiles)
+    reconciled_proposals += close_first_symptom_questions(connection)
     board_season = growing_season(params, profiles)
     # The investigations question the disease models against the canopy. With
     # no canopy they have nothing to compare, and their records would be noise.
@@ -3929,6 +4249,9 @@ def mode_observe(connection, params, create=False):
         for profile in profiles
     }
     withdrawn = 0 if board_season["active"] else close_out_of_season_proposals(connection)
+    if not board_season["active"]:
+        # The season's last weekly question does not stay open over winter.
+        close_first_symptom_questions(connection, current_week="")
     delivery = reconcile_deliveries(connection, params) if create else {}
     proposals = (
         generate_proposals(connection, profiles, investigation_records, params)
@@ -4342,6 +4665,11 @@ def explicit_feedback_disease(value):
     return ""
 
 
+FIRST_SYMPTOM_REPLY_RE = re.compile(
+    r"\b(taca|taques|mancha|manchas|spot|spots|oil spot|oil spots)\b"
+)
+
+
 def resolve_context_field(connection, requested, raw_text):
     rows = connection.execute(
         "SELECT field_id, name FROM field_profiles ORDER BY length(name) DESC, name"
@@ -4455,21 +4783,23 @@ def mode_proposal_context(connection, params):
     proposal = proposal_by_id(connection, int(proposal_id)) if proposal_id else None
     candidates = []
     if not proposal and not proposal_id:
-        clauses = [
-            "kind IN ('field_check','operation_follow_up')",
-            "status IN ('pending','notified','deferred')",
-        ]
-        values = []
         selected_field = resolve_context_field(connection, params.get("field"), raw_text)
-        if selected_field:
-            clauses.append("field_id=?")
-            values.append(selected_field)
         rows = connection.execute(
-            "SELECT * FROM proposals WHERE " + " AND ".join(clauses) +
-            " ORDER BY priority DESC, created_at DESC LIMIT 3",
-            values,
+            "SELECT * FROM proposals WHERE kind IN ('field_check','operation_follow_up',?) "
+            "AND status IN ('pending','notified','deferred') "
+            "ORDER BY priority DESC, created_at DESC LIMIT 12",
+            (FIRST_SYMPTOM_KIND,),
         ).fetchall()
-        candidates = [proposal_dict(row) for row in rows]
+        candidates = []
+        for row in rows:
+            item = proposal_dict(row)
+            question = first_symptom_question_of(item)
+            # A weekly question covers several fields and is kept under one.
+            covered = (question or {}).get("fields") or [item.get("field_id")]
+            if selected_field and selected_field not in covered:
+                continue
+            candidates.append(item)
+        candidates = candidates[:3]
         explicit_disease = explicit_feedback_disease(raw_text)
         if explicit_disease:
             candidates = [
@@ -4480,6 +4810,12 @@ def mode_proposal_context(connection, params):
                        if (proposal_source_operation(item) or {}).get("disease") else [])
                 )
             ]
+        # Words about spots, with nothing else said, answer the weekly question.
+        weekly = [item for item in candidates if item.get("kind") == FIRST_SYMPTOM_KIND]
+        if len(candidates) > 1 and len(weekly) == 1 and FIRST_SYMPTOM_REPLY_RE.search(
+            normalized_lookup(raw_text)
+        ):
+            candidates = weekly
         if len(candidates) == 1:
             proposal = candidates[0]
     if not proposal:
@@ -4506,6 +4842,28 @@ def mode_proposal_context(connection, params):
     ).fetchone()
     field_name = profile["name"] if profile else proposal.get("field_id") or ""
     language = (profile["language"] if profile else None) or params.get("language") or "en"
+    question = first_symptom_question_of(proposal)
+    if question:
+        fields = [str(item) for item in question.get("fields") or []]
+        words = FIRST_SYMPTOM_TEXT.get(str(language).lower()[:2], FIRST_SYMPTOM_TEXT["en"])
+        site = question.get("site") or field_name
+        return {
+            "status": "success",
+            "mode": "proposal_context",
+            "proposal_id": proposal["id"],
+            "proposal_kind": proposal["kind"],
+            # Several fields, separated by commas: hand this on as it is. The
+            # feedback skill keeps the ones the reply names, or all of them.
+            "field": ",".join(fields),
+            "fields": fields,
+            "field_name": site,
+            "alert_diseases": [question.get("disease")],
+            "disease": question.get("disease"),
+            "missing": [],
+            "written": False,
+            "next_route": "farmer-feedback-capture",
+            "confirmation_question": words["context"].format(site=site),
+        }
     if str(proposal.get("kind") or "").startswith(RESEARCH_KIND_PREFIX):
         evidence = next(
             (item for item in proposal.get("evidence") or []

@@ -37,6 +37,9 @@ outcomes use the exact resolved field and disease in the two-step
 `farmer-feedback-capture` route; general-operation outcomes use
 `draft_operation` and require confirmation. If context is ambiguous, ask
 instead of guessing. Never execute a treatment from an accepted proposal.
+The weekly first-symptom question is answered without a `PF-<id>`; resolve
+such a reply with `mode=proposal_context` too, and pass a `field` that lists
+several fields to `farmer-feedback-capture` unchanged.
 
 Operation/outcome learning records temporal associations only. Never state
 that an operation caused a later observation unless separately validated.

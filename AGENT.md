@@ -68,6 +68,15 @@ field and operation type. Ask when ambiguous; never default to downy mildew.
 Acceptance records a decision only and does not execute a treatment. After
 confirmed feedback, call `proactive-field-agent mode=observe` to ingest it.
 
+In season the board asks once a week whether the first downy mildew oil spots
+have been seen. An answer arrives without a `PF-<id>`: oil spots seen
+(`primeres taques dimarts a N2`), a check that found none (`revisat ahir, tot
+net`), a treatment with its day, or `no he revisat`. Call
+`mode=proposal_context` with the raw reply first. When it returns several
+field ids in `field`, pass that value unchanged to `farmer-feedback-capture`
+with the raw reply and `confirmed=false`; the skill picks the fields the reply
+names and the day it speaks of. Never choose the fields or the day yourself.
+
 When status returns a derived operation insight, describe it as an observed
 sequence, not a causal effect. Confirmed outcomes automatically close their
 matching follow-up proposal.

@@ -231,6 +231,32 @@ Treatment records must preserve:
 
 Confirmed writes update local state and push to Supabase when configured.
 
+### The weekly first-oil-spots question
+
+From the first Monday of the season to its end the board asks, once a week
+and in one message per vineyard, whether the first downy mildew oil spots
+have been seen. It asks for what an infection model is checked against: the
+day of the first spots per field, the clean inspections before it, and the
+treatment days. It states no risk.
+
+```text
+Míldiu · La Granada (N1–N5)
+Heu vist ja les primeres taques d'oli aquesta campanya?
+
+Responeu, per exemple:
+  «primeres taques dimarts a N2»
+  «revisat ahir, tot net»
+  «tractament el 02/04 amb coure 2 kg/ha, totes les parcel·les»
+  «no he revisat»
+```
+
+The answer goes through the same two-step workflow. The board shows the day
+it understood and the parcels it will write to, and writes one record per
+parcel after confirmation. A parcel whose first spots are on record is no
+longer asked about. A treatment still has to name a product of the catalogue.
+Switch the question off with `notifications.first_symptom_question: false` in
+`agent_config.yaml`.
+
 ## Product Catalog
 
 Product advice is not a generic risk report. If the farmer asks what to apply

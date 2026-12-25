@@ -88,6 +88,11 @@ begin `proactive-field-agent mode=draft_operation` with the resolved field and
 operation type. Ask when context is ambiguous. An accepted proposal does not
 authorize automatic treatment.
 
+A reply about first oil spots, a check that found none, a treatment date, or
+"not checked" may answer the weekly first-symptom question and carries no
+`PF-<id>`. Resolve it with `mode=proposal_context` as well. If the result's
+`field` lists several fields, hand it to `farmer-feedback-capture` unchanged.
+
 A reply to an `investigation:<topic>` proposal resolves to
 `next_mode=record_decision` and returns the finding's ranked options. Map the
 farmer's answer to one option and record it; a refusal is a valid answer and

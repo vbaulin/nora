@@ -806,7 +806,14 @@ def main():
             if not feedback:
                 raise ValueError("feedback_type is required")
             cmd = ["python3", "record_feedback.py", "--disease", disease]
-            if field:
+            # One answer about several fields goes in one call, which the
+            # field repository writes for all of them or for none.
+            several = env("FIELDS")
+            if several:
+                if not script_accepts(repo, "record_feedback.py", "--fields"):
+                    raise ValueError("this field repository records one field at a time")
+                cmd += ["--fields", several]
+            elif field:
                 cmd += ["--field", field]
             if feedback == "grade":
                 cmd += ["grade", "--grade", env("GRADE")]
@@ -846,7 +853,7 @@ def main():
                 cmd += ["--db", env("DB_PATH")]
             recorded = run(repo, cmd)
             dashboard = {"ok": True, "skipped": True}
-            if recorded["ok"] and env("SKIP_DASHBOARD_UPDATE", "").lower() != "true":
+            if recorded["ok"] and not several and env("SKIP_DASHBOARD_UPDATE", "").lower() != "true":
                 end = (recorded.get("stdout") or {}).get("timestamp", today)[:10] if isinstance(recorded.get("stdout"), dict) else today
                 start = (dt.date.fromisoformat(end) - dt.timedelta(days=int(env("DAYS", "31")) - 1)).isoformat()
                 dashboard_cmd = [

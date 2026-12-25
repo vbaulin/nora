@@ -975,6 +975,7 @@ _ANSWER_WORDS = frozenset((
     "mojada", "mojadas", "wet", "dry", "sec", "seca", "seco",
     "net", "neta", "limpio", "limpia", "clean",
     "simptoma", "simptomes", "sintoma", "sintomas", "symptom", "symptoms",
+    "taca", "taques", "mancha", "manchas", "spot", "spots",
     "primera", "primer", "segona", "segunda", "first", "second",
     "acord", "acuerdo", "ok", "vale", "endavant", "adelante", "correcte", "correcto",
 ))

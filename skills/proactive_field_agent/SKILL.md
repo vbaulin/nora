@@ -122,12 +122,14 @@ If required disease state is absent or stale, create an internal
 - `next_research`: return the oldest queued research request.
 - `ingest_research`: store externally collected, source-attributed results.
 - `next_proposal`: return the highest-priority pending proposal.
-- `proposal_context`: resolve a `PF-<id>` or the single active field-check or
-  operation-follow-up proposal. Disease checks resolve to their configured
-  field and exact alert disease(s). General-operation follow-ups resolve to
-  `draft_operation`; treatment outcomes resolve to `farmer-feedback-capture`.
-  It never writes. If more than one field or disease is possible, return one
-  localized clarification question instead of guessing.
+- `proposal_context`: resolve a `PF-<id>` or the single active field-check,
+  operation-follow-up or weekly first-symptom proposal. Disease checks resolve
+  to their configured field and exact alert disease(s). General-operation
+  follow-ups resolve to `draft_operation`; treatment outcomes resolve to
+  `farmer-feedback-capture`. A weekly first-symptom question resolves to all
+  the fields it was put about, as a comma-separated `field`. It never writes.
+  If more than one field or disease is possible, return one localized
+  clarification question instead of guessing.
 - `record_decision`: record farmer `accepted`, `rejected`, `deferred` or
   `corrected` feedback for a proposal.
 - `draft_operation` / `record_operation`: structure and confirm general field
@@ -322,6 +324,36 @@ investigation; it does not delegate troubleshooting to the farmer.
 Always reply in the farmer's configured/question language. Preserve field
 names and model values exactly; never expose raw JSON, database rows, or local
 file paths in the farmer-facing text.
+
+## The Weekly First-Symptom Question
+
+A model that times infections from weather can be checked only against the
+day the grower saw the first symptom, with the clean inspections and the
+treatments before it. Nobody volunteers those dates, so the board asks.
+
+- Kind `first_symptom_question`, for downy mildew: "have you seen the first
+  oil spots this season?", with four example answers.
+- One message for the whole board, however many fields it has. It names the
+  fields still open: `La Granada (N1–N5)`, later `La Granada (N1, N3–N5)`.
+- Every Monday inside the growing season of the field repository's
+  `season_gate`. A board that was off on Monday asks on the first day it runs
+  again, up to Thursday. Outside the season, or when the season cannot be
+  read, nothing is asked.
+- A field is no longer asked about once a first symptom of this season is on
+  record for it (`detected_mildew` or a grade above 0). When every field has
+  one, the question stops.
+- It states no risk and predicts nothing.
+- `notifications.first_symptom_question: false` in the field repository's
+  `agent_config.yaml` switches it off.
+
+A reply reaches the board without the question it answers. Call
+`mode=proposal_context` with the raw reply first; for this kind it returns
+`field` with every field the question covered, `disease`, and
+`next_route=farmer-feedback-capture`. Pass `field` on unchanged with the raw
+reply and `confirmed=false`. The feedback skill keeps the fields the reply
+names, works out the day it speaks of, and returns the draft to confirm. The
+question is closed by the first confirmed answer, and replaced by the next
+week's whether answered or not.
 
 ## Safety Contract
 

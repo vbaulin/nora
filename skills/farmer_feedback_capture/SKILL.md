@@ -85,6 +85,30 @@ mode=proposal_context`. Pass its `field` and `disease` to this skill only when
 it resolves exactly one disease. If it returns `confirmation_required`, ask
 that question and do not write.
 
+## An answer about several fields
+
+`field` may hold several field ids separated by commas. That is what
+`proposal_context` returns for a question the board put about a whole
+vineyard, such as the weekly first-oil-spots question. Pass the value on
+unchanged, in the first call and in the confirming one.
+
+- The answer keeps the fields it names (`N2`, `N2 i N4`, `N1 a N3`), or all of
+  them when it says so (`totes`, `todas`, `all`).
+- "All clean" and "I have not checked" cover every field asked about when they
+  name none. A finding or a treatment that names none is asked about: `missing`
+  contains `field` and the `confirmation_question` lists the choices.
+- `draft.fields` lists the fields the answer will be written to; the
+  confirmation names them.
+- After confirmation one record is written per field, and the result lists
+  `recorded_fields` and `failed_fields`. A current field repository writes
+  all of them or none: on `status: error` nothing was saved, so say so and
+  give the reason it returned. Only an older repository can return
+  `status: partial`; then tell the farmer which fields were saved and call
+  again with `field=<retry_with_field>` for the rest, never with all of them.
+- Several records are written without redrawing each dashboard and without
+  waiting for the internet. The dashboards follow with the next scheduled
+  refresh and the records are published with the next scheduled sync.
+
 In confirmed mode the wrapper records feedback locally via
 `vineyard-disease-risk mode=record_feedback`, refreshes the disease-specific
 dashboard, and pushes the event to Supabase unless `skip_supabase=true`.

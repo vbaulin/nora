@@ -392,8 +392,19 @@ def mode_refresh(args):
         and climate_payload.get("status") in {"success", "partial"}
     )
     if failures:
+        # Each field is its own unit. The fields whose record did refresh get
+        # their models trained today; the run still ends as failed, so that
+        # the refresh is tried again for the field that did not.
+        behind = {failure["field"] for failure in failures}
+        ahead = [field for field in fields if field not in behind]
+        training = train_personalized_models(ahead, observed_end) if ahead else {}
         print("Vineyard Guard daily cache refresh incomplete.")
-        print(json.dumps({"refreshed": refreshed, "failures": failures}, ensure_ascii=False)[:4000])
+        print(json.dumps({
+            "refreshed": refreshed,
+            "trained_fields": ahead,
+            "training_failures": training.get("failures") or [],
+            "failures": failures,
+        }, ensure_ascii=False)[:4000])
         return 1
     training = train_personalized_models(fields, observed_end)
     if not training.get("ok"):

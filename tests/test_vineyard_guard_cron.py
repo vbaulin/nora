@@ -89,6 +89,56 @@ class VineyardGuardCronTest(unittest.TestCase):
         train.assert_called_once()
         self.assertEqual(train.call_args.args[0], ["field_1"])
 
+    def test_a_field_whose_refresh_fails_does_not_keep_the_other_fields_from_training(self):
+        args = types.SimpleNamespace(
+            days=31, high_threshold=70, watch_threshold=50, delta_threshold=15,
+        )
+        success = {"ok": True, "stdout": {"status": "success"}}
+        failure = {"ok": False, "returncode": 1, "stderr": "database disk image is malformed", "stdout": {}}
+
+        def daily(params):
+            return failure if (params["field"], params["disease"]) == ("field_2", "powdery_mildew") else success
+
+        output = io.StringIO()
+        with mock.patch.object(MODULE, "refresh_forecast_once", return_value={"ok": True}), \
+                mock.patch.object(MODULE, "configured_fields", return_value=["field_1", "field_2", "field_3"]), \
+                mock.patch.object(MODULE, "call_daily", side_effect=daily) as called, \
+                mock.patch.object(MODULE, "call_black_rot", return_value=success), \
+                mock.patch.object(
+                    MODULE, "call_season_climate", return_value={"ok": True, "stdout": {"status": "success"}},
+                ), mock.patch.object(
+                    MODULE, "train_personalized_models",
+                    return_value={"ok": True, "models": [], "failures": []},
+                ) as train, redirect_stdout(output):
+            status = MODULE.mode_refresh(args)
+
+        # Every field was refreshed in turn, whatever happened to the second.
+        self.assertEqual(called.call_count, 6)
+        # The run is tried again for the field that failed ...
+        self.assertEqual(status, 1)
+        # ... and the fields that did refresh are trained meanwhile.
+        train.assert_called_once()
+        self.assertEqual(train.call_args.args[0], ["field_1", "field_3"])
+        report = json.loads(output.getvalue().splitlines()[-1])
+        self.assertEqual(report["trained_fields"], ["field_1", "field_3"])
+        self.assertEqual([item["field"] for item in report["failures"]], ["field_2"])
+
+    def test_when_every_field_fails_nothing_is_trained(self):
+        args = types.SimpleNamespace(
+            days=31, high_threshold=70, watch_threshold=50, delta_threshold=15,
+        )
+        failure = {"ok": False, "returncode": 1, "stderr": "no weather", "stdout": {}}
+        with mock.patch.object(MODULE, "refresh_forecast_once", return_value={"ok": True}), \
+                mock.patch.object(MODULE, "configured_fields", return_value=["field_1"]), \
+                mock.patch.object(MODULE, "call_daily", return_value=failure), \
+                mock.patch.object(MODULE, "call_black_rot", return_value=failure), \
+                mock.patch.object(
+                    MODULE, "call_season_climate", return_value={"ok": True, "stdout": {"status": "success"}},
+                ), mock.patch.object(MODULE, "train_personalized_models") as train, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(MODULE.mode_refresh(args), 1)
+        train.assert_not_called()
+
     def test_climate_research_failure_does_not_block_disease_alert_cache(self):
         args = types.SimpleNamespace(
             days=31, high_threshold=70, watch_threshold=50, delta_threshold=15,

@@ -82,6 +82,7 @@ if [ -d "$GOIDANICH_ROOT" ]; then
     dashboard_publish.py \
     disease_tasks.py \
     disease_tasks.yaml \
+    federated_aggregate.py \
     field_config.py \
     network_config.yaml \
     forecast_projection.py \

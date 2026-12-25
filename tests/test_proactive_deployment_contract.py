@@ -16,6 +16,13 @@ class ProactiveDeploymentContractTest(unittest.TestCase):
         self.assertIn('proactive-field-agent evidence-only observe check failed', script)
         self.assertIn('proactive-field-agent:proactive_field_agent', script)
 
+    def test_board_sync_copies_what_the_copied_field_programs_need(self):
+        """The check of a shared model imports the aggregation program: a board
+        that gets one without the other cannot run the check."""
+        script = (ROOT / "scripts" / "sync_vineyard_board.sh").read_text(encoding="utf-8")
+        for module in ("validate_shared_model.py", "federated_aggregate.py"):
+            self.assertIn(f"    {module}", script)
+
     def test_board_sync_installs_the_domain_neutral_research_engine(self):
         script = (ROOT / "scripts" / "sync_vineyard_board.sh").read_text(encoding="utf-8")
         self.assertIn("research_agent", script)

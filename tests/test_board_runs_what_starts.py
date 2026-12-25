@@ -21,8 +21,9 @@ NEED_PANDAS = (
 )
 # A stand-in for a program of the field repository: it tells what it was and
 # what it was given. A field named in SKILL_TEST_FAILS answers that it failed.
-ECHO = """import json, os, sys
+ECHO = """import json, os, sys, time
 argv = sys.argv[1:]
+time.sleep(float(os.environ.get("TEST_TAKES", "0")))
 field = argv[argv.index("--field") + 1] if "--field" in argv else None
 print(json.dumps({"ok": field != os.environ.get("TEST_FAILS"), "program": os.path.basename(sys.argv[0]), "argv": argv}))
 """
@@ -158,6 +159,50 @@ def test_the_scheduled_daily_update_uses_the_boards_program_and_frees_its_lock(t
     assert update["program"] == "board_update_dashboard.py" and update["ok"] is True
     assert sorted(update["fields"]) == ["field_1", "field_2"]
     assert not (repo / "results" / ".vineyard_disease_daily.lock").exists()
+
+
+def test_a_field_that_cannot_finish_in_the_time_given_is_left_and_named(tmp_path):
+    answer = ask(repository(tmp_path / "board"), "daily_update",
+                 TEST_TAKES="1.2", SKILL_TIMEOUT="2", SKILL_FIELD_SECONDS="1")
+    result = answer["result"]
+    assert answer["status"] == "error"
+    assert (list(result["fields"]), result["left"], result["failed"]) == (["field_1"], ["field_2"], [])
+    assert result["fields"]["field_1"]["ok"] is True
+    # Asked for by name, the field that was left is done.
+    again = ask(repository(tmp_path / "again"), "daily_update", SKILL_FIELD="field_2",
+                TEST_TAKES="1.2", SKILL_TIMEOUT="2", SKILL_FIELD_SECONDS="1")
+    assert (again["status"], again["result"]["left"]) == ("success", [])
+
+
+def lock_of(repo, owner, began):
+    (repo / "results").mkdir(exist_ok=True)
+    lock = repo / "results" / ".vineyard_disease_daily.lock"
+    lock.write_text(f"{owner} {int(began)}\n", encoding="utf-8")
+    return lock
+
+
+def test_the_lock_of_a_run_that_is_gone_is_taken_over(tmp_path):
+    import time
+    ended = subprocess.Popen(["python3", "-c", "pass"])
+    ended.wait()
+    repo = repository(tmp_path / "board")
+    lock_of(repo, ended.pid, time.time())
+    answer = ask(repo, "cron_daily")
+    assert answer["result"].get("already_running") is None, answer
+    assert answer["result"]["update"]["ok"] is True
+    assert not (repo / "results" / ".vineyard_disease_daily.lock").exists()
+
+
+def test_the_lock_of_a_run_still_going_is_kept(tmp_path):
+    import time
+    repo = repository(tmp_path / "board")
+    lock = lock_of(repo, os.getpid(), time.time())
+    answer = ask(repo, "cron_daily")
+    assert answer["result"]["already_running"] is True
+    assert lock.exists()
+    # Older than any run can be, it is taken over though its number is in use.
+    lock_of(repo, os.getpid(), time.time() - 3 * 3600)
+    assert ask(repo, "cron_daily")["result"]["update"]["ok"] is True
 
 
 def test_a_period_report_is_drawn_by_the_boards_program(tmp_path):

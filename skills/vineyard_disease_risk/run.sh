@@ -187,19 +187,54 @@ def refresh_topology(repo):
     return run(repo, ["python3", "stations.py"], timeout=120)
 
 
+def lock_is_left_behind(lock_path, longest):
+    """Whether the run that wrote the lock is gone.
+
+    The lock holds that run's process number and when it began. A run that
+    was stopped from outside leaves its lock; without this every later run
+    would answer "already running" for good.
+    """
+    try:
+        with open(lock_path, encoding="utf-8") as handle:
+            owner, began = handle.read().split()[:2]
+        owner, began = int(owner), int(began)
+    except (OSError, ValueError):
+        # Being written this moment, or unreadable: its age decides.
+        try:
+            return time.time() - os.path.getmtime(lock_path) > longest
+        except OSError:
+            return False
+    if time.time() - began > longest:
+        return True
+    try:
+        os.kill(owner, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def locked_daily_update(repo, disease, field, today):
     results_dir = os.path.join(repo, "results")
     os.makedirs(results_dir, exist_ok=True)
     lock_path = os.path.join(results_dir, ".vineyard_disease_daily.lock")
+    running = {
+        "ok": False,
+        "already_running": True,
+        "lock_path": lock_path,
+        "message": "daily update is already running",
+    }
     try:
         lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
-        return {
-            "ok": False,
-            "already_running": True,
-            "lock_path": lock_path,
-            "message": "daily update is already running",
-        }
+        if not lock_is_left_behind(lock_path, 2 * int(env("TIMEOUT", "900"))):
+            return running
+        try:
+            os.unlink(lock_path)
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except OSError:
+            return running
     try:
         os.write(lock_fd, f"{os.getpid()} {int(time.time())}\n".encode("utf-8"))
         os.close(lock_fd)
@@ -684,7 +719,7 @@ def board_plot(repo, disease, field):
     }
 
 
-def board_update(repo, disease, field, today):
+def board_update(repo, disease, field, today, timeout=None):
     """Bring one field up to date with the board's own programs."""
     script = os.path.join(repo, "board_update_dashboard.py")
     if not os.path.exists(script):
@@ -717,7 +752,7 @@ def board_update(repo, disease, field, today):
         cmd.append("--skip-forecast")
     if env("ALLOW_FALLBACK_PLOT", "").lower() == "true":
         cmd.append("--allow-fallback-plot")
-    result = run(repo, cmd, timeout=int(env("TIMEOUT", "900")))
+    result = run(repo, cmd, timeout=timeout or int(env("TIMEOUT", "900")))
     if isinstance(result.get("stdout"), dict) and isinstance(result["stdout"].get("plot"), str):
         plot = result["stdout"]["plot"]
         if plot and not os.path.isabs(plot):
@@ -734,20 +769,33 @@ def board_daily_update(repo, disease, field, today):
     """The daily update with the board's own programs: every field, each on its own.
 
     A field that fails is told under its name, and the others are still done.
+
+    The whole call has the time the caller gave it (``timeout``): whoever
+    asked waits only a little longer than that. A field takes minutes on a
+    board, so one that could not finish in what is left is not started; it
+    is named under ``left``, to be asked for by name in a next call.
     """
     fields = [field] if field else repo_fields(repo)
-    done = {}
+    budget = int(env("TIMEOUT", "900"))
+    a_field_takes = int(env("FIELD_SECONDS", "240"))
+    started = time.time()
+    done, left = {}, []
     for one in fields:
+        remaining = budget - (time.time() - started)
+        if done and remaining < a_field_takes:
+            left.append(one)
+            continue
         try:
-            done[one] = board_update(repo, disease, one, env("DATE", today))
+            done[one] = board_update(repo, disease, one, env("DATE", today), timeout=max(60, int(remaining)))
             done[one]["ok"] = board_update_done(done[one])
         except Exception as exc:
             done[one] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:300]}
     return {
-        "ok": bool(done) and all(item.get("ok") for item in done.values()),
+        "ok": bool(done) and not left and all(item.get("ok") for item in done.values()),
         "program": "board_update_dashboard.py",
         "fields": done,
         "failed": sorted(one for one, item in done.items() if not item.get("ok")),
+        "left": left,
     }
 
 

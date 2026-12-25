@@ -123,6 +123,68 @@ class VineyardGuardCronTest(unittest.TestCase):
         self.assertEqual(report["trained_fields"], ["field_1", "field_3"])
         self.assertEqual([item["field"] for item in report["failures"]], ["field_2"])
 
+    def refresh(self, forecast, daily=None, fields=("field_1", "field_2"), training=None):
+        args = types.SimpleNamespace(days=31, high_threshold=70, watch_threshold=50, delta_threshold=15)
+        success = {"ok": True, "stdout": {"status": "success"}}
+        output = io.StringIO()
+        with mock.patch.object(MODULE, "refresh_forecast_once", return_value=forecast), \
+                mock.patch.object(MODULE, "configured_fields", return_value=list(fields)), \
+                mock.patch.object(MODULE, "call_daily", side_effect=daily or (lambda params: success)) as called, \
+                mock.patch.object(MODULE, "call_black_rot", return_value=success), \
+                mock.patch.object(MODULE, "call_season_climate", return_value=success), \
+                mock.patch.object(
+                    MODULE, "train_personalized_models",
+                    return_value=training or {"ok": True, "models": [], "failures": []},
+                ) as train, redirect_stdout(output):
+            status = MODULE.mode_refresh(args)
+        return status, output.getvalue(), called, train
+
+    def test_a_forecast_that_broke_for_one_field_does_not_stop_the_refresh_of_the_fields(self):
+        forecast = {"ok": False, "returncode": 1, "stderr": "", "stdout": {"ok": True, "fields": {
+            "field_1": {"ok": True, "fetched": 16},
+            "field_2": {"ok": False, "broke": True, "error": "OperationalError: database is locked"},
+        }}}
+        status, printed, called, train = self.refresh(forecast)
+        # Both fields are refreshed and trained; the run is tried again for the forecast.
+        self.assertEqual((status, called.call_count), (1, 4))
+        self.assertEqual(train.call_args.args[0], ["field_1", "field_2"])
+        report = json.loads(printed.splitlines()[-1])
+        self.assertEqual(report["forecast_failures"], [
+            {"field": "field_2", "forecast": "OperationalError: database is locked"},
+        ])
+        self.assertEqual(report["failures"], [])
+
+    def test_a_forecast_run_that_stored_nothing_still_stops_the_refresh(self):
+        for forecast in (
+            {"ok": False, "returncode": 1, "stderr": "Traceback ...", "stdout": {}},
+            {"ok": False, "returncode": 1, "stderr": "", "stdout": {"fields": {"field_1": {"ok": False}}}},
+            {"ok": False, "returncode": 1, "stderr": "", "stdout": "not json"},
+        ):
+            status, printed, called, train = self.refresh(forecast)
+            self.assertEqual((status, called.call_count), (1, 0))
+            train.assert_not_called()
+            self.assertIn("forecast refresh failed", printed)
+
+    def test_the_reason_a_field_failed_survives_a_long_report(self):
+        long = "x" * 9000
+        failure = {"ok": False, "returncode": 1, "stderr": "database disk image is malformed", "stdout": {}}
+
+        def daily(params):
+            return failure if (params["field"], params["disease"]) == ("field_5", "downy_mildew") else \
+                {"ok": True, "stdout": {"status": "success"}}
+
+        status, printed, _, _ = self.refresh(
+            {"ok": True}, daily=daily, fields=[f"field_{n}" for n in range(1, 6)],
+            training={"ok": False, "models": [], "failures": [
+                {"field": f"field_{n}", "stderr": long} for n in range(1, 5)
+            ]},
+        )
+        self.assertEqual(status, 1)
+        line = printed.splitlines()[-1]
+        self.assertLessEqual(len(line), 4000)
+        self.assertIn("database disk image is malformed", line)
+        self.assertLess(line.index("field_5"), line.index("training_failures"))
+
     def test_when_every_field_fails_nothing_is_trained(self):
         args = types.SimpleNamespace(
             days=31, high_threshold=70, watch_threshold=50, delta_threshold=15,

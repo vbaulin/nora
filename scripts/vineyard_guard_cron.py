@@ -319,13 +319,41 @@ def text_from_result(result):
     return ""
 
 
+def brief(value, limit=500):
+    """What went wrong, short enough that a long report cannot crowd it out."""
+    if not isinstance(value, str):
+        value = json.dumps(value, ensure_ascii=False)
+    value = value.strip()
+    return value if len(value) <= limit else value[:limit // 2] + " ... " + value[-limit // 2:]
+
+
+def forecast_by_field(forecast):
+    """What the forecast run says of each field, when it says it field by field."""
+    said = forecast.get("stdout")
+    fields = said.get("fields") if isinstance(said, dict) else None
+    return {
+        field: item for field, item in (fields.items() if isinstance(fields, dict) else [])
+        if isinstance(item, dict)
+    }
+
+
 def mode_refresh(args):
     observed_end = (dt.date.today() - dt.timedelta(days=1)).isoformat()
     forecast = refresh_forecast_once()
+    forecast_failures = []
     if not forecast["ok"]:
-        print("Vineyard Guard forecast refresh failed.")
-        print(forecast.get("stderr") or json.dumps(forecast.get("stdout"), ensure_ascii=False)[:800])
-        return 1
+        by_field = forecast_by_field(forecast)
+        if not any(item.get("ok") for item in by_field.values()):
+            print("Vineyard Guard forecast refresh failed.")
+            print(forecast.get("stderr") or json.dumps(forecast.get("stdout"), ensure_ascii=False)[:800])
+            return 1
+        # Each field is its own unit. The forecast of some fields was stored:
+        # the refresh goes on for every field, and the run ends as failed so
+        # that the forecast is tried again for the field it broke for.
+        forecast_failures = [
+            {"field": field, "forecast": brief(item.get("error") or "not stored", 300)}
+            for field, item in by_field.items() if not item.get("ok")
+        ]
     fields = configured_fields()
     if not fields:
         print("Vineyard Guard daily cache refresh failed: no fields configured.")
@@ -391,7 +419,7 @@ def mode_refresh(args):
         climate.get("ok")
         and climate_payload.get("status") in {"success", "partial"}
     )
-    if failures:
+    if failures or forecast_failures:
         # Each field is its own unit. The fields whose record did refresh get
         # their models trained today; the run still ends as failed, so that
         # the refresh is tried again for the field that did not.
@@ -399,11 +427,21 @@ def mode_refresh(args):
         ahead = [field for field in fields if field not in behind]
         training = train_personalized_models(ahead, observed_end) if ahead else {}
         print("Vineyard Guard daily cache refresh incomplete.")
+        # What failed comes first and each part is kept short: the log line
+        # is cut at a length, and the reason must not be what is cut away.
         print(json.dumps({
-            "refreshed": refreshed,
+            "failures": [
+                {
+                    "field": failure.get("field"), "disease": failure.get("disease"),
+                    "returncode": failure.get("returncode"),
+                    "stderr": brief(failure.get("stderr") or ""), "stdout": brief(failure.get("stdout") or {}),
+                }
+                for failure in failures
+            ],
+            "forecast_failures": forecast_failures,
+            "training_failures": [brief(item, 300) for item in training.get("failures") or []],
             "trained_fields": ahead,
-            "training_failures": training.get("failures") or [],
-            "failures": failures,
+            "refreshed": refreshed,
         }, ensure_ascii=False)[:4000])
         return 1
     training = train_personalized_models(fields, observed_end)

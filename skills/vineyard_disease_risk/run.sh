@@ -31,9 +31,6 @@ def repo_path():
     legacy_path = "/root/goidanich"
     if os.path.isdir(legacy_path):
         return legacy_path
-    dev_path = "/Users/vbaulin/antigr/goidanich"
-    if os.path.isdir(dev_path):
-        return dev_path
     return configured
 
 

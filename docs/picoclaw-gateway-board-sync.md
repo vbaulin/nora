@@ -193,17 +193,18 @@ It adds:
 Use a throwaway upstream checkout:
 
 ```sh
+NORA=/path/to/your/nora   # this repository
 WORK=/private/tmp/sipeed-picoclaw-rebuild
 rm -rf "$WORK"
 git clone https://github.com/sipeed/picoclaw "$WORK"
 cd "$WORK"
 git checkout 49183d7e8daed0dba89ddbb6fcb60089401d9680
-git apply /Users/vbaulin/antigr/picoClaw/patches/sipeed-picoclaw-task-runner-tool-first.patch
+git apply "$NORA/patches/sipeed-picoclaw-task-runner-tool-first.patch"
 git apply \
   --include=pkg/commands/cmd_start.go \
   --include=pkg/env.go \
   --include=pkg/gateway/gateway.go \
-  /Users/vbaulin/antigr/picoClaw/patches/sipeed-picoclaw-structured-telegram.patch
+  "$NORA/patches/sipeed-picoclaw-structured-telegram.patch"
 ```
 
 The patch is tested against upstream commit
@@ -221,8 +222,8 @@ Build the launcher frontend/backend:
 
 ```sh
 cd "$WORK/web/frontend"
-PATH=/Users/vbaulin/.nvm/versions/node/v22.12.0/bin:$PATH pnpm install --frozen-lockfile
-PATH=/Users/vbaulin/.nvm/versions/node/v22.12.0/bin:$PATH pnpm build:backend
+pnpm install --frozen-lockfile   # Node 22 on PATH
+pnpm build:backend
 
 cd "$WORK"
 GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 \
@@ -262,7 +263,7 @@ verify the embedded version string and rerun the tests before installation.
 Build nano-os-agent from this repository when the web Task Runner is required:
 
 ```sh
-cd /Users/vbaulin/antigr/picoClaw
+cd "$NORA"
 GOCACHE=/private/tmp/go-build-cache GOMODCACHE=/private/tmp/go-mod-cache \
   CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 GOTOOLCHAIN=auto \
   go build -v -ldflags "-s -w" \

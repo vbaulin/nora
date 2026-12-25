@@ -106,6 +106,23 @@ echo "repairing board skill discovery without duplicate skill copies"
 ssh_board "$BOARD" 'sh -s' <<'SH'
 set -eu
 
+# A workspace entry is a bind mount of the real skill directory. Deleting the
+# entry while it is still mounted deletes the skill itself, so an entry is
+# removed only after every mount on it is gone. BusyBox mountpoint does not
+# see a bind mount on the same card; /proc/mounts does.
+release_skill_entry() {
+  tries=0
+  while grep -q " $1 " /proc/mounts 2>/dev/null && [ "$tries" -lt 8 ]; do
+    umount "$1" 2>/dev/null || break
+    tries=$((tries + 1))
+  done
+}
+
+shows_real_skill() {
+  grep -q " $1 " /proc/mounts 2>/dev/null && return 0
+  [ -d "$1" ] && [ -d "$2" ] && [ "$1" -ef "$2" ] 2>/dev/null
+}
+
 mkdir -p /root/.picoclaw/workspace/skills
 mkdir -p /root/.picoclaw/workspace/pico
 mkdir -p /root/.picoclaw
@@ -150,10 +167,15 @@ for skill in \
   research_agent \
   vineyard_season_climate
 do
-  umount "/root/.picoclaw/workspace/skills/$skill" 2>/dev/null || true
-  rm -rf "/root/.picoclaw/workspace/skills/$skill"
-  mkdir -p "/root/.picoclaw/workspace/skills/$skill"
-  mount --bind "/root/nano-os-agent/skills/$skill" "/root/.picoclaw/workspace/skills/$skill"
+  entry="/root/.picoclaw/workspace/skills/$skill"
+  release_skill_entry "$entry"
+  if shows_real_skill "$entry" "/root/nano-os-agent/skills/$skill"; then
+    echo "left as it is, still mounted: $entry" >&2
+    continue
+  fi
+  rm -rf "$entry"
+  mkdir -p "$entry"
+  mount --bind "/root/nano-os-agent/skills/$skill" "$entry"
 done
 
 for pair in \
@@ -178,6 +200,10 @@ do
   link="/root/.picoclaw/workspace/skills/$hyphen_name"
   if [ -d "$target" ]; then
     if [ -e "$link" ] && [ ! -L "$link" ]; then
+      if shows_real_skill "$link" "$target"; then
+        echo "left as it is, still mounted: $link" >&2
+        continue
+      fi
       rm -rf "$link"
     fi
     ln -sfn "$target" "$link"
@@ -188,7 +214,8 @@ done
 # they are not valid PicoClaw skill packages there. Remove the duplicate copies
 # instead of patching them in place.
 for stale in fermentation_monitor wine_grape_analyzer; do
-  if [ ! -L "/root/.picoclaw/workspace/skills/$stale" ]; then
+  if [ ! -L "/root/.picoclaw/workspace/skills/$stale" ] \
+    && ! grep -q " /root/.picoclaw/workspace/skills/$stale " /proc/mounts 2>/dev/null; then
     rm -rf "/root/.picoclaw/workspace/skills/$stale"
   fi
 done
@@ -231,6 +258,23 @@ cp /tmp/root.cron.new /etc/crontabs/root
 cat > /etc/init.d/S96picoclaw_skill_mounts <<'MOUNTSH'
 #!/bin/sh
 
+# A workspace entry is a bind mount of the real skill directory. Deleting the
+# entry while it is still mounted deletes the skill itself, so an entry is
+# removed only after every mount on it is gone. BusyBox mountpoint does not
+# see a bind mount on the same card; /proc/mounts does.
+release_skill_entry() {
+  tries=0
+  while grep -q " $1 " /proc/mounts 2>/dev/null && [ "$tries" -lt 8 ]; do
+    umount "$1" 2>/dev/null || break
+    tries=$((tries + 1))
+  done
+}
+
+shows_real_skill() {
+  grep -q " $1 " /proc/mounts 2>/dev/null && return 0
+  [ -d "$1" ] && [ -d "$2" ] && [ "$1" -ef "$2" ] 2>/dev/null
+}
+
 case "$1" in
   start)
     mkdir -p /root/.picoclaw/workspace/skills
@@ -251,10 +295,15 @@ case "$1" in
       vineyard_season_climate
     do
       if [ -d "/root/nano-os-agent/skills/$skill" ]; then
-        umount "/root/.picoclaw/workspace/skills/$skill" 2>/dev/null || true
-        rm -rf "/root/.picoclaw/workspace/skills/$skill"
-        mkdir -p "/root/.picoclaw/workspace/skills/$skill"
-        mount --bind "/root/nano-os-agent/skills/$skill" "/root/.picoclaw/workspace/skills/$skill"
+        entry="/root/.picoclaw/workspace/skills/$skill"
+        release_skill_entry "$entry"
+        if shows_real_skill "$entry" "/root/nano-os-agent/skills/$skill"; then
+          echo "left as it is, still mounted: $entry" >&2
+          continue
+        fi
+        rm -rf "$entry"
+        mkdir -p "$entry"
+        mount --bind "/root/nano-os-agent/skills/$skill" "$entry"
       fi
     done
     for pair in \
@@ -279,6 +328,10 @@ case "$1" in
       link="/root/.picoclaw/workspace/skills/$hyphen_name"
       if [ -d "$target" ]; then
         if [ -e "$link" ] && [ ! -L "$link" ]; then
+          if shows_real_skill "$link" "$target"; then
+            echo "left as it is, still mounted: $link" >&2
+            continue
+          fi
           rm -rf "$link"
         fi
         ln -sfn "$target" "$link"
@@ -302,7 +355,7 @@ case "$1" in
       research_agent \
       vineyard_season_climate
     do
-      umount "/root/.picoclaw/workspace/skills/$skill" 2>/dev/null || true
+      release_skill_entry "/root/.picoclaw/workspace/skills/$skill"
     done
     ;;
   restart)

@@ -46,11 +46,11 @@ parameters:
 During development on the colocated machine, use:
 
 ```yaml
-repo_path: /Users/vbaulin/antigr/goidanich
+repo_path: /path/to/your/goidanich
 ```
 
-The wrapper also falls back to that development path if `/root/goidanich` is not
-present.
+The wrapper has no built-in development path: off the board, pass `repo_path`
+(or set `SKILL_REPO_PATH`).
 
 ### Daily cron
 

@@ -46,7 +46,6 @@ def repo_path(params):
         params.get("repo_path"),
         os.environ.get("SKILL_REPO_PATH"),
         "/root/.picoclaw/workspace/goidanich",
-        "/Users/vbaulin/antigr/goidanich",
     ]
     return next((path for path in candidates if path and os.path.isdir(path)), candidates[2])
 

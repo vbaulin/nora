@@ -332,7 +332,7 @@ chmod +x /root/nano-os-agent/nano-os-agent
 '
 ```
 
-After copying the repository runtime, run `scripts/sync_vineyard_board.sh`.
+After copying the repository runtime, run the application's own sync script (for Vineyard Guard, `board/scripts/sync_vineyard_board.sh` in its repository).
 The sync now has three mandatory proactive-field gates and exits nonzero when
 any of them fails:
 

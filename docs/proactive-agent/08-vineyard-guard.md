@@ -7,6 +7,11 @@ eyebrow: Chapter 8
 
 # Build an Application for Your Domain
 
+> **Where the code is.** Vineyard Guard is an application built on Nora. Its skills, its scheduler and
+> its board set-up scripts live in the application's own repository, in its `board/` folder, not in this
+> one. The paths named below (`skills/...`, `scripts/...`) are paths inside that folder. Nora supplies the
+> general parts: the task executor, the research agent, the proactive field agent, the notifier and the chat app.
+
 An application makes Nora useful to a particular community. It names the
 subjects that matter, connects trusted models and measurements, and explains a
 finding in the language of the people who can act on it. You add this knowledge

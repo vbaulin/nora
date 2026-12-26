@@ -1,5 +1,10 @@
 # Vineyard Guard App Runtime
 
+> **Where the code is.** Vineyard Guard is an application built on Nora. Its skills, its scheduler and
+> its board set-up scripts live in the application's own repository, in its `board/` folder, not in this
+> one. The paths named below (`skills/...`, `scripts/...`) are paths inside that folder. Nora supplies the
+> general parts: the task executor, the research agent, the proactive field agent, the notifier and the chat app.
+
 Vineyard Guard is a field application built on the PicoClaw and nano-os-agent
 platform modules. PicoClaw is the gateway/orchestrator binary. nano-os-agent is
 the deterministic board executor. Vineyard Guard is the agricultural app

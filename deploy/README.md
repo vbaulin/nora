@@ -148,7 +148,7 @@ writes local findings; nothing in this path requires an ingress rule.
 - The PicoClaw gateway binary and its Telegram route are deployed separately
   and are RISC-V builds today.
 - `native_compile` expects the LicheeRV toolchain at a fixed path.
-- `scripts/sync_vineyard_board.sh` deploys to a board over SSH and is not a
+- The Vineyard Guard application's `board/scripts/sync_vineyard_board.sh` deploys to a board over SSH and is not a
   cloud installer.
 
 None of these are needed to run experiments and research their results.

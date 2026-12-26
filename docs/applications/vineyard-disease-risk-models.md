@@ -144,7 +144,7 @@ SQLite status, record feedback, and expose compact JSON results through MCP.
 
 For the full control-plane contract, including picoClaw on the machine,
 `../goidanich`, cron tasks, neighbour refresh, and federated learning modes, see
-[picoClaw, nano-os-agent, and Goidanich coordination](../../PICOCLAW_GOIDANICH_COORDINATION.md).
+the coordination notes in the application's repository (`board/docs/PICOCLAW_GOIDANICH_COORDINATION.md`).
 
 The useful loop is:
 

@@ -167,6 +167,36 @@ def out_of_season_text(lang, season):
     return OUT_OF_SEASON_WORDS[code].format(season=f" ({start} / {end})" if start and end else "")
 
 
+def fields_at_rest(repo, day):
+    """The fields outside their season on ``day``: ``{field: {"start", "end"}}``.
+
+    Asked of the field agent, as the scheduler and the daily briefing ask it.
+    ``day`` is the calendar day of the question, never the newest stored hour:
+    outside the season no hour is stored, and the newest one stays the
+    season's last. When the season cannot be told no field is at rest.
+    """
+    runner = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "proactive_field_agent", "run.py",
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, runner],
+            input=json.dumps({"mode": "season", "repo_path": repo, "today": day}),
+            text=True, capture_output=True, timeout=60,
+        )
+        answer = json.loads(proc.stdout)
+        if answer.get("status") != "success" or not answer.get("known"):
+            return {}
+        asked = dt.date.fromisoformat(day)
+        return {
+            str(field): {"start": window["start"], "end": window["end"]}
+            for field, window in (answer.get("fields") or {}).items()
+            if not dt.date.fromisoformat(window["start"]) <= asked <= dt.date.fromisoformat(window["end"])
+        }
+    except Exception:
+        return {}
+
+
 def language(repo):
     config = load_config(repo)
     return str((config.get("notifications") or {}).get("language") or (config.get("board") or {}).get("preferred_language") or "en").lower()
@@ -879,12 +909,25 @@ def main():
     if not fields:
         print(json.dumps({"status": "error", "error": "no matching field in agent_config.yaml"}))
         raise SystemExit(1)
-    today = str(params.get("date") or params.get("end") or latest_observed_day(repo, fields))[:10]
+    asked_day = str(params.get("date") or params.get("end") or "")[:10]
+    today = asked_day or latest_observed_day(repo, fields)
     lang = language(repo)
     reports = []
     media = []
     multi_field = len(fields) > 1
+    # The scheduler's own refresh (force_refresh) decides for itself.
+    resting = {} if params.get("force_refresh") else fields_at_rest(repo, asked_day or dt.date.today().isoformat())
     for field in fields:
+        if field["id"] in resting:
+            # No model is calculated for this day. The last stored report is
+            # of another day and is not given as the answer.
+            reports.append({
+                "field": field["id"], "status": "out_of_season",
+                "field_label": field_label(field, multi_field=multi_field),
+                "season": resting[field["id"]],
+                "send_text": out_of_season_text(lang, resting[field["id"]]),
+            })
+            continue
         path = state_path(repo, field["id"])
         state = None if params.get("force_refresh") else current_state(path, today)
         update = {"ok": True, "cached": True}

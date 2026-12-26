@@ -621,6 +621,11 @@ def black_rot_alert_payload(args):
             "error": black.get("stderr") or json.dumps(black.get("stdout"), ensure_ascii=False)[:800],
         }
     black_payload = black.get("stdout") or {}
+    if black_payload.get("status") == "out_of_season":
+        # The skill reads every field as outside its season: nothing to say.
+        return {"ok": True, "out_of_season": True, "send_text": "", "media": [], "has_alert": False,
+                "alert_fields": [], "documented_fields": [], "include_daily_summary": False,
+                "language": black_payload.get("language") or ""}
     alert_reports = []
     alert_fields = set()
     documented_fields = set()
@@ -678,6 +683,9 @@ def mode_black_rot(args):
         print("Vineyard Guard black-rot prognosis failed.")
         print(payload.get("error") or "unknown black-rot error")
         return 1
+    if payload.get("out_of_season"):
+        print("The black-rot report reads every field as outside its season: no black-rot prognosis is made.")
+        return 0
     black_text = payload.get("send_text") or ""
     black_media = payload.get("media") or []
     black_title = next((line.strip() for line in black_text.splitlines() if line.strip()), "Black-rot prognosis")
@@ -724,6 +732,10 @@ def mode_alert(args):
             "package_notification": False,
         })
         payload = result.get("stdout") or {}
+        if result.get("ok") and payload.get("status") == "out_of_season":
+            # The report reads every field as outside its season where the
+            # scheduler does not: its reading is followed, as in the refresh.
+            continue
         if not result.get("ok") or payload.get("status") not in {"success", "cache_missing"}:
             print(f"Vineyard Guard {disease} alert evaluation failed.")
             print(result.get("stderr") or json.dumps(payload, ensure_ascii=False)[:800])
@@ -735,6 +747,9 @@ def mode_alert(args):
         print("Vineyard Guard black-rot alert evaluation failed.")
         print(black.get("error") or "unknown black-rot error")
         return 1
+    if not disease_payloads and black.get("out_of_season"):
+        print("The reports read every field as outside its season: no disease summary is made.")
+        return 0
 
     message_parts = [payload.get("send_text") or "" for payload in disease_payloads]
     if black.get("include_daily_summary"):

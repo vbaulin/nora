@@ -675,5 +675,37 @@ class OffSeasonRefreshTest(unittest.TestCase):
         self.assertIn("weather kept for 1 of 1 fields", printed)
 
 
+class ReportsReadTheSeasonTest(unittest.TestCase):
+    """A report that says "outside the season" where the scheduler read "in season" is followed, not retried."""
+
+    ARGS = types.SimpleNamespace(days=31, high_threshold=70, watch_threshold=50, delta_threshold=15, outbox="/tmp/test-outbox")
+
+    def test_the_summary_duty_ends_well_when_every_report_reads_the_fields_as_at_rest(self):
+        rest = {"ok": True, "stdout": {"status": "out_of_season", "send_text": "no risk is calculated"}}
+        black = {"ok": True, "stdout": {"status": "out_of_season", "field_reports": [], "language": "ca"}}
+        with mock.patch.object(MODULE, "out_of_season", return_value=False), \
+                mock.patch.object(MODULE, "call_daily", return_value=rest), \
+                mock.patch.object(MODULE, "call_black_rot", return_value=black), \
+                mock.patch.object(MODULE, "call_farmer_notify") as notify:
+            self.assertEqual(MODULE.mode_alert(self.ARGS), 0)
+        notify.assert_not_called()
+
+    def test_the_black_rot_duty_ends_well_and_sends_nothing(self):
+        black = {"ok": True, "stdout": {"status": "out_of_season", "field_reports": [], "language": "ca"}}
+        with mock.patch.object(MODULE, "out_of_season", return_value=False), \
+                mock.patch.object(MODULE, "call_black_rot", return_value=black), \
+                mock.patch.object(MODULE, "call_farmer_notify") as notify:
+            self.assertEqual(MODULE.mode_black_rot(self.ARGS), 0)
+        notify.assert_not_called()
+
+    def test_a_report_that_failed_is_still_a_failure(self):
+        failed = {"ok": True, "stdout": {"status": "error"}}
+        with mock.patch.object(MODULE, "out_of_season", return_value=False), \
+                mock.patch.object(MODULE, "call_daily", return_value=failed), \
+                mock.patch.object(MODULE, "call_farmer_notify") as notify:
+            self.assertEqual(MODULE.mode_alert(self.ARGS), 1)
+        notify.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

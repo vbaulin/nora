@@ -225,3 +225,69 @@ def test_a_period_report_is_drawn_by_the_boards_program(tmp_path):
     assert "predict_period.py" not in json.dumps(answer)
     drawn = [value for value in answer["result"].values() if isinstance(value, str) and value.endswith(".svg")]
     assert drawn and os.path.exists(drawn[0])
+
+
+
+# What the field agent answers about the season, for the skill's status.
+SEASON_AGENT = """import json, sys
+asked = json.load(sys.stdin)
+print(json.dumps({"status": "success", "known": True, "asked": asked, "fields": {
+    "field_1": {"start": "2026-04-01", "end": "2026-09-30"},
+    "field_2": {"start": "2026-04-01", "end": %r}}}))
+"""
+
+
+def skills_with_a_season(folder, second_field_ends):
+    """A copy of the skill beside a field agent that tells the season."""
+    (folder / "vineyard_disease_risk").mkdir(parents=True)
+    (folder / "proactive_field_agent").mkdir()
+    wrapper = folder / "vineyard_disease_risk" / "run.sh"
+    wrapper.write_text(WRAPPER.read_text(encoding="utf-8"), encoding="utf-8")
+    (folder / "proactive_field_agent" / "run.py").write_text(SEASON_AGENT % second_field_ends, encoding="utf-8")
+    return wrapper
+
+
+def status_of(wrapper, repo, **more):
+    with sqlite3.connect(repo / "goidanich.db") as conn:
+        conn.executescript("""
+            create table if not exists goidanich_daily_predictions (field_id, day, station, baseline_risk,
+                personalized_risk, neighbor_alert_risk, model_version);
+            create table if not exists disease_daily_predictions (field_id, day, station, disease_id, trained);
+            delete from goidanich_daily_predictions;
+            insert into goidanich_daily_predictions values ('field_1', '2026-12-24', 'S', 81, 15, 0, 'v');
+            insert into goidanich_daily_predictions values ('field_2', '2026-12-24', 'S', 12, 15, 0, 'v');
+        """)
+    env = {key: value for key, value in os.environ.items() if not key.startswith("SKILL_")}
+    env.update({"SKILL_MODE": "current_status", "SKILL_REPO_PATH": str(repo), "SKILL_DATE": "2026-12-26"})
+    env.update({key: str(value) for key, value in more.items()})
+    out = subprocess.run(["sh", str(wrapper)], env=env, capture_output=True, text=True)
+    return json.loads(out.stdout)
+
+
+def test_outside_the_season_the_stored_rows_are_not_the_present_risk(tmp_path):
+    wrapper = skills_with_a_season(tmp_path / "skills", "2026-09-30")
+    answer = status_of(wrapper, repository(tmp_path / "board"))
+    assert answer["status"] == "out_of_season"
+    result = answer["result"]
+    assert result["rows"] == []
+    assert [row["day"] for row in result["last_stored_rows"]] == ["2026-12-24", "2026-12-24"]
+    assert "(2026-04-01 / 2026-09-30)" in result["out_of_season"]
+
+
+def test_a_field_in_its_season_keeps_its_rows_beside_a_field_at_rest(tmp_path):
+    wrapper = skills_with_a_season(tmp_path / "skills", "2026-12-31")
+    repo = repository(tmp_path / "board")
+    answer = status_of(wrapper, repo)
+    assert answer["status"] == "success"
+    assert [row["field_id"] for row in answer["result"]["rows"]] == ["field_2"]
+    assert [row["field_id"] for row in answer["result"]["last_stored_rows"]] == ["field_1"]
+    one = status_of(wrapper, repo, SKILL_FIELD="field_1")
+    assert (one["status"], one["result"]["rows"]) == ("out_of_season", [])
+
+
+def test_a_season_that_cannot_be_told_withholds_nothing(tmp_path):
+    wrapper = skills_with_a_season(tmp_path / "skills", "2026-09-30")
+    (tmp_path / "skills" / "proactive_field_agent" / "run.py").write_text("print('no answer')", encoding="utf-8")
+    answer = status_of(wrapper, repository(tmp_path / "board"))
+    assert answer["status"] == "success"
+    assert len(answer["result"]["rows"]) == 2

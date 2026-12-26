@@ -230,10 +230,11 @@ class WholeBoardReportTest(unittest.TestCase):
 class BlackRotOutOfSeasonTest(unittest.TestCase):
     FIELDS = [{"id": "field_1", "name": "North"}, {"id": "field_2", "name": "South"}]
 
-    def report(self, refresh, state=None, lang="ca"):
+    def report(self, refresh, state=None, lang="ca", rest=None, **asked):
         output = io.StringIO()
         code = 0
-        with mock.patch.object(BLACK_ROT, "load_params", return_value={"mode": "report"}), \
+        with mock.patch.object(BLACK_ROT, "load_params", return_value={"mode": "report", **asked}), \
+                mock.patch.object(BLACK_ROT, "fields_at_rest", return_value=rest or {}), \
                 mock.patch.object(BLACK_ROT, "repo_path", return_value="/x"), \
                 mock.patch.object(BLACK_ROT, "configured_fields", return_value=self.FIELDS), \
                 mock.patch.object(BLACK_ROT, "latest_observed_day", return_value="2026-12-25"), \
@@ -293,3 +294,50 @@ class BlackRotOutOfSeasonTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_a_stored_report_is_not_given_as_the_answer_for_a_field_at_rest(self):
+        # The newest stored hour is the season's last, and a report of that
+        # day is stored: it is of another day than the one asked about.
+        refreshed, read = [], []
+        stored = lambda path, today: read.append(path) or {"plot_path": "/x/plot.png", "latest": {}, "forecast_prediction": {}}
+        said, code = self.report(
+            lambda *args, **kwargs: refreshed.append(args) or {"ok": True, "output": {}},
+            state=stored, rest={"field_1": dict(SEASON), "field_2": dict(SEASON)},
+        )
+        self.assertEqual((said["status"], code), ("out_of_season", 0))
+        self.assertEqual((refreshed, read), ([], []))
+        self.assertEqual(said["media"], [])
+        self.assertIn("(2026-04-01 / 2026-09-30)", said["send_text"])
+
+    def test_the_season_is_asked_for_the_calendar_day_not_for_the_newest_stored_hour(self):
+        asked = []
+        with mock.patch.object(BLACK_ROT, "load_params", return_value={"mode": "report"}), \
+                mock.patch.object(BLACK_ROT, "repo_path", return_value="/x"), \
+                mock.patch.object(BLACK_ROT, "configured_fields", return_value=self.FIELDS), \
+                mock.patch.object(BLACK_ROT, "latest_observed_day", return_value="2026-09-30"), \
+                mock.patch.object(BLACK_ROT, "language", return_value="en"), \
+                mock.patch.object(BLACK_ROT, "fields_at_rest", side_effect=lambda repo, day: asked.append(day) or {
+                    "field_1": dict(SEASON), "field_2": dict(SEASON)}), \
+                redirect_stdout(io.StringIO()):
+            BLACK_ROT.main()
+        self.assertEqual(asked, [BLACK_ROT.dt.date.today().isoformat()])
+
+    def test_the_schedulers_own_refresh_is_not_asked_about_the_season(self):
+        said, code = self.report(
+            self.weather_only, rest=None, force_refresh=True,
+        )
+        self.assertEqual((said["status"], code), ("out_of_season", 0))
+
+    def test_the_field_agents_answer_tells_which_fields_rest(self):
+        answer = json.dumps({"status": "success", "known": True, "fields": {
+            "field_1": dict(SEASON), "field_2": {"start": "2026-04-01", "end": "2026-12-31"}}})
+        with mock.patch.object(BLACK_ROT.subprocess, "run", return_value=mock.Mock(stdout=answer)):
+            self.assertEqual(BLACK_ROT.fields_at_rest("/x", "2026-12-26"), {"field_1": dict(SEASON)})
+        with mock.patch.object(BLACK_ROT.subprocess, "run", return_value=mock.Mock(stdout="not an answer")):
+            self.assertEqual(BLACK_ROT.fields_at_rest("/x", "2026-12-26"), {})
+
+
+class RiskModesOutOfSeasonTest(unittest.TestCase):
+    def test_the_risk_and_alert_policy_modes_pass_the_same_gate_as_the_reports(self):
+        for mode in ("get_current_risk", "evaluate_alert_policy", "package_farmer_alert"):
+            self.assertIn(mode, BRIEFING.SEASON_REPORT_MODES)

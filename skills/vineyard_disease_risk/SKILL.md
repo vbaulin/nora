@@ -163,6 +163,12 @@ Optional inputs:
 
 ### `current_status`
 
+Outside a field's growing season no risk is calculated. The status is then
+`out_of_season`, `rows` is empty, `out_of_season` says so in words, and the
+last calculated days are under `last_stored_rows`: they are not the present
+risk and are not to be given as it. On a board where only some fields rest,
+their rows move to `last_stored_rows` and `fields_at_rest` names them.
+
 Reads the latest prediction rows from `goidanich.db`.
 
 Important interpretation:

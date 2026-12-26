@@ -949,6 +949,9 @@ SEASON_REPORT_MODES = {
     "both_disease_report", "generic_report", "risc_report", "risk_report",
     "standard_report", "farmer_report", "vineyard_guard", "send_standard_report", "telegram_report",
     "daily_briefing", "run_daily_guard",
+    # They read the newest stored rows, which outside the season are of
+    # another day: no risk and no alert is made of them.
+    "get_current_risk", "evaluate_alert_policy", "package_farmer_alert",
 }
 
 

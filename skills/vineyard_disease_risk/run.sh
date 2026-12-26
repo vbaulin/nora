@@ -1,4 +1,7 @@
 #!/bin/sh
+# The folder of this skill: its neighbours are asked from there.
+SKILL_OWN_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+export SKILL_OWN_DIR
 python3 - <<'PY'
 import datetime as dt
 import importlib.util
@@ -347,6 +350,62 @@ def latest_status(repo, disease=None):
         except sqlite3.Error as exc:
             return {"ok": False, "error": str(exc), "db": db}
     return {"ok": True, "db": db, "rows": rows}
+
+
+OUT_OF_SEASON_NOTE = (
+    "No disease risk is calculated outside the growing season{season}. "
+    "The rows under last_stored_rows are the last days that were calculated, not the present risk."
+)
+
+
+def fields_at_rest(repo, day):
+    """The fields outside their season on ``day``, as the field agent tells it: ``{field: {"start", "end"}}``."""
+    own = os.environ.get("SKILL_OWN_DIR") or "/root/nano-os-agent/skills/vineyard_disease_risk"
+    runner = os.path.join(os.path.dirname(own), "proactive_field_agent", "run.py")
+    try:
+        proc = subprocess.run(
+            [sys.executable or "python3", runner],
+            input=json.dumps({"mode": "season", "repo_path": repo, "today": day}),
+            text=True, capture_output=True, timeout=60,
+        )
+        answer = json.loads(proc.stdout)
+        if answer.get("status") != "success" or not answer.get("known"):
+            return {}
+        asked = dt.date.fromisoformat(day)
+        return {
+            str(field): {"start": window["start"], "end": window["end"]}
+            for field, window in (answer.get("fields") or {}).items()
+            if not dt.date.fromisoformat(window["start"]) <= asked <= dt.date.fromisoformat(window["end"])
+        }
+    except Exception:
+        return {}
+
+
+def status_of_the_day(repo, result, field, day):
+    """Keeps a stored row from being read as the present risk of a field at rest.
+
+    The rows of fields that are outside their season on ``day`` move to
+    ``last_stored_rows``. When every row is of such a field the answer says so
+    in ``out_of_season`` and has no rows: what reads ``rows`` finds no risk.
+    """
+    if not result.get("ok"):
+        return result, "error"
+    resting = fields_at_rest(repo, day)
+    if not resting:
+        return result, "success"
+    rows = result.get("rows") or []
+    kept = [row for row in rows if str(row.get("field_id")) not in resting]
+    held = [row for row in rows if str(row.get("field_id")) in resting]
+    if field and field in resting or (not field and not kept):
+        windows = [resting[field]] if field in resting else list(resting.values())
+        season = {"start": min(w["start"] for w in windows), "end": max(w["end"] for w in windows)}
+        return {
+            **result, "rows": [], "last_stored_rows": held, "season": season,
+            "out_of_season": OUT_OF_SEASON_NOTE.format(season=f" ({season['start']} / {season['end']})"),
+        }, "out_of_season"
+    if held:
+        return {**result, "rows": kept, "last_stored_rows": held, "fields_at_rest": sorted(resting)}, "success"
+    return result, "success"
 
 
 def table_exists(conn, name):
@@ -850,8 +909,7 @@ def main():
             status = "success" if result["ok"] else "error"
 
         elif mode == "current_status":
-            result = latest_status(repo, disease)
-            status = "success" if result["ok"] else "error"
+            result, status = status_of_the_day(repo, latest_status(repo, disease), field, env("DATE", today)[:10])
 
         elif mode in ("board_predict", "predict_personalized_sqlite"):
             result = board_predict(repo, disease, field)

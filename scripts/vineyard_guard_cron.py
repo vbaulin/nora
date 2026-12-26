@@ -473,6 +473,7 @@ def mode_refresh(args):
             weather_failures.append(kept)
         elif kept["models_calculated"]:
             older_program.append(field)
+    rests_there = []
     for field in in_season:
         for disease in ("downy_mildew", "powdery_mildew"):
             result = call_daily({
@@ -493,6 +494,13 @@ def mode_refresh(args):
             payload = result.get("stdout") or {}
             if result["ok"] and payload.get("status") == "success":
                 refreshed.append(f"{field}:{disease}")
+            elif result["ok"] and payload.get("status") == "out_of_season":
+                # The field repository reads the field's season itself, and
+                # it is the one that calculates. Where it says the day is
+                # outside the season it has kept the weather in this call:
+                # that is no failure to try again all day.
+                rests_there.append(field)
+                break
             else:
                 failures.append({
                     "field": field,
@@ -501,6 +509,8 @@ def mode_refresh(args):
                     "stderr": result.get("stderr"),
                     "stdout": payload,
                 })
+        if field in rests_there:
+            continue
         result = call_black_rot({
             "mode": "report",
             "field": field,
@@ -532,9 +542,10 @@ def mode_refresh(args):
         climate.get("ok")
         and climate_payload.get("status") in {"success", "partial"}
     )
+    in_season = [field for field in in_season if field not in rests_there]
+    resting = resting + rests_there
     # A model learns from a record that is still being written: the fields in
-    # their season. Outside it nothing is trained; what a grower notes in
-    # winter is learned from when the next season opens.
+    # their season. Outside it nothing is trained.
     outside = ""
     if resting:
         outside = (
@@ -544,8 +555,13 @@ def mode_refresh(args):
         )
         if older_program:
             outside += (
-                f" The field repository has no off-season step and calculated its models for "
-                f"{len(older_program)} fields."
+                f" The field repository calculated its models for {len(older_program)} of them: "
+                "it has no off-season step, or reads their season otherwise."
+            )
+        if rests_there:
+            outside += (
+                f" The field repository reads {len(rests_there)} of them as outside their season "
+                "where this scheduler does not: its reading is followed."
             )
     if failures or forecast_failures or weather_failures:
         # Each field is its own unit. The fields whose record did refresh get

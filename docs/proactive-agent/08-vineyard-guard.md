@@ -236,7 +236,10 @@ nothing off: every field is refreshed in full and the messages go out. With a
 field agent that tells the board's season and no field's own, every field is
 refreshed in full and the messages follow the board's season. A field
 repository that does not know the off-season step calculates its models as
-before, and the log says so.
+before, and the log says so. The field repository reads a field's season
+itself, and it is the one that calculates: where it answers that a day is
+outside the season and the scheduler read it as inside, its answer is
+followed, the weather is kept, and nothing is tried again.
 
 ```json
 {"mode":"season"}

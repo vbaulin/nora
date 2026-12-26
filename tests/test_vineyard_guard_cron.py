@@ -567,7 +567,7 @@ class OffSeasonRefreshTest(unittest.TestCase):
         older = {"ok": True, "returncode": 0, "stderr": "", "stdout": {"ok": False, "fill_gaps": {"ok": False}}}
         status, printed = self.refresh("2026-12-26", self.season(2026, False), program=lambda *a: older)
         self.assertEqual(status, 0, printed)
-        self.assertIn("has no off-season step and calculated its models for 2 fields", printed)
+        self.assertIn("calculated its models for 2 of them: it has no off-season step", printed)
 
     def test_the_day_after_the_seasons_last_day_refreshes_that_day_and_then_the_board_rests(self):
         status, printed = self.refresh("2026-10-01", self.season(2026, False))
@@ -646,6 +646,23 @@ class OffSeasonRefreshTest(unittest.TestCase):
         self.assertEqual(self.calls["train"].call_args.args, (list(self.FIELDS), "2026-07-09"))
         self.assertIn("daily cache refreshed for 2 fields and 3 diseases", printed)
         self.assertNotIn("Outside the growing season", printed)
+
+    def test_the_field_repositorys_own_reading_of_a_season_is_followed(self):
+        # The scheduler reads field_1 as in season; the field repository, which
+        # calculates, answers that the day is outside it.
+        def daily(params):
+            if params["field"] == "field_1":
+                return {"ok": True, "stdout": {"status": "out_of_season", "send_text": "No disease risk is calculated"}}
+            return {"ok": True, "stdout": {"status": "success"}}
+
+        status, printed = self.refresh("2026-07-10", self.season(2026, True), daily=daily)
+        self.assertEqual(status, 0, printed)
+        asked = [(call.args[0]["field"], call.args[0]["disease"]) for call in self.calls["reports"].call_args_list]
+        self.assertEqual(asked, [("field_1", "downy_mildew"), ("field_2", "downy_mildew"), ("field_2", "powdery_mildew")])
+        self.assertEqual([call.args[0]["field"] for call in self.calls["black_rot"].call_args_list], ["field_2"])
+        self.assertEqual(self.calls["train"].call_args.args, (["field_2"], "2026-07-09"))
+        self.assertIn("daily cache refreshed for 1 fields and 3 diseases", printed)
+        self.assertIn("reads 1 of them as outside their season where this scheduler does not", printed)
 
     def test_a_board_with_one_field_still_in_its_season_refreshes_that_field_and_rests_the_other(self):
         season = self.season(2026, True, field_2={"start": "2026-04-01", "end": "2026-12-31"})

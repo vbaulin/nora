@@ -143,6 +143,30 @@ def refresh(repo, field_id, days, today, skip_forecast=False):
     return {"ok": proc.returncode == 0 and bool(output.get("ok")), "output": output, "stderr": proc.stderr[-2000:]}
 
 
+OUT_OF_SEASON_WORDS = {
+    "en": (
+        "No disease risk is calculated outside the growing season{season}. "
+        "The weather is still recorded for the next season."
+    ),
+    "ca": (
+        "Fora del període vegetatiu{season} no es calcula el risc de malalties. "
+        "Les dades meteorològiques es continuen registrant per a la temporada vinent."
+    ),
+    "es": (
+        "Fuera del periodo vegetativo{season} no se calcula el riesgo de enfermedades. "
+        "Los datos meteorológicos se siguen registrando para la próxima temporada."
+    ),
+}
+
+
+def out_of_season_text(lang, season):
+    """What a grower is told when the application calculates no model for the day."""
+    season = season if isinstance(season, dict) else {}
+    start, end = str(season.get("start") or "")[:10], str(season.get("end") or "")[:10]
+    code = "ca" if lang.startswith("ca") else "es" if lang.startswith("es") else "en"
+    return OUT_OF_SEASON_WORDS[code].format(season=f" ({start} / {end})" if start and end else "")
+
+
 def language(repo):
     config = load_config(repo)
     return str((config.get("notifications") or {}).get("language") or (config.get("board") or {}).get("preferred_language") or "en").lower()
@@ -868,6 +892,17 @@ def main():
             update = refresh(repo, field["id"], days, today, bool(params.get("skip_forecast")))
             state = current_state(path, today)
         if state is None:
+            said = update.get("output") if isinstance(update.get("output"), dict) else {}
+            if update.get("ok") and said.get("weather_only"):
+                # Outside the field's season the application keeps the weather
+                # and calculates no model: there is no report, and no fault.
+                reports.append({
+                    "field": field["id"], "status": "out_of_season",
+                    "field_label": field_label(field, multi_field=multi_field),
+                    "season": said.get("season") or {},
+                    "send_text": out_of_season_text(lang, said.get("season")),
+                })
+                continue
             reports.append({"field": field["id"], "status": "error", "refresh": update})
             continue
         label = field_label(field, multi_field=multi_field)
@@ -887,11 +922,21 @@ def main():
             "latest": state.get("latest"), "forecast_prediction": state.get("forecast_prediction"),
         })
     successes = [report for report in reports if report.get("status") == "success"]
+    resting = [report for report in reports if report.get("status") == "out_of_season"]
+    all_rest = bool(resting) and len(resting) == len(fields)
     combined = "\n\n".join(report["send_text"] for report in successes)
     daily_summary = daily_summary_for(reports, lang)
+    if all_rest:
+        combined = daily_summary = resting[0]["send_text"]
+    elif resting and successes:
+        combined += "\n\n" + "\n".join(f"{report['field_label']}: {report['send_text']}" for report in resting)
     primary = media[0]["path"] if media else ""
     result = {
-        "status": "success" if len(successes) == len(fields) else "partial" if successes else "error",
+        "status": (
+            "out_of_season" if all_rest
+            else "success" if successes and len(successes) + len(resting) == len(fields)
+            else "partial" if successes else "error"
+        ),
         "mode": mode,
         "disease": "black_rot",
         "fields": [field["id"] for field in fields],
@@ -916,7 +961,7 @@ def main():
         "model_info": MODEL_INFO,
     }
     print(json.dumps(result, ensure_ascii=False))
-    if not successes:
+    if not successes and not all_rest:
         raise SystemExit(1)
 
 

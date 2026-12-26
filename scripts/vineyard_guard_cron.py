@@ -14,7 +14,6 @@ REPO = "/root/.picoclaw/workspace/goidanich"
 SKILLS = "/root/.picoclaw/workspace/skills"
 # Disease warnings read a seven-day forecast, so they resume a week before the
 # first field's season opens.
-SEASON_FORECAST_LEAD_DAYS = 7
 # The local hours in which the website's messages may reach the grower.
 SITE_MESSAGE_HOURS = ("08:00", "21:00")
 
@@ -248,11 +247,40 @@ def board_season(lead_days=0):
     return payload
 
 
+def season_window(window):
+    """The first and last day of a season as dates; raises when it cannot be read."""
+    return dt.date.fromisoformat(window["start"]), dt.date.fromisoformat(window["end"])
+
+
 def out_of_season(what):
-    """True, with a log line, when the board is outside its growing season."""
-    season = board_season(SEASON_FORECAST_LEAD_DAYS)
-    if season.get("active"):
+    """True, with a log line, on a day with no disease message to make.
+
+    A disease message tells what the morning's refresh calculated. It is made
+    on a day of a field's season whose yesterday was one too: on the season's
+    first morning no day of it has been recorded yet, and on the morning
+    after its last day the season is over. A season that cannot be told
+    silences nothing.
+    """
+    season = board_season()
+    today = refresh_day()
+    windows = season.get("fields") if season.get("known", True) else None
+    if not isinstance(windows, dict) or not windows:
+        # No field's own season is told: the board's, by the calendar.
+        if season.get("active", True):
+            return False
+        windows = {}
+    try:
+        seasons = [season_window(window) for window in windows.values()]
+    except (TypeError, KeyError, ValueError):
         return False
+    if any(start < today <= end for start, end in seasons):
+        return False
+    if any(start == today for start, _ in seasons):
+        print(
+            f"The growing season opens today ({today.isoformat()}): the first {what} "
+            "tells of today's record and is made tomorrow."
+        )
+        return True
     print(
         f"Outside the growing season ({season.get('start')} to {season.get('end')}): "
         f"no {what} is sent."
@@ -337,30 +365,115 @@ def forecast_by_field(forecast):
     }
 
 
+def refresh_plan(fields, today):
+    """What today's refresh is for each field, and whether a forecast is wanted.
+
+    For a field: ``"season"`` while yesterday, the day the refresh brings
+    the record up to, is a day of its season; ``"weather"`` otherwise.
+    Outside its season there is no mildew or black-rot risk to calculate for
+    a field, and only the weather the next season needs is kept. The season's
+    last day is refreshed in full on the morning after it, like any day;
+    nothing of the season is calculated again later.
+
+    A season that cannot be told (no definition, an unreadable one, an older
+    field agent) leaves every field in season: nothing is switched off on a
+    guess.
+    """
+    yesterday = today - dt.timedelta(days=1)
+    season = board_season()
+    windows = season.get("fields") if season.get("known", True) else None
+    plan = {}
+    for field in fields:
+        window = windows.get(field) if isinstance(windows, dict) else None
+        try:
+            start, end = season_window(window)
+        except (TypeError, KeyError, ValueError):
+            plan[field] = "season"
+            continue
+        plan[field] = "season" if start <= yesterday <= end else "weather"
+    # The forecast is what a full refresh draws and reports: it is fetched
+    # when some field has one.
+    return plan, "season" in plan.values(), season
+
+
+def field_program(field, disease, end, days):
+    """One run of the field repository's own refresh for a field, a disease and a last day."""
+    return run_json(
+        [
+            "python3", os.path.join(REPO, "board_update_dashboard.py"),
+            "--db", os.path.join(REPO, "goidanich.db"),
+            "--field", field, "--disease", disease, "--end", end, "--days", str(days),
+            "--skip-forecast", "--allow-fallback-plot",
+        ],
+        timeout=900,
+        cwd=REPO,
+    )
+
+
+def keep_weather(field, end, days):
+    """Outside a field's season: its weather steps, and no disease model.
+
+    The field repository decides what those steps are (the hours kept from
+    before the season, the comparison with the archive, the winter record)
+    and answers ``weather_only``. One that does not know the step still
+    fetched its weather on the way: that counts, and is said.
+    """
+    result = field_program(field, "downy_mildew", end, days)
+    said = result.get("stdout") if isinstance(result.get("stdout"), dict) else {}
+    if said.get("weather_only"):
+        done = bool(result.get("ok") and said.get("ok"))
+    else:
+        done = bool(result.get("ok") and isinstance(said.get("fill_gaps"), dict))
+    return {
+        "ok": done, "field": field, "models_calculated": done and not said.get("weather_only"),
+        "returncode": result.get("returncode"),
+        "stderr": brief(result.get("stderr") or "", 300),
+        "stdout": brief({key: said.get(key) for key in ("ok", "out_of_season", "fill_gaps", "winter_record") if key in said}),
+    }
+
+
+def refresh_day():
+    """The day of this refresh on the board's own calendar."""
+    return dt.date.today()
+
+
 def mode_refresh(args):
-    observed_end = (dt.date.today() - dt.timedelta(days=1)).isoformat()
-    forecast = refresh_forecast_once()
-    forecast_failures = []
-    if not forecast["ok"]:
-        by_field = forecast_by_field(forecast)
-        if not any(item.get("ok") for item in by_field.values()):
-            print("Vineyard Guard forecast refresh failed.")
-            print(forecast.get("stderr") or json.dumps(forecast.get("stdout"), ensure_ascii=False)[:800])
-            return 1
-        # Each field is its own unit. The forecast of some fields was stored:
-        # the refresh goes on for every field, and the run ends as failed so
-        # that the forecast is tried again for the field it broke for.
-        forecast_failures = [
-            {"field": field, "forecast": brief(item.get("error") or "not stored", 300)}
-            for field, item in by_field.items() if not item.get("ok")
-        ]
     fields = configured_fields()
     if not fields:
         print("Vineyard Guard daily cache refresh failed: no fields configured.")
         return 1
+    today = refresh_day()
+    observed_end = (today - dt.timedelta(days=1)).isoformat()
+    plan, forecast_wanted, season = refresh_plan(fields, today)
+    in_season = [field for field in fields if plan[field] == "season"]
+    resting = [field for field in fields if plan[field] == "weather"]
+    forecast_failures = []
+    if forecast_wanted:
+        forecast = refresh_forecast_once()
+        if not forecast["ok"]:
+            by_field = forecast_by_field(forecast)
+            if not any(item.get("ok") for item in by_field.values()):
+                print("Vineyard Guard forecast refresh failed.")
+                print(forecast.get("stderr") or json.dumps(forecast.get("stdout"), ensure_ascii=False)[:800])
+                return 1
+            # Each field is its own unit. The forecast of some fields was stored:
+            # the refresh goes on for every field, and the run ends as failed so
+            # that the forecast is tried again for the field it broke for.
+            forecast_failures = [
+                {"field": field, "forecast": brief(item.get("error") or "not stored", 300)}
+                for field, item in by_field.items() if not item.get("ok")
+            ]
     failures = []
     refreshed = []
-    for field in fields:
+    weather_failures = []
+    older_program = []
+    for field in resting:
+        kept = keep_weather(field, observed_end, args.days)
+        if not kept["ok"]:
+            weather_failures.append(kept)
+        elif kept["models_calculated"]:
+            older_program.append(field)
+    for field in in_season:
         for disease in ("downy_mildew", "powdery_mildew"):
             result = call_daily({
                 "mode": "standard_report",
@@ -419,14 +532,29 @@ def mode_refresh(args):
         climate.get("ok")
         and climate_payload.get("status") in {"success", "partial"}
     )
-    if failures or forecast_failures:
+    # A model learns from a record that is still being written: the fields in
+    # their season. Outside it nothing is trained; what a grower notes in
+    # winter is learned from when the next season opens.
+    outside = ""
+    if resting:
+        outside = (
+            f" Outside the growing season ({season.get('start')} to {season.get('end')}): "
+            f"weather kept for {len(resting) - len(weather_failures)} of {len(resting)} fields, "
+            "no disease model calculated."
+        )
+        if older_program:
+            outside += (
+                f" The field repository has no off-season step and calculated its models for "
+                f"{len(older_program)} fields."
+            )
+    if failures or forecast_failures or weather_failures:
         # Each field is its own unit. The fields whose record did refresh get
         # their models trained today; the run still ends as failed, so that
         # the refresh is tried again for the field that did not.
         behind = {failure["field"] for failure in failures}
-        ahead = [field for field in fields if field not in behind]
+        ahead = [field for field in in_season if field not in behind]
         training = train_personalized_models(ahead, observed_end) if ahead else {}
-        print("Vineyard Guard daily cache refresh incomplete.")
+        print("Vineyard Guard daily cache refresh incomplete." + outside)
         # What failed comes first and each part is kept short: the log line
         # is cut at a length, and the reason must not be what is cut away.
         print(json.dumps({
@@ -439,14 +567,15 @@ def mode_refresh(args):
                 for failure in failures
             ],
             "forecast_failures": forecast_failures,
+            "weather_failures": weather_failures,
             "training_failures": [brief(item, 300) for item in training.get("failures") or []],
             "trained_fields": ahead,
             "refreshed": refreshed,
         }, ensure_ascii=False)[:4000])
         return 1
-    training = train_personalized_models(fields, observed_end)
+    training = train_personalized_models(in_season, observed_end) if in_season else {"ok": True, "models": []}
     if not training.get("ok"):
-        print("Vineyard Guard personalized training incomplete.")
+        print("Vineyard Guard personalized training incomplete." + outside)
         print(json.dumps(training.get("failures") or [], ensure_ascii=False)[:4000])
         return 1
     trained = sum(1 for model in training.get("models") or [] if model.get("trained"))
@@ -457,10 +586,13 @@ def mode_refresh(args):
         if climate_ok else
         "climate research refresh unavailable; disease alert cache remains valid"
     )
+    if not in_season:
+        print(f"Vineyard Guard:{outside} {climate_summary[:1].upper()}{climate_summary[1:]}.")
+        return 0
     print(
-        f"Vineyard Guard daily cache refreshed for {len(fields)} fields and 3 diseases; "
+        f"Vineyard Guard daily cache refreshed for {len(in_season)} fields and 3 diseases; "
         f"{trained} personalized models trained, {awaiting} awaiting confirmed labels; "
-        f"{climate_summary}."
+        f"{climate_summary}.{outside}"
     )
     return 0
 

@@ -1569,6 +1569,12 @@ class ProactiveFieldAgentTest(unittest.TestCase):
         status = MODULE.growing_season(october, profiles + [late_field])
         self.assertTrue(status["active"])
         self.assertEqual((status["start"], status["end"]), ("2026-04-01", "2026-10-20"))
+        # Each field's own season is told as well: the scheduler rests a field
+        # whose season is over while another is still refreshed.
+        self.assertEqual(status["fields"]["field_2"], {"start": "2026-04-01", "end": "2026-10-20"})
+        self.assertEqual(
+            {window["end"] for field, window in status["fields"].items() if field != "field_2"}, {"2026-09-30"},
+        )
 
     def test_out_of_season_tick_asks_nothing_about_the_models_and_withdraws_what_was_queued(self):
         self.define_season()

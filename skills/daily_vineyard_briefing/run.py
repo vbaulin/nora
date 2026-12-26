@@ -929,6 +929,147 @@ def generate_period_plot(params):
     }
 
 
+OUT_OF_SEASON_WORDS = {
+    "en": (
+        "No disease risk is calculated outside the growing season{season}. "
+        "The weather is still recorded for the next season."
+    ),
+    "ca": (
+        "Fora del període vegetatiu{season} no es calcula el risc de malalties. "
+        "Les dades meteorològiques es continuen registrant per a la temporada vinent."
+    ),
+    "es": (
+        "Fuera del periodo vegetativo{season} no se calcula el riesgo de enfermedades. "
+        "Los datos meteorológicos se siguen registrando para la próxima temporada."
+    ),
+}
+# The modes that answer with a disease report.
+SEASON_REPORT_MODES = {
+    "single_disease_report", "disease_report",
+    "both_disease_report", "generic_report", "risc_report", "risk_report",
+    "standard_report", "farmer_report", "vineyard_guard", "send_standard_report", "telegram_report",
+    "daily_briefing", "run_daily_guard",
+}
+
+
+def fields_at_rest(params):
+    """The fields that are outside their season on the day a report is asked for.
+
+    ``{field: {"start", "end"}}``, from the field agent, which reads the
+    application's own season. Outside its season no disease model is
+    calculated for a field, so there is no report to make and none is on its
+    way. When the season cannot be told no field is at rest: nothing is
+    withheld on a guess.
+    """
+    repo = params.get("repo_path") or "/root/.picoclaw/workspace/goidanich"
+    try:
+        day = dt.date.fromisoformat(str(params.get("end") or params.get("date") or dt.date.today().isoformat())[:10])
+        answer = call_skill(
+            "proactive_field_agent", {"mode": "season", "repo_path": repo, "today": day.isoformat()}, 60,
+        )
+        if answer.get("status") != "success" or not answer.get("known"):
+            return {}
+        return {
+            str(field): {"start": window["start"], "end": window["end"]}
+            for field, window in (answer.get("fields") or {}).items()
+            if not dt.date.fromisoformat(window["start"]) <= day <= dt.date.fromisoformat(window["end"])
+        }
+    except Exception:
+        return {}
+
+
+def out_of_season_report(params, season, mode="standard_report"):
+    """What a grower is told when asking for a disease report outside the season."""
+    repo = params.get("repo_path") or "/root/.picoclaw/workspace/goidanich"
+    field = params.get("field") or ""
+    language = preferred_language(repo, field, params)
+    season = season if isinstance(season, dict) else {}
+    start, end = str(season.get("start") or "")[:10], str(season.get("end") or "")[:10]
+    words = OUT_OF_SEASON_WORDS.get(normalize_language(language) or "en", OUT_OF_SEASON_WORDS["en"])
+    message = words.format(season=f" ({start} / {end})" if start and end else "")
+    return {
+        "status": "out_of_season",
+        "mode": mode,
+        "field": field,
+        "disease": params.get("disease") or "",
+        "language": language,
+        "notify": False,
+        "has_alert": False,
+        "alert_diseases": [],
+        "reason": "out_of_season",
+        "season": {"start": start, "end": end},
+        "send_text": message,
+        "attachments": [],
+        "media": [],
+        "telegram": {"method": "sendMessage", "text_after_photo": message, "media": []},
+        "must_send_text": True,
+        "must_attach_image": False,
+        "must_send_exactly": True,
+    }
+
+
+def widest_season(windows):
+    """From the first start to the last end of some fields' seasons."""
+    starts = [str(window.get("start") or "")[:10] for window in windows if isinstance(window, dict) and window.get("start")]
+    ends = [str(window.get("end") or "")[:10] for window in windows if isinstance(window, dict) and window.get("end")]
+    return {"start": min(starts), "end": max(ends)} if starts and ends else {}
+
+
+def fleet_fields(params, repo):
+    """The fields a report over the whole board is made for, and the season of those left out.
+
+    A field at rest has no disease report: it is neither a field without an
+    alert nor a field whose report is late.
+    """
+    resting = params.get("resting_fields") or {}
+    configured = configured_fields(repo)
+    return (
+        [field for field in configured if field not in resting],
+        widest_season([resting[field] for field in configured if field in resting]),
+    )
+
+
+def found_at_rest(params, field_reports):
+    """The resting fields, with those the application itself named while their reports were made."""
+    learned = {
+        report.get("field"): report.get("season") or {}
+        for report in field_reports
+        if isinstance(report, dict) and report.get("status") == "out_of_season" and report.get("field")
+    }
+    return {**(params.get("resting_fields") or {}), **learned} if learned else None
+
+
+def naming_fields_at_rest(make):
+    """A report over the whole board ends by naming the fields that are at rest."""
+    def report(params):
+        result = make(params)
+        resting = params.get("resting_fields") or {}
+        if (
+            params.get("field") or not resting or not isinstance(result, dict)
+            or "fields_at_rest" in result or result.get("status") == "out_of_season"
+        ):
+            return result
+        repo = params.get("repo_path") or "/root/.picoclaw/workspace/goidanich"
+        named = [field for field in configured_fields(repo) if field in resting]
+        if not named:
+            return result
+        result["fields_at_rest"] = named
+        language = preferred_language(repo, "", params)
+        words = OUT_OF_SEASON_WORDS.get(normalize_language(language) or "en", OUT_OF_SEASON_WORDS["en"])
+        season = widest_season([resting[field] for field in named])
+        line = ", ".join(configured_field_label(repo, field) for field in named) + ": " + words.format(
+            season=f" ({season['start']} / {season['end']})" if season else "",
+        )
+        telegram = result.get("telegram") if isinstance(result.get("telegram"), dict) else {}
+        for holder, key in ((result, "send_text"), (telegram, "text_after_photo")):
+            if holder.get(key):
+                holder[key] = str(holder[key]).rstrip() + "\n\n" + line
+        return result
+    report.__name__ = make.__name__
+    report.__doc__ = make.__doc__
+    return report
+
+
 def update_dashboard_files(params):
     start, end, _ = period_window(params)
     repo = params.get("repo_path") or "/root/.picoclaw/workspace/goidanich"
@@ -950,6 +1091,15 @@ def update_dashboard_files(params):
         payload["allow_fallback_plot"] = params["allow_fallback_plot"]
     result = call_skill("vineyard_disease_risk", payload, 180)
     stdout = dashboard_stdout(result)
+    if isinstance(stdout, dict) and stdout.get("weather_only"):
+        # Outside the field's season the application keeps the weather and
+        # draws nothing: there is no plot or forecast to judge, and nothing
+        # of the finished season's cache is replaced.
+        if isinstance(result, dict):
+            result["field"] = params.get("field") or ""
+            result["disease"] = disease
+            result["repo_path"] = repo
+        return result
     plot = stdout.get("plot") if isinstance(stdout, dict) else ""
     expected = disease_plot_path(repo, disease, params.get("output_dir"), params.get("field") or "")
     if plot and os.path.abspath(plot) != os.path.abspath(expected):
@@ -2041,6 +2191,9 @@ def alert_from_latest_status(status):
 def standard_report(params):
     repo_path = params.get("repo_path") or "/root/.picoclaw/workspace/goidanich"
     language = preferred_language(repo_path, params.get("field") or "", params)
+    resting = (params.get("resting_fields") or {}).get(params.get("field") or "")
+    if resting and not params.get("force_refresh"):
+        return out_of_season_report(params, resting)
     dashboard = cached_dashboard(params)
     if dashboard and not params.get("force_refresh"):
         cached_report = fast_cached_standard_report(params, dashboard)
@@ -2075,6 +2228,9 @@ def standard_report(params):
         dashboard = update_dashboard_files({**params, "days": params.get("days", 31)})
     dashboard_result = dashboard.get("result") if isinstance(dashboard, dict) else {}
     dashboard_stdout = dashboard_result.get("stdout") if isinstance(dashboard_result, dict) else {}
+    if isinstance(dashboard_stdout, dict) and dashboard_stdout.get("weather_only"):
+        # The application itself says the day is outside the field's season.
+        return out_of_season_report(params, dashboard_stdout.get("season"))
     prediction = dashboard_stdout.get("prediction") if isinstance(dashboard_stdout, dict) else None
     if not prediction:
         prediction = run_board_prediction({**params, "days": params.get("days", 31)})
@@ -2460,6 +2616,7 @@ def single_disease_fleet_message(
     return "\n".join(lines)
 
 
+@naming_fields_at_rest
 def single_disease_report(params):
     disease = str(params.get("disease") or "").lower()
     if disease not in {"downy_mildew", "powdery_mildew"}:
@@ -2480,7 +2637,9 @@ def single_disease_report(params):
     package_notification = str(params.get("package_notification", "true")).lower() not in {"0", "false", "no"}
 
     if not field:
-        fields = configured_fields(repo)
+        fields, rest = fleet_fields(params, repo)
+        if rest and not fields:
+            return out_of_season_report({**params, "disease": disease}, rest, "single_disease_report")
         delivery_group = params.get("delivery_group") or (
             f"vineyard:{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}:{disease}"
         )
@@ -2495,6 +2654,11 @@ def single_disease_report(params):
             })
             for current_field in fields
         ]
+        resting = found_at_rest(params, field_reports)
+        if resting:
+            # The application said so while the reports were made: the report
+            # is made again for the fields that have one.
+            return single_disease_report({**params, "resting_fields": resting})
         alert_reports = [report for report in field_reports if report.get("has_alert")]
         missing_reports = [
             report for report in field_reports
@@ -2690,6 +2854,7 @@ def single_disease_report(params):
     }
 
 
+@naming_fields_at_rest
 def both_disease_report(params):
     field = params.get("field", "")
     if not field:
@@ -2699,7 +2864,9 @@ def both_disease_report(params):
         send_low_summary = str(
             params.get("send_low_summary") or params.get("low_summary") or "false"
         ).lower() == "true"
-        fields = configured_fields(repo)
+        fields, rest = fleet_fields(params, repo)
+        if rest and not fields:
+            return out_of_season_report(params, rest, "both_disease_report")
         delivery_group = params.get("delivery_group") or (
             f"vineyard:{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}:{notify_mode or 'report'}"
         )
@@ -2715,6 +2882,9 @@ def both_disease_report(params):
             })
             for current_field in fields
         ]
+        resting = found_at_rest(params, field_reports)
+        if resting:
+            return both_disease_report({**params, "resting_fields": resting})
         if notify_mode in {"risk_only", "alerts_only"}:
             alert_field_reports = [report for report in field_reports if report.get("has_alert")]
             missing_field_reports = [
@@ -2986,6 +3156,9 @@ def both_disease_report(params):
             "days": days,
             "notify": False,
         })
+        if report.get("status") == "out_of_season":
+            # The field's season is one for both diseases.
+            return out_of_season_report(params, report.get("season"), "both_disease_report")
         reports.append(report)
         state = report.get("dashboard_state") or {}
         history = state.get("history") or []
@@ -3287,6 +3460,21 @@ def main():
     else:
         params = env_params
     mode = params.get("mode") or "intent_required"
+    if mode in SEASON_REPORT_MODES and not params.get("force_refresh"):
+        # A report asked for by a grower or by the daily summary. The
+        # scheduler's own refresh (force_refresh) is not asked here: it is
+        # the scheduler that decides which fields it refreshes.
+        repo = params.get("repo_path") or "/root/.picoclaw/workspace/goidanich"
+        resting = fields_at_rest(params)
+        asked = [params["field"]] if params.get("field") else configured_fields(repo)
+        if asked and all(field in resting for field in asked):
+            windows = [resting[field] for field in asked]
+            print(json.dumps(out_of_season_report(params, {
+                "start": min(window["start"] for window in windows),
+                "end": max(window["end"] for window in windows),
+            }, mode)))
+            return
+        params["resting_fields"] = resting
     if mode == "intent_required":
         # Defensive default for picoClaw/Telegram mistakes: if the LLM calls the
         # skill without forwarding JSON, stay silent. Do not leak an internal

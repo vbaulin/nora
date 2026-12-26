@@ -350,7 +350,8 @@ class VineyardGuardCronTest(unittest.TestCase):
                 status = mode(args)
             self.assertEqual(status, 0)
             self.assertEqual(asked.call_args.args[0]["mode"], "season")
-            self.assertEqual(asked.call_args.args[0]["lead_days"], MODULE.SEASON_FORECAST_LEAD_DAYS)
+            # No day is added before the season: nothing is calculated then.
+            self.assertFalse(asked.call_args.args[0]["lead_days"])
             daily.assert_not_called()
             black.assert_not_called()
             notify.assert_not_called()
@@ -449,6 +450,212 @@ class VineyardGuardCronTest(unittest.TestCase):
         self.assertTrue(params["notify"])
         self.assertTrue(params["research"])
         self.assertEqual(params["notify_threshold"], 75)
+
+
+class OffSeasonRefreshTest(unittest.TestCase):
+    """Outside a field's season the refresh keeps its weather and calculates no disease model."""
+
+    FIELDS = ("field_1", "field_2")
+    WEATHER_ONLY = {"ok": True, "returncode": 0, "stderr": "", "stdout": {
+        "ok": True, "weather_only": True, "out_of_season": "Outside the season",
+        "fill_gaps": {"ok": True}, "winter_record": {"ok": True},
+    }}
+    COMPLETE = {"ok": True, "returncode": 0, "stderr": "", "stdout": {"ok": True}}
+
+    def season(self, year, active, **own):
+        fields = {field: {"start": f"{year}-04-01", "end": f"{year}-09-30"} for field in self.FIELDS}
+        fields.update(own)
+        return {
+            "status": "success", "active": active, "known": True, "lead_days": 7,
+            "start": min(item["start"] for item in fields.values()),
+            "end": max(item["end"] for item in fields.values()), "fields": fields,
+        }
+
+    def plan(self, today, season):
+        import datetime as dt
+        with mock.patch.object(MODULE, "board_season", return_value=season):
+            plan, forecast, _ = MODULE.refresh_plan(list(self.FIELDS), dt.date.fromisoformat(today))
+        return plan["field_1"], forecast
+
+    def test_a_field_is_refreshed_in_full_while_yesterday_is_a_day_of_its_season(self):
+        for today, active, expected in (
+            ("2026-03-27", False, ("weather", False)),
+            # On the season's first morning no day of it has been recorded.
+            ("2026-04-01", True, ("weather", False)),
+            ("2026-04-02", True, ("season", True)),
+            ("2026-07-10", True, ("season", True)),
+            # The season's last day is refreshed in full on the morning after it.
+            ("2026-10-01", False, ("season", True)),
+            ("2026-10-02", False, ("weather", False)),
+            ("2026-12-26", False, ("weather", False)),
+        ):
+            self.assertEqual(self.plan(today, self.season(2026, active)), expected, today)
+        self.assertEqual(self.plan("2027-01-15", self.season(2027, False)), ("weather", False))
+
+    def test_a_season_that_cannot_be_told_switches_nothing_off(self):
+        for season in (
+            {"active": True, "known": False},
+            # An older field agent: it tells the board's season and no field's.
+            {"status": "success", "active": False, "known": True, "start": "2026-04-01", "end": "2026-09-30"},
+            {"status": "success", "active": False, "known": True, "fields": {"field_1": {"start": "spring"}}},
+        ):
+            plan, _ = self.plan("2026-12-26", season)
+            self.assertEqual(plan, "season", season)
+
+    def test_each_field_follows_its_own_season(self):
+        import datetime as dt
+        season = self.season(2026, True, field_2={"start": "2026-04-01", "end": "2026-10-20"})
+        with mock.patch.object(MODULE, "board_season", return_value=season):
+            plan, forecast, _ = MODULE.refresh_plan(list(self.FIELDS), dt.date(2026, 10, 10))
+        self.assertEqual(plan, {"field_1": "weather", "field_2": "season"})
+        self.assertTrue(forecast)
+
+    def refresh(self, today, season, program=None, forecast=None, daily=None):
+        import datetime as dt
+        args = types.SimpleNamespace(days=31, high_threshold=70, watch_threshold=50, delta_threshold=15)
+        success = {"ok": True, "stdout": {"status": "success"}}
+        output = io.StringIO()
+        with mock.patch.object(MODULE, "refresh_day", return_value=dt.date.fromisoformat(today)), \
+                mock.patch.object(MODULE, "board_season", return_value=season), \
+                mock.patch.object(MODULE, "configured_fields", return_value=list(self.FIELDS)), \
+                mock.patch.object(MODULE, "refresh_forecast_once", return_value=forecast or {"ok": True}) as forecast_run, \
+                mock.patch.object(MODULE, "field_program", side_effect=program or (lambda *a: self.WEATHER_ONLY)) as ran, \
+                mock.patch.object(MODULE, "call_daily", side_effect=daily or (lambda params: success)) as reports, \
+                mock.patch.object(MODULE, "call_black_rot", return_value=success) as black, \
+                mock.patch.object(MODULE, "call_season_climate", return_value=success) as climate, \
+                mock.patch.object(
+                    MODULE, "train_personalized_models", return_value={"ok": True, "models": [], "failures": []},
+                ) as train, redirect_stdout(output):
+            status = MODULE.mode_refresh(args)
+        self.calls = {"forecast": forecast_run, "program": ran, "reports": reports, "black_rot": black,
+                      "climate": climate, "train": train}
+        return status, output.getvalue()
+
+    def test_in_winter_only_the_weather_steps_run(self):
+        status, printed = self.refresh("2026-12-26", self.season(2026, False))
+        self.assertEqual(status, 0, printed)
+        self.assertEqual(
+            [call.args for call in self.calls["program"].call_args_list],
+            [("field_1", "downy_mildew", "2026-12-25", 31), ("field_2", "downy_mildew", "2026-12-25", 31)],
+        )
+        for name in ("forecast", "reports", "black_rot", "train"):
+            self.calls[name].assert_not_called()
+        # The climate record the research reads is kept as on any day.
+        self.assertEqual(self.calls["climate"].call_args.args[0]["end"], "2026-12-25")
+        self.assertIn(
+            "Outside the growing season (2026-04-01 to 2026-09-30): weather kept for 2 of 2 fields, "
+            "no disease model calculated.", printed,
+        )
+
+    def test_a_weather_step_that_failed_for_one_field_is_tried_again_and_the_other_field_is_kept(self):
+        def program(field, disease, end, days):
+            if field == "field_1":
+                return {"ok": True, "returncode": 0, "stderr": "", "stdout": {
+                    "ok": False, "weather_only": True, "fill_gaps": {"ok": False, "stderr": "no answer"},
+                }}
+            return self.WEATHER_ONLY
+
+        status, printed = self.refresh("2026-12-26", self.season(2026, False), program=program)
+        self.assertEqual(status, 1)
+        self.assertEqual(self.calls["program"].call_count, 2)
+        self.assertIn("weather kept for 1 of 2 fields", printed)
+        report = json.loads(printed.splitlines()[-1])
+        self.assertEqual([item["field"] for item in report["weather_failures"]], ["field_1"])
+        self.calls["train"].assert_not_called()
+
+    def test_a_field_repository_without_the_off_season_step_is_said_and_not_tried_all_day(self):
+        older = {"ok": True, "returncode": 0, "stderr": "", "stdout": {"ok": False, "fill_gaps": {"ok": False}}}
+        status, printed = self.refresh("2026-12-26", self.season(2026, False), program=lambda *a: older)
+        self.assertEqual(status, 0, printed)
+        self.assertIn("has no off-season step and calculated its models for 2 fields", printed)
+
+    def test_the_day_after_the_seasons_last_day_refreshes_that_day_and_then_the_board_rests(self):
+        status, printed = self.refresh("2026-10-01", self.season(2026, False))
+        self.assertEqual(status, 0, printed)
+        self.calls["program"].assert_not_called()
+        self.assertEqual({call.args[0]["end"] for call in self.calls["reports"].call_args_list}, {"2026-09-30"})
+        self.assertEqual(self.calls["train"].call_args.args, (list(self.FIELDS), "2026-09-30"))
+        status, printed = self.refresh("2026-10-02", self.season(2026, False))
+        self.assertEqual(status, 0, printed)
+        self.assertEqual({call.args[2] for call in self.calls["program"].call_args_list}, {"2026-10-01"})
+        for name in ("forecast", "reports", "black_rot", "train"):
+            self.calls[name].assert_not_called()
+
+    def test_before_the_season_there_is_no_forecast_and_no_model(self):
+        for today in ("2027-03-27", "2027-04-01"):
+            status, printed = self.refresh(today, self.season(2027, today == "2027-04-01"))
+            self.assertEqual(status, 0, printed)
+            self.assertEqual(self.calls["program"].call_count, 2, today)
+            for name in ("forecast", "reports", "black_rot", "train"):
+                self.calls[name].assert_not_called()
+        status, printed = self.refresh("2027-04-02", self.season(2027, True))
+        self.assertEqual(status, 0, printed)
+        self.calls["forecast"].assert_called_once()
+        self.calls["program"].assert_not_called()
+        self.assertEqual({call.args[0]["end"] for call in self.calls["reports"].call_args_list}, {"2027-04-01"})
+
+    def test_a_forecast_that_was_stored_for_no_field_ends_the_refresh(self):
+        failed = {"ok": False, "returncode": 1, "stderr": "no answer", "stdout": {}}
+        status, printed = self.refresh("2026-07-10", self.season(2026, True), forecast=failed)
+        self.assertEqual(status, 1)
+        self.assertIn("forecast refresh failed", printed)
+        self.calls["reports"].assert_not_called()
+
+    def summary_due(self, today, season):
+        import datetime as dt
+        output = io.StringIO()
+        with mock.patch.object(MODULE, "refresh_day", return_value=dt.date.fromisoformat(today)), \
+                mock.patch.object(MODULE, "board_season", return_value=season), redirect_stdout(output):
+            silent = MODULE.out_of_season("disease summary")
+        return (not silent), output.getvalue()
+
+    def test_a_summary_is_made_on_the_days_whose_morning_refresh_calculated_the_models(self):
+        for today, active, due in (
+            ("2026-03-27", False, False), ("2026-04-01", True, False), ("2026-04-02", True, True),
+            ("2026-09-30", True, True), ("2026-10-01", False, False), ("2026-12-26", False, False),
+        ):
+            self.assertEqual(self.summary_due(today, self.season(2026, active))[0], due, today)
+        self.assertIn("opens today (2026-04-01)", self.summary_due("2026-04-01", self.season(2026, True))[1])
+        self.assertIn(
+            "Outside the growing season (2026-04-01 to 2026-09-30): no disease summary is sent.",
+            self.summary_due("2026-12-26", self.season(2026, False))[1],
+        )
+        # A field with a longer season keeps the board's summary going.
+        late = self.season(2026, True, field_2={"start": "2026-04-01", "end": "2026-10-20"})
+        self.assertTrue(self.summary_due("2026-10-10", late)[0])
+
+    def test_a_season_that_cannot_be_told_silences_no_summary(self):
+        for season in (
+            {"active": True, "known": False},
+            {"status": "success", "active": True, "known": True, "start": "2026-04-01", "end": "2026-09-30"},
+            {"status": "success", "active": False, "known": True, "fields": {"field_1": {"start": "spring"}}},
+        ):
+            self.assertTrue(self.summary_due("2026-12-26", season)[0], season)
+        # An older field agent tells the board's season alone: that is followed.
+        older = {"status": "success", "active": False, "known": True, "start": "2026-04-01", "end": "2026-09-30"}
+        self.assertFalse(self.summary_due("2026-12-26", older)[0])
+
+    def test_in_the_season_the_refresh_is_what_it_was(self):
+        status, printed = self.refresh("2026-07-10", self.season(2026, True))
+        self.assertEqual(status, 0, printed)
+        self.calls["forecast"].assert_called_once()
+        self.calls["program"].assert_not_called()
+        self.assertEqual(self.calls["reports"].call_count, 4)
+        self.assertEqual({call.args[0]["end"] for call in self.calls["reports"].call_args_list}, {"2026-07-09"})
+        self.assertEqual(self.calls["black_rot"].call_count, 2)
+        self.assertEqual(self.calls["train"].call_args.args, (list(self.FIELDS), "2026-07-09"))
+        self.assertIn("daily cache refreshed for 2 fields and 3 diseases", printed)
+        self.assertNotIn("Outside the growing season", printed)
+
+    def test_a_board_with_one_field_still_in_its_season_refreshes_that_field_and_rests_the_other(self):
+        season = self.season(2026, True, field_2={"start": "2026-04-01", "end": "2026-12-31"})
+        status, printed = self.refresh("2026-12-26", season)
+        self.assertEqual(status, 0, printed)
+        self.assertEqual([call.args[0] for call in self.calls["program"].call_args_list], ["field_1"])
+        self.assertEqual({call.args[0]["field"] for call in self.calls["reports"].call_args_list}, {"field_2"})
+        self.assertEqual(self.calls["train"].call_args.args, (["field_2"], "2026-12-25"))
+        self.assertIn("daily cache refreshed for 1 fields and 3 diseases", printed)
+        self.assertIn("weather kept for 1 of 1 fields", printed)
 
 
 if __name__ == "__main__":

@@ -194,23 +194,52 @@ message nobody answers stops blocking later findings after two weeks.
 ### Outside the growing season
 
 The disease models describe a crop in leaf. In December a "high" powdery index
-or a ripening summary says nothing about a dormant vine, so the adapter sends
-neither. Each field's season comes from the application's own definition
-(Goidanich's `season_gate.py`: 1 April to 30 September unless the field
-metadata says otherwise). The board is in season while any of its fields is,
-and seven days before the first of them starts, so a forecast that reaches
-into the season is reported.
+or a ripening summary says nothing about a dormant vine, so outside the season
+the adapter calculates no disease model and sends no disease message. Each
+field's season comes from the application's own definition (Goidanich's
+`season_gate.py`: 1 April to 30 September unless the field metadata says
+otherwise). The board is in season while any of its fields is.
 
-Outside that window the daily disease summary and the black-rot alert are not
-evaluated or sent, the ripening-conditions summary and the questions about
-the models (leaf wetness, a model that looks wrong) are not asked, and any of
-them still waiting in the queue is closed as `out_of_season`. The data keeps
-flowing: weather is fetched, the models and the season history are recomputed,
-the research studies run, and the shared database is synchronized. An
-investigation the grower asks for is always answered.
+The daily refresh follows each field's own season (the `season` mode returns
+every field's window under `fields`):
+
+- while yesterday, the day the refresh brings the record up to, is a day of
+  the field's season, the refresh is the full one: the forecast, reports for
+  the three diseases, and training. The season's last day is refreshed on the
+  morning after it, like any day;
+- otherwise the field repository's refresh is run once for the field, and it
+  keeps the weather the next season needs and calculates no model. No
+  forecast, no report, no black-rot run, no training. Nothing of the finished
+  season is calculated again: hours the archive completes or corrects later
+  are stored, and the season's model rows stay as its last refresh left them.
+
+The daily disease summary and the black-rot alert tell what the morning's
+refresh calculated. They are made on a day of a field's season whose yesterday
+was one too: from the season's second day to its last. On its first morning
+no day of the season has been recorded yet, and the log says that the first
+summary is made the next day.
+
+The ripening-conditions summary and the questions about the models (leaf
+wetness, a model that looks wrong) are not asked outside the season, and any
+of them still waiting in the queue is closed as `out_of_season`. The season
+history, the research studies and the synchronization with the shared
+database run all year. An investigation the grower asks for is always
+answered.
+
+A grower who asks for a disease report outside the season is told so in their
+language, with the season's dates, by `daily_vineyard_briefing` and
+`black_rot_risk` (status `out_of_season`): it is not a fault, and not a
+report that is on its way.
+
+A season that cannot be told (no definition, an unreadable one) switches
+nothing off: every field is refreshed in full and the messages go out. With a
+field agent that tells the board's season and no field's own, every field is
+refreshed in full and the messages follow the board's season. A field
+repository that does not know the off-season step calculates its models as
+before, and the log says so.
 
 ```json
-{"mode":"season","lead_days":7}
+{"mode":"season"}
 ```
 
 returns the window and whether the board is inside it. A board whose season

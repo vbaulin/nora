@@ -49,6 +49,7 @@ def board_season(repo_path, profiles, day=None, lead_days=0):
     if gate is None or not profiles:
         return {"active": True, "known": False, "day": today.isoformat()}
     windows = []
+    by_field = {}
     for profile in profiles:
         metadata = profile.get("profile") or profile.get("metadata") or {}
         try:
@@ -57,6 +58,10 @@ def board_season(repo_path, profiles, day=None, lead_days=0):
             return {"active": True, "known": False, "day": today.isoformat()}
         if window.get("start") and window.get("end"):
             windows.append((window["start"], window["end"]))
+            if profile.get("field_id"):
+                by_field[str(profile["field_id"])] = {
+                    "start": window["start"].isoformat(), "end": window["end"].isoformat(),
+                }
     if not windows:
         return {"active": True, "known": False, "day": today.isoformat()}
     lead = dt.timedelta(days=max(0, int(lead_days or 0)))
@@ -68,4 +73,6 @@ def board_season(repo_path, profiles, day=None, lead_days=0):
         "start": min(start for start, _ in windows).isoformat(),
         "end": max(end for _, end in windows).isoformat(),
         "lead_days": int(lead.days),
+        # Each field's own season of this year: a field is its own unit.
+        "fields": by_field,
     }

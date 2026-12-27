@@ -8,7 +8,7 @@
         output_contains: ADC Capture Volume
       id: check_mic
       parameters:
-        cmd: amixer -Dhw:0 contents | grep 'ADC Capture Volume'
+        cmd: amixer -Dhw:0 contents
     - action: capture_audio_maix
       expect:
         status: success

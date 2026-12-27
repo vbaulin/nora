@@ -9,8 +9,14 @@ Type=simple
 User=nora
 Group=nora
 WorkingDirectory=/opt/nora
+# Defaults; values in /opt/nora/nora.env override these.
+Environment=NORA_STATE_DIR=/opt/nora/state
+Environment=NORA_JOURNAL_DIRS=/opt/nora/monitors
+Environment=NORA_EVIDENCE_JOURNAL=/opt/nora/state/experiments.jsonl
+# Loaded after the Environment= defaults so nora.env overrides them.
+EnvironmentFile=-/opt/nora/nora.env
 ExecStart=/opt/nora/nora
-Restart=on-failure
+Restart=always
 RestartSec=10
 
 # A host without hardware skills needs no privileges at all.
@@ -22,15 +28,29 @@ ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectHostname=true
+ProtectClock=true
+ProtectProc=invisible
 RestrictSUIDSGID=true
 RestrictNamespaces=true
+RestrictRealtime=true
 LockPersonality=true
-MemoryDenyWriteExecute=false
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+MemoryDenyWriteExecute=true
+# ProtectSystem=strict leaves all other paths read-only. If NORA_STATE_DIR,
+# NORA_JOURNAL_DIRS, or NORA_EVIDENCE_JOURNAL is relocated in nora.env, add
+# those paths here too (ProtectHome=true also hides /root and /home).
 ReadWritePaths=/opt/nora/state /opt/nora/monitors
 
-# Uncomment on a host where devices are passed through and hardware skills
-# should run. PrivateDevices must be disabled for this to have any effect.
-# Environment=NORA_HARDWARE=1
+# Set NORA_HARDWARE=1 in /opt/nora/nora.env on a host where devices are
+# passed through and hardware skills should run. PrivateDevices must be
+# disabled for this to have any effect.
 
 # Keep the runtime honest about its footprint on a small instance.
 MemoryMax=512M

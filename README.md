@@ -37,8 +37,11 @@ field study. Vineyard Guard is one deployed example.
 
 ## Try the Simulated Bench
 
-Python 3.9 or later on macOS or Linux is enough. The example simulates a bench
-with a lamp, a light meter and a reactor, and takes about a minute.
+Python 3.9 or later on macOS or Linux is enough for the simulated bench, the
+Python research engine, and the `pico/` gateway client modules. The supported
+LicheeRV Nano board image runs Python 3.11 (see [`pico/README.md`](pico/README.md)).
+The example simulates a bench with a lamp, a light meter and a reactor, and
+takes about a minute.
 
 ```bash
 git clone https://github.com/vbaulin/nora.git
@@ -46,12 +49,17 @@ cd nora
 python3 examples/virtual_bench.py
 ```
 
+Example output (random values vary between runs):
+
 ```text
 1. Nora experiments with the lamp and the light meter
    learned after 10 experiments, saved as the skill set_light
    asked for 500 lux: power 33.2, measured 505 lux
 2. The reactor is connected and runs
    learned to read it: heater_w, stirrer_rpm, temperature
+   question: heater_w in read_reactor and stirrer_rpm in read_reactor are related
+   question: heater_w in read_reactor and temperature in read_reactor are related
+   question: stirrer_rpm in read_reactor and temperature in read_reactor are related
 3. The notebook
 
 ## Confirmed on new observations
@@ -95,10 +103,15 @@ The light readings repeatedly reach their upper limit. Nora identifies this
 from the values themselves; `lux` is discovered from the journal. Selected
 fields from the result:
 
+Example response (values and scanned relationships vary between runs):
+
 ```json
 {
   "status": "success",
-  "raised": ["lux piles up against 100 instead of passing it"],
+  "raised": [
+    "lux piles up against 100 instead of passing it",
+    "lux in light_probe and temp_c in light_probe are related"
+  ],
   "investigated": [{
     "subject": "light_probe",
     "analysis": "ceiling_saturation",
@@ -199,8 +212,12 @@ result. This example calls the installed environment-snapshot skill:
 
 ```bash
 /root/nano-os-agent/nano-os-agent --once environmental_snapshot.yaml
-tail -1 /root/nano-os-agent/experiments.jsonl
+tail -1 /root/nano-os-agent/experiments.jsonl   # or your configured journal path
 ```
+
+The executor writes its journal to `NORA_EVIDENCE_JOURNAL` when set, otherwise
+to `experiments.journal_path` from `program.yaml`, otherwise under its state
+directory.
 
 Add a `repeat` block for a time series. Add a later step to capture an image
 after a sound event. Reference a previous result with `${step_id.field}` to
@@ -285,8 +302,10 @@ instruments:
 - [Dataset construction](docs/applications/automatic-dataset-builder.md): collect samples, request labels and evaluate model versions.
 
 The [application atlas](docs/applications) also includes robotics and plant
-research. Each guide identifies the skills and measurements used by its
-experiment.
+research. Each guide describes the measurements an experiment needs and the
+skill interfaces it uses; a skill name is available only when it exists under
+`skills/`, and the guides mark interfaces that are proposed rather than
+shipped.
 
 ## In the Field: Vineyard Guard
 
@@ -343,8 +362,11 @@ sets out the next steps.
 | [`skills/`](skills) | Instrument capabilities, research analyses and application adapters. |
 | [`examples/`](examples) | The simulated bench. |
 | [`tasks/`](tasks) | Experiments and templates to activate. |
-| [`pico/`](pico) | PicoClaw launcher and web integration. |
-| [`scripts/`](scripts) | Installation, scheduling and board synchronization. |
+| [`pico/`](pico) | MaixPy board display/voice app and gateway WebSocket client. Launcher/web integration lives in [`patches/`](patches) and [`docs/picoclaw-gateway-board-sync.md`](docs/picoclaw-gateway-board-sync.md). |
+| [`scripts/`](scripts) | Tutorial site builder and Telegram sender/recipient helpers. |
+
+Security reports follow [`SECURITY.md`](SECURITY.md); contribution guidance is
+in [`CONTRIBUTING.md`](CONTRIBUTING.md) and the license in [`LICENSE`](LICENSE).
 
 README design follows [beautify-github-readme](https://github.com/oil-oil/beautify-github-readme).
 The tutorial structure draws on

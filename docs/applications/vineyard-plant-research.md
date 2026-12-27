@@ -55,6 +55,10 @@ field-matched model with held-out error in days.
 
 ## Useful Skills
 
+> **Proposed interfaces.** Skill names listed here are application interfaces;
+> only those present under `skills/` ship in this repository. Build and
+> validate the rest before using them in tasks.
+
 - `observe_scene`: camera + TPU + color analysis.
 - `agri_color_index`: green/purple/yellow/brown ratios.
 - `monitor_summary`: daily trend compression.

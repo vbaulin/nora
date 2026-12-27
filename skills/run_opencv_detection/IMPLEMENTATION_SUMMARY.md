@@ -1,5 +1,10 @@
 # OpenCV Detection Skill Consolidation Summary
 
+> Historical note: this consolidation record predates the provenance hardening.
+> Current behavior is defined in `SKILL.md`: synthetic fixtures are returned
+> only in `mode: "test"`; missing images, missing OpenCV bindings and analysis
+> errors return `status: "error"` and exit nonzero with accurate provenance.
+
 ## 🎯 OBJECTIVE
 Consolidate redundant YOLO detection skills into a single, well-documented skill with clear operational modes.
 

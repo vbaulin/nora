@@ -1,6 +1,5 @@
 import importlib.util
 import sys
-import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -9,9 +8,12 @@ from unittest import mock
 MODULE_PATH = Path(__file__).resolve().parents[1] / "pico" / "picoclaw.py"
 SPEC = importlib.util.spec_from_file_location("picoclaw_orchestrator", MODULE_PATH)
 MODULE = importlib.util.module_from_spec(SPEC)
-sys.modules.setdefault("websockets", types.SimpleNamespace())
 sys.modules[SPEC.name] = MODULE
 SPEC.loader.exec_module(MODULE)
+
+
+def tearDownModule():
+    sys.modules.pop(SPEC.name, None)
 
 
 class PicoclawBlackRotRoutingTest(unittest.TestCase):

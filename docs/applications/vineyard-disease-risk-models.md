@@ -1,7 +1,9 @@
 # Vineyard Disease Risk Models
 
 This application connects nano-os-agent to the Goidanich vineyard disease model
-tool in `/root/goidanich` or another configured repository path.
+tool in `/root/.picoclaw/workspace/goidanich` or another configured repository
+path. The application skills, models and provisioner live in the application's
+own repository (its `board/` folder), not in this nora checkout.
 
 It is different from image-only disease detection. The Goidanich tool is a
 weather, biology, feedback, and federation model for vineyard mildew risk.
@@ -21,24 +23,28 @@ weather, biology, feedback, and federation model for vineyard mildew risk.
 - Field feedback recording.
 - Optional compact Go scorer for board-side personalized inference.
 
-## Board Skill
+## Application Skills
 
-The board-facing skill is:
+The board-facing skills live in the application repository's `board/skills/`
+folder and are not shipped in this nora repository:
 
 ```text
-skills/vineyard_disease_risk/
+skills/vineyard_disease_risk/   # SKILL.md name: vineyard-disease-risk
   SKILL.md
   run.sh
 ```
 
-Explicit black-rot requests use the additional board skill:
+Explicit black-rot requests use the additional application skill:
 
 ```text
-skills/black_rot_risk/
+skills/black_rot_risk/          # SKILL.md name: black-rot-risk
   SKILL.md
   run.py
   run.sh
 ```
+
+Call them by their hyphenated `SKILL.md` names (`vineyard-disease-risk` and
+`black-rot-risk`).
 
 Grapevine black rot is reported as infection degree-hours (`85`, `150`, and `300`
 event thresholds) and a `175` degree-day leaf-incubation projection. It is not
@@ -71,7 +77,7 @@ Modes:
 
 - `health`
 - `daily_update`
-- `cron_daily`
+- `cron_daily` (requires a pandas-compatible runtime; not board-safe)
 - `current_status`
 - `sync_neighbours`
 - `sync_all`
@@ -81,39 +87,61 @@ Modes:
 - `push_model_deltas`
 - `pull_model_version`
 - `latest_neighbours`
-- `predict_period`
+- `predict_period` (requires a pandas-compatible runtime; not board-safe)
+- `board_update_dashboard` (board-safe unified refresh)
+- `board_fill_gaps` (board-safe data refresh)
+- `run_board_prediction` (board-safe prediction)
 - `record_feedback`
 - `score_features`
 
-Example task step:
+On the LicheeRV Nano, use `board_only=true` with `board_update_dashboard` or
+`run_board_prediction`; do not use `predict_period` or `cron_daily` unless a
+pandas-compatible runtime has been explicitly confirmed.
+
+Example task (valid executor schema; replace `<field_id>` with a field from
+`agent_config.yaml`):
 
 ```yaml
 - id: daily_disease_update
-  action: call_skill
-  parameters:
-    skill_name: vineyard_disease_risk
-    repo_path: /root/goidanich
-    mode: cron_daily
-    disease: downy_mildew
-    date: ${date}
-    timeout: 900
-  expect:
-    status: success
+  name: "Daily vineyard disease update"
+  priority: 5
+  status: template
+  steps:
+    - id: update_disease
+      action: call_skill
+      parameters:
+        skill_name: vineyard-disease-risk
+        repo_path: /root/.picoclaw/workspace/goidanich
+        mode: board_update_dashboard
+        field: <field_id>
+        disease: downy_mildew
+        days: 31
+      expect:
+        status: success
+      timeout: 900
+      on_fail: block
 ```
 
 Neighbour refresh is also a first-class board action:
 
 ```yaml
 - id: refresh_neighbours
-  action: call_skill
-  parameters:
-    skill_name: vineyard_disease_risk
-    repo_path: /root/goidanich
-    mode: sync_neighbours
-    neighbours_file: neighbours.yaml
-    neighbour_radius_km: 15
-  expect:
-    status: success
+  name: "Refresh vineyard neighbours"
+  priority: 5
+  status: template
+  steps:
+    - id: refresh_neighbours_step
+      action: call_skill
+      parameters:
+        skill_name: vineyard-disease-risk
+        repo_path: /root/.picoclaw/workspace/goidanich
+        mode: sync_neighbours
+        neighbours_file: neighbours.yaml
+        neighbour_radius_km: 15
+      expect:
+        status: success
+      timeout: 300
+      on_fail: continue
 ```
 
 This runs `supabase_sync.py --pull-neighbours` and then `stations.py`, so the

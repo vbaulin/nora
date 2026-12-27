@@ -6,7 +6,7 @@
   steps:
     - action: npu_inspect
       expect:
-        status: success
+        status: available
       id: check_npu
       max_retries: 0
       parameters:

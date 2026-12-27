@@ -12,14 +12,20 @@ import html
 import ipaddress
 import importlib.util
 import json
+import math
 import os
 import re
+import selectors
+import socket
 import sqlite3
+import stat
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 import unicodedata
+from contextlib import contextmanager
 from pathlib import Path
 
 # The skill directory is on sys.path when run.sh executes this file, but not
@@ -66,6 +72,7 @@ HISTORY_DB_NAME = "season_history.db"
 # the next season. Research on the finished season is not seasonal.
 SEASONAL_PROPOSAL_KINDS = (
     "field_condition_result", "leaf_wetness_research", "first_symptom_question",
+    "field_check", "scouting_evidence",
 )
 # The weekly question for the day a disease first showed. A model that times
 # infections from weather can only be checked against the day the grower saw
@@ -141,6 +148,8 @@ REJECTED_COOLDOWN_DAYS = 180
 # A hardware option may be offered once per season per field, and only inside a
 # finding that also offers cheaper ways to answer the same question.
 HARDWARE_OPTION_COOLDOWN_DAYS = 180
+SCOUTING_EVIDENCE_PRIORITY = DEFAULT_NOTIFICATION_THRESHOLD
+PROFILE_CLARIFICATION_PRIORITY = DEFAULT_NOTIFICATION_THRESHOLD
 DISEASE_OPERATION_TYPES = {
     "treatment", "spray", "application", "inspection", "scouting",
     "clean_inspection", "disease_observation",
@@ -152,6 +161,27 @@ OUTCOME_OPERATION_TYPES = {
     "inspection", "scouting", "clean_inspection", "false_alarm",
     "detected_mildew", "detected_black_rot", "disease_observation",
     "follow_up_observation", "operation_outcome",
+}
+# The generic operation path accepts only routine farm work. Treatments,
+# disease outcomes and arbitrary caller-supplied types must take the
+# catalogue-aware route instead of bypassing product and disease validation.
+GENERAL_OPERATION_TYPES = frozenset({
+    "pruning", "mowing", "soil_work", "irrigation", "fertilization",
+    "cover_crop", "planting", "harvest", "sensor_installation",
+    "follow_up_observation", "operation_outcome",
+})
+REDIRECT_OPERATION_TYPES = (
+    DISEASE_OPERATION_TYPES | TREATMENT_OPERATION_TYPES
+    | (OUTCOME_OPERATION_TYPES - {"follow_up_observation", "operation_outcome"})
+)
+FIRST_SYMPTOM_ANSWER_TYPES = frozenset(FIRST_SYMPTOM_TYPES) | {
+    "clean_inspection", "no_symptoms",
+}
+DEFAULT_ALERT_THRESHOLDS = {
+    "downy_mildew": 50.0, "powdery_mildew": 50.0, "black_rot": 85.0,
+}
+RAISED_ALERT_THRESHOLDS = {
+    "downy_mildew": 65.0, "powdery_mildew": 65.0, "black_rot": 100.0,
 }
 FOLLOW_UP_DELAYS = {
     "treatment": 3,
@@ -181,9 +211,47 @@ def iso_now():
     return utcnow().isoformat()
 
 
+def _reject_json_constant(token):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _ensure_finite_json(value, path="parameters"):
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{path} contains a non-finite number")
+        return value
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _ensure_finite_json(item, f"{path}.{key}")
+        return value
+    if isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _ensure_finite_json(item, f"{path}[{index}]")
+        return value
+    return value
+
+
+def sanitize_json(value):
+    """Replace non-finite floats with None before storing external data."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(key): sanitize_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_json(item) for item in value]
+    return value
+
+
+def strict_json_loads(value):
+    parsed = json.loads(value, parse_constant=_reject_json_constant)
+    return _ensure_finite_json(parsed, "json")
+
+
 def read_params():
     raw = sys.stdin.read().strip()
-    params = json.loads(raw) if raw else {}
+    params = strict_json_loads(raw) if raw else {}
     if not isinstance(params, dict):
         raise ValueError("skill input must be a JSON object")
     env_map = {
@@ -213,13 +281,27 @@ def as_bool(value, default=False):
 
 def as_float(value, default=None):
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return default
+    return number if math.isfinite(number) else default
 
 
 def json_text(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        allow_nan=False,
+    )
+
+
+_JSON_DEFAULT = object()
+
+
+def safe_json_loads(value, default=_JSON_DEFAULT):
+    try:
+        return strict_json_loads(value)
+    except (TypeError, ValueError):
+        return {} if default is _JSON_DEFAULT else default
 
 
 def digest(value):
@@ -247,6 +329,20 @@ def parse_date(value):
         return None
 
 
+def parse_observed_at(value):
+    """Parse an observation timestamp, preserving the caller's local offset."""
+    if value in (None, ""):
+        return None
+    text = str(value).strip()
+    try:
+        moment = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=dt.timezone.utc)
+    return moment
+
+
 def trace(state_dir, event, data):
     path = Path(state_dir) / "traces.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -261,16 +357,20 @@ def trace(state_dir, event, data):
             if any(token in key.lower() for token in ("token", "key", "secret", "password")):
                 safe_data[key] = "[redacted]"
         with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"at": iso_now(), "event": event, "data": safe_data}, ensure_ascii=False) + "\n")
-    except OSError:
+            handle.write(json.dumps(
+                {"at": iso_now(), "event": event, "data": safe_data},
+                ensure_ascii=False, allow_nan=False,
+            ) + "\n")
+    except (OSError, TypeError, ValueError):
         pass
 
 
 def connect_db(state_dir):
     path = Path(state_dir)
     path.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(str(path / "proactive_field.db"))
+    connection = sqlite3.connect(str(path / "proactive_field.db"), timeout=30.0)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout=30000")
     connection.execute("PRAGMA foreign_keys=ON")
     connection.execute("PRAGMA synchronous=NORMAL")
     connection.executescript(
@@ -426,18 +526,30 @@ def connect_db(state_dir):
 def load_yaml(path):
     try:
         import yaml
-        with open(path, "r", encoding="utf-8") as handle:
-            return yaml.safe_load(handle) or {}
-    except (ImportError, OSError, ValueError):
-        # JSON is valid YAML but the dependency-free fallback below only reads
-        # the indented board/fields subset. Without this a JSON-formatted
-        # configuration on a board with no PyYAML reports no configured fields
-        # at all, which reads as an empty vineyard rather than a parse failure.
+    except ImportError:
+        yaml = None
+    if yaml is not None:
         try:
-            return json.loads(Path(path).read_text(encoding="utf-8")) or {}
-        except (OSError, ValueError):
+            with open(path, "r", encoding="utf-8") as handle:
+                parsed = yaml.safe_load(handle)
+            if isinstance(parsed, dict):
+                return sanitize_json(parsed)
+        except yaml.YAMLError:
             pass
-        return load_yaml_subset(path)
+        except (OSError, ValueError, TypeError):
+            pass
+    # JSON is valid YAML but the dependency-free fallback below only reads
+    # the indented board/fields subset. Without this a JSON-formatted
+    # configuration on a board with no PyYAML reports no configured fields
+    # at all, which reads as an empty vineyard rather than a parse failure.
+    try:
+        parsed = strict_json_loads(Path(path).read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            return sanitize_json(parsed)
+    except (OSError, ValueError, TypeError):
+        pass
+    result = load_yaml_subset(path)
+    return result if isinstance(result, dict) else {}
 
 
 def scalar(text):
@@ -449,9 +561,12 @@ def scalar(text):
     if value.lower() in {"null", "none", "~"}:
         return None
     try:
-        return float(value) if "." in value else int(value)
+        number = float(value) if "." in value else int(value)
     except ValueError:
         return value
+    if isinstance(number, float) and not math.isfinite(number):
+        return value
+    return number
 
 
 def load_yaml_subset(path):
@@ -501,11 +616,14 @@ def load_yaml_subset(path):
 
 def field_profiles(repo_path):
     config = load_yaml(os.path.join(repo_path, "agent_config.yaml"))
-    board = config.get("board") or {}
-    notifications = config.get("notifications") or {}
+    if not isinstance(config, dict):
+        config = {}
+    board = config.get("board") if isinstance(config.get("board"), dict) else {}
+    notifications = config.get("notifications") if isinstance(config.get("notifications"), dict) else {}
     language = notifications.get("language") or board.get("preferred_language") or "en"
     profiles = []
-    for raw in config.get("fields") or []:
+    fields = config.get("fields") if isinstance(config.get("fields"), list) else []
+    for raw in fields:
         if not isinstance(raw, dict) or not raw.get("id"):
             continue
         metadata = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
@@ -560,6 +678,8 @@ def save_profiles(connection, profiles):
 
 
 def state_disease(path, state):
+    if not isinstance(state, dict):
+        state = {}
     disease = str(state.get("disease") or "").strip()
     if disease:
         return disease
@@ -574,12 +694,16 @@ def state_disease(path, state):
 
 
 def state_field(state):
+    if not isinstance(state, dict):
+        return ""
     latest = state.get("latest") if isinstance(state.get("latest"), dict) else {}
     agent = state.get("agent") if isinstance(state.get("agent"), dict) else {}
     return str(state.get("field") or latest.get("field_id") or agent.get("id") or "")
 
 
 def state_freshness(state):
+    if not isinstance(state, dict):
+        state = {}
     flags = state.get("model_layer_freshness") if isinstance(state.get("model_layer_freshness"), dict) else {}
     required = parse_date(flags.get("required_end") or state.get("end"))
     latest = parse_date(flags.get("latest_history_day") or (state.get("latest") or {}).get("day"))
@@ -596,6 +720,8 @@ def state_freshness(state):
 
 
 def compact_state(path, state):
+    if not isinstance(state, dict):
+        state = {}
     latest = state.get("latest") if isinstance(state.get("latest"), dict) else {}
     forecast = state.get("forecast_prediction") if isinstance(state.get("forecast_prediction"), dict) else {}
     disease = state_disease(path, state)
@@ -636,8 +762,10 @@ def discover_states(repo_path, configured, selected_field=None):
     configured_ids = {profile["field_id"] for profile in configured}
     for path in results_dir.glob("dashboard_state*.json"):
         try:
-            state = json.loads(path.read_text(encoding="utf-8"))
+            state = strict_json_loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            continue
+        if not isinstance(state, dict):
             continue
         field_id = state_field(state)
         if not field_id or field_id not in configured_ids:
@@ -681,7 +809,7 @@ def tail_json_lines(path, max_bytes=128 * 1024, limit=100):
     rows = []
     for raw in data.decode("utf-8", "replace").splitlines()[-limit:]:
         try:
-            item = json.loads(raw)
+            item = strict_json_loads(raw)
         except ValueError:
             continue
         if isinstance(item, dict):
@@ -701,6 +829,16 @@ def discover_nano_experiments(nano_root, configured, selected_field=None):
         if not path.exists():
             continue
         for entry in tail_json_lines(path):
+            if not isinstance(entry, dict):
+                continue
+            # The shared experiments journal also carries research findings
+            # (task_id "autonomous_research", research verdicts). Those are
+            # not nano-os-agent experiments and must not enter field memory.
+            if str(entry.get("task_id") or "") == "autonomous_research":
+                continue
+            verdict = str(entry.get("verdict") or "").strip().lower()
+            if verdict not in NANO_PROBLEM_VERDICTS | NANO_SUCCESS_VERDICTS:
+                continue
             reference = json_text(entry)
             metrics = entry.get("metrics_after") if isinstance(entry.get("metrics_after"), dict) else {}
             field_id = str(metrics.get("field_id") or metrics.get("field") or "")
@@ -725,7 +863,7 @@ def discover_nano_experiments(nano_root, configured, selected_field=None):
             timestamp = entry.get("timestamp") or iso_now()
             parsed = parse_datetime(timestamp)
             freshness = "current" if parsed and parsed >= utcnow() - dt.timedelta(days=7) else "stale"
-            payload = {
+            payload = sanitize_json({
                 "experiment_id": entry.get("id"),
                 "task_id": entry.get("task_id"),
                 "task_name": entry.get("task_name"),
@@ -736,7 +874,7 @@ def discover_nano_experiments(nano_root, configured, selected_field=None):
                 "duration": entry.get("duration"),
                 "verdict": entry.get("verdict"),
                 "summary": entry.get("summary"),
-            }
+            })
             observations.append({
                 "field_id": field_id,
                 "kind": f"nano_experiment:{entry.get('task_id') or 'unknown'}",
@@ -754,11 +892,12 @@ def store_observations(connection, observations):
     inserted = 0
     now = iso_now()
     for item in observations:
+        payload = sanitize_json(item["payload"])
         fingerprint = digest({
             "field_id": item["field_id"],
             "kind": item["kind"],
             "source_ref": item["source_ref"],
-            "payload": item["payload"],
+            "payload": payload,
         })
         cursor = connection.execute(
             """
@@ -770,7 +909,7 @@ def store_observations(connection, observations):
             (
                 item["field_id"], item["kind"], item["observed_at"],
                 item.get("effective_day"), item["source_type"], item["source_ref"],
-                item["freshness"], json_text(item["payload"]), fingerprint, now,
+                item["freshness"], json_text(payload), fingerprint, now,
             ),
         )
         inserted += int(cursor.rowcount > 0)
@@ -790,9 +929,11 @@ def ingest_operations(connection, repo_path, selected_field=None):
     if not source.exists():
         return {"available": False, "inserted": 0, "reason": "goidanich.db missing"}
     inserted = 0
+    external = None
     try:
-        external = sqlite3.connect(str(source))
+        external = sqlite3.connect(str(source), timeout=15.0)
         external.row_factory = sqlite3.Row
+        external.execute("PRAGMA busy_timeout=15000")
         columns = table_columns(external, "farmer_feedback")
         if not columns:
             return {"available": False, "inserted": 0, "reason": "farmer_feedback table missing"}
@@ -811,18 +952,17 @@ def ingest_operations(connection, repo_path, selected_field=None):
     except sqlite3.Error as exc:
         return {"available": False, "inserted": 0, "reason": str(exc)}
     finally:
-        try:
+        if external is not None:
             external.close()
-        except UnboundLocalError:
-            pass
     now = iso_now()
     for row in rows:
         payload = dict(row)
         if isinstance(payload.get("metadata"), str):
             try:
-                payload["metadata"] = json.loads(payload["metadata"])
+                payload["metadata"] = strict_json_loads(payload["metadata"])
             except ValueError:
                 pass
+        payload = sanitize_json(payload)
         field_id = str(payload.get("field_id") or "")
         if not field_id:
             continue
@@ -838,7 +978,7 @@ def ingest_operations(connection, repo_path, selected_field=None):
             """,
             (
                 event_id, field_id, str(payload.get("disease_id") or ""),
-                operation_type, occurred, json_text(payload),
+                operation_type, occurred, json_text(sanitize_json(payload)),
                 f"{source}:farmer_feedback", now,
             ),
         )
@@ -861,35 +1001,111 @@ def upsert_fact(connection, field_id, subject, predicate, value, source_type, so
             status=excluded.status, updated_at=excluded.updated_at
         """,
         (
-            field_id, subject, predicate, json_text(value), source_type,
+            field_id, subject, predicate, json_text(sanitize_json(value)), source_type,
             source_ref, float(confidence), status, now, now,
         ),
     )
     connection.commit()
 
 
+WETNESS_NEGATIONS = frozenset({
+    "no", "not", "never", "nope", "ni", "mai", "nunca",
+    "tampoc", "tampoco", "sense", "sin", "without", "none", "neither",
+})
+WETNESS_DRY_WORDS = frozenset({
+    "dry", "sec", "secs", "seca", "seques", "seco", "secos", "secas",
+})
+WETNESS_BARE_WET = frozenset({
+    "wet", "mullat", "mullats", "mullada", "mullades",
+    "mojado", "mojados", "mojada", "mojadas",
+    # Full Catalan/Spanish wet forms, accent-stripped. Exact forms keep
+    # "humitat"/"humedad" (humidity) from reading as wet leaves.
+    "humit", "humits", "humida", "humides",
+    "humedo", "humeda", "humedos", "humedas",
+})
+WETNESS_IDIOMS = re.compile(
+    r"\b(?:no doubt|without doubt|no question|no problem|no worries|"
+    r"sin duda|sense dubte|sens dubte|no hi ha dubte)\b"
+)
+
+
+def _wetness_word(token):
+    return token in WETNESS_BARE_WET
+
+
 def leaf_wetness_reply(value):
-    """Interpret an explicit wet/dry field answer in the board languages."""
-    text = normalized_lookup(value)
-    if not text:
+    """Interpret an explicit wet/dry field answer in the board languages.
+
+    Kept semantically aligned with PicoClaw's `_leaf_wetness_answer`: common
+    contractions and trailing negations are understood, unrelated idiomatic
+    negations ("wet, no doubt") are ignored, negation is scoped to the clause
+    carrying the wet/dry claim ("wet, sense pluja" is wet), and mixed claims
+    or negated dryness fail closed. Negated wet returns False.
+    """
+    lower = unicodedata.normalize("NFKD", str(value or "").lower())
+    lower = "".join(char for char in lower if not unicodedata.combining(char))
+    lower = lower.replace("’", "'").replace("‘", "'")
+    lower = re.sub(r"\b(\w+)n['’]?t\b", r"\1 not", lower)
+    lower = re.sub(r"\bcannot\b", "can not", lower)
+    lower = WETNESS_IDIOMS.sub(" ", lower)
+    # Keep punctuation boundaries: an unrelated phrase after a comma ("wet,
+    # sense pluja"; "sin lluvia, mojadas") must not negate the wet claim.
+    clauses = []
+    for part in re.split(r"[.,;:!?]+", lower):
+        clause = " ".join(re.sub(r"[^a-z0-9]+", " ", part).split())
+        if clause:
+            clauses.append(clause)
+    flattened = " ".join(clauses)
+    if not flattened:
         return None
-    wet_words = {
-        "wet", "mullat", "mullats", "mullada", "mullades",
-        "mojado", "mojados", "mojada", "mojadas", "humides", "humedas",
-    }
-    dry_words = {
-        "dry", "sec", "secs", "seca", "seques", "seco", "secos", "secas",
-    }
-    words = set(text.split())
-    if words & dry_words:
+
+    def clause_indexes(check):
+        found = []
+        for clause in clauses:
+            words = clause.split()
+            found.append([
+                index for index, word in enumerate(words) if check(word)
+            ])
+        return found
+
+    wet_by_clause = clause_indexes(_wetness_word)
+    dry_by_clause = clause_indexes(lambda word: word in WETNESS_DRY_WORDS)
+    has_wet = any(wet_by_clause)
+    has_dry = any(dry_by_clause)
+    if has_wet and has_dry:
+        return None
+    edge_clauses = {clauses[0], clauses[-1]}
+    reply_negated = any(
+        all(word in WETNESS_NEGATIONS for word in clause.split())
+        for clause in edge_clauses
+    )
+
+    def negated_claim(by_clause):
+        for clause, indexes in zip(clauses, by_clause):
+            if not indexes:
+                continue
+            words = clause.split()
+            for index in indexes:
+                for before in range(max(0, index - 6), index):
+                    if words[before] in WETNESS_NEGATIONS:
+                        return True
+            first = indexes[0]
+            if words and words[-1] in WETNESS_NEGATIONS and first < len(words) - 1:
+                return True
         return False
-    if re.search(r"\b(no|not)\b.{0,24}\b(wet|mullat|mullats|mullada|mullades|mojado|mojados|mojada|mojadas)\b", text):
+
+    if has_wet:
+        if reply_negated or negated_claim(wet_by_clause):
+            return False
+        return True
+    if has_dry:
+        # Negated dryness ("no estan seques", "sec? no") is ambiguous, not wet.
+        if reply_negated or negated_claim(dry_by_clause):
+            return None
         return False
-    if words & wet_words:
+    if flattened in {"si", "yes", "correcte", "correcto", "correct"}:
         return True
-    if text in {"si", "yes", "correcte", "correcto", "correct"}:
-        return True
-    if text in {"no", "nope"}:
+    if flattened in {"no", "nope", "not", "never", "nunca", "mai"}:
         return False
     return None
 
@@ -904,57 +1120,103 @@ def ensure_leaf_wetness_observations(connection):
             source TEXT NOT NULL,
             source_ref TEXT NOT NULL,
             note TEXT,
+            recorded_at TEXT,
             created_at TEXT NOT NULL,
             PRIMARY KEY (field_id, observed_at, source_ref)
         )
         """
     )
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(leaf_wetness_observations)")}
+    if "recorded_at" not in columns:
+        connection.execute(
+            "ALTER TABLE leaf_wetness_observations ADD COLUMN recorded_at TEXT"
+        )
 
 
-def record_leaf_wetness_observation(connection, proposal, wet, note, params):
-    """Persist direct farmer evidence locally and in the model database."""
+def normalize_observed_at(value, fallback):
+    """Validate a farmer-supplied observation time (event time, not reply time).
+
+    The local offset is preserved: the calendar day of the observation is what
+    the model comparison joins against, so converting to UTC must not move a
+    late-evening or early-morning observation to another day.
+    """
+    if value in (None, ""):
+        return fallback
+    parsed = parse_observed_at(value)
+    if not parsed:
+        raise ValueError("observed_at must be an ISO date or date-time")
+    return parsed.isoformat()
+
+
+def record_leaf_wetness_observation(connection, proposal, wet, note, params,
+                                    observed_at=None, recorded_at=None):
+    """Persist direct farmer evidence in the model database before memory."""
     field_id = str(proposal.get("field_id") or "")
-    observed_at = str(params.get("observed_at") or dt.datetime.now().astimezone().isoformat())
+    recorded_at = str(recorded_at or dt.datetime.now().astimezone().isoformat())
+    observed_at = normalize_observed_at(
+        observed_at if observed_at is not None else params.get("observed_at"),
+        recorded_at,
+    )
     source_ref = f"proposal:{proposal['id']}:leaf_wetness:{observed_at[:13]}"
     value = {
         "wet": bool(wet),
         "observed_at": observed_at,
+        "recorded_at": recorded_at,
         "note": note,
         "proposal_id": proposal["id"],
         "causal_claim": False,
     }
-    upsert_fact(
-        connection, field_id, "canopy", "leaf_wetness_observation", value,
-        "farmer_confirmed", source_ref, confidence=1.0, status="confirmed",
-    )
-
     repo_path = str(params.get("repo_path") or DEFAULT_REPO)
     database = os.path.join(repo_path, "goidanich.db")
-    written_to_model_db = False
-    if os.path.exists(database):
-        with sqlite3.connect(database, timeout=15) as field_db:
+    if not os.path.exists(database):
+        return {
+            **value,
+            "field_id": field_id,
+            "source_ref": source_ref,
+            "model_database": database,
+            "written_to_model_database": False,
+            "error": "goidanich.db is unavailable; observation was not stored",
+        }
+    try:
+        with sqlite3.connect(database, timeout=15.0) as field_db:
+            field_db.execute("PRAGMA busy_timeout=15000")
             ensure_leaf_wetness_observations(field_db)
             field_db.execute(
                 """
                 INSERT INTO leaf_wetness_observations(
-                    field_id, observed_at, wet, source, source_ref, note, created_at
-                ) VALUES(?,?,?,?,?,?,?)
+                    field_id, observed_at, wet, source, source_ref, note,
+                    recorded_at, created_at
+                ) VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(field_id, observed_at, source_ref) DO UPDATE SET
-                    wet=excluded.wet, note=excluded.note
+                    wet=excluded.wet, note=excluded.note, recorded_at=excluded.recorded_at
                 """,
                 (
                     field_id, observed_at, int(bool(wet)), "farmer_confirmed",
-                    source_ref, note, iso_now(),
+                    source_ref, note, recorded_at, recorded_at,
                 ),
             )
             field_db.commit()
-        written_to_model_db = True
+    except sqlite3.Error as exc:
+        return {
+            **value,
+            "field_id": field_id,
+            "source_ref": source_ref,
+            "model_database": database,
+            "written_to_model_database": False,
+            "error": f"field database write failed: {exc}",
+        }
+    # Only after the field database row is durable does the proactive fact
+    # claim that the farmer confirmed this observation.
+    upsert_fact(
+        connection, field_id, "canopy", "leaf_wetness_observation", value,
+        "farmer_confirmed", source_ref, confidence=1.0, status="confirmed",
+    )
     return {
         **value,
         "field_id": field_id,
         "source_ref": source_ref,
         "model_database": database,
-        "written_to_model_database": written_to_model_db,
+        "written_to_model_database": True,
     }
 
 
@@ -1013,6 +1275,26 @@ def close_wetness_research(connection, field_id):
     return sorted(request_ids)
 
 
+def wetness_observation_in_field_db(repo_path, prefix):
+    """Whether the Goidanich database already holds this observation."""
+    database = os.path.join(str(repo_path or DEFAULT_REPO), "goidanich.db")
+    if not os.path.exists(database):
+        return None
+    try:
+        with sqlite3.connect(database, timeout=15.0) as field_db:
+            field_db.execute("PRAGMA busy_timeout=15000")
+            columns = {row[1] for row in field_db.execute("PRAGMA table_info(leaf_wetness_observations)")}
+            if not columns:
+                return False
+            row = field_db.execute(
+                "SELECT 1 FROM leaf_wetness_observations WHERE source_ref LIKE ? LIMIT 1",
+                (prefix + "%",),
+            ).fetchone()
+            return bool(row)
+    except sqlite3.Error:
+        return None
+
+
 def backfill_leaf_wetness_decisions(connection, repo_path):
     """Recover explicit wet/dry replies recorded before evidence persistence."""
     rows = connection.execute(
@@ -1033,20 +1315,30 @@ def backfill_leaf_wetness_decisions(connection, repo_path):
         if not proposal:
             continue
         prefix = f"proposal:{proposal['id']}:leaf_wetness:"
-        exists = connection.execute(
+        field_row = wetness_observation_in_field_db(repo_path, prefix)
+        if field_row is True:
+            continue
+        fact_exists = connection.execute(
             "SELECT 1 FROM facts WHERE field_id=? AND predicate='leaf_wetness_observation' "
             "AND source_ref LIKE ? LIMIT 1",
             (proposal.get("field_id"), prefix + "%"),
         ).fetchone()
-        if exists:
+        if field_row is None and fact_exists:
             continue
+        created_at = str(row["created_at"] or "")
+        moment = parse_observed_at(created_at)
+        observed_at = (
+            moment.astimezone().isoformat() if moment is not None else created_at
+        )
         evidence = record_leaf_wetness_observation(
             connection, proposal, wet, str(row["note"]),
             {
                 "repo_path": repo_path,
-                "observed_at": row["created_at"],
+                "observed_at": observed_at,
             },
         )
+        if not evidence.get("written_to_model_database"):
+            continue
         close_wetness_research(connection, proposal.get("field_id"))
         refresh_black_rot_from_observation(
             repo_path, proposal.get("field_id"), evidence["observed_at"],
@@ -1055,30 +1347,105 @@ def backfill_leaf_wetness_decisions(connection, repo_path):
     return recovered
 
 
+def run_bounded_command(command, cwd, timeout=60, max_bytes=64 * 1024):
+    """Run one helper without allowing unbounded pipes to exhaust the board."""
+    try:
+        proc = subprocess.Popen(
+            command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+    except OSError as exc:
+        return {"returncode": None, "stdout": b"", "stderr": str(exc).encode(), "error": str(exc)}
+    selector = selectors.DefaultSelector()
+    selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
+    selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+    buffers = {"stdout": bytearray(), "stderr": bytearray()}
+    deadline = time.monotonic() + timeout
+    truncated = False
+    timed_out = False
+    try:
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                proc.kill()
+                break
+            for key, _ in selector.select(remaining):
+                chunk = os.read(key.fileobj.fileno(), 4096)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                target = buffers[key.data]
+                if len(target) + len(chunk) > max_bytes:
+                    target.extend(chunk[:max(0, max_bytes - len(target))])
+                    truncated = True
+                    proc.kill()
+                    break
+                target.extend(chunk)
+            if truncated:
+                break
+        proc.wait(timeout=2)
+    except (OSError, subprocess.TimeoutExpired):
+        proc.kill()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        selector.close()
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                stream.close()
+            except OSError:
+                pass
+    error = "timeout" if timed_out else ("output limit exceeded" if truncated else None)
+    return {
+        "returncode": proc.returncode,
+        "stdout": bytes(buffers["stdout"]),
+        "stderr": bytes(buffers["stderr"]),
+        "error": error,
+    }
+
+
 def refresh_black_rot_from_observation(repo_path, field_id, observed_at):
-    script = os.path.join(repo_path, "black_rot.py")
+    repo_path = os.path.realpath(os.path.abspath(str(repo_path or DEFAULT_REPO)))
+    script = os.path.realpath(os.path.join(repo_path, "black_rot.py"))
+    try:
+        inside_repo = (
+            os.path.commonpath([repo_path, script]) == repo_path
+            and script != repo_path
+        )
+    except ValueError:
+        inside_repo = False
+    if not inside_repo:
+        return {"ok": False, "reason": "black_rot.py resolves outside the field repository"}
     if not os.path.exists(script):
         return {"ok": False, "reason": "black_rot.py is unavailable"}
+    moment = parse_observed_at(observed_at)
+    if not moment:
+        return {"ok": False, "reason": "observed_at must be an ISO date or date-time"}
+    end_day = moment.date().isoformat()
     command = [
         sys.executable, script, "--db", os.path.join(repo_path, "goidanich.db"),
-        "--field", field_id, "--end", str(observed_at)[:10],
+        "--field", str(field_id), "--end", end_day,
     ]
+    result = run_bounded_command(command, cwd=repo_path, timeout=60)
+    if result.get("error"):
+        return {
+            "ok": False, "reason": result["error"], "command": command,
+            "returncode": result.get("returncode"),
+            "stderr": result["stderr"].decode("utf-8", "replace")[-1000:],
+        }
     try:
-        proc = subprocess.run(
-            command, cwd=repo_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=180, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"ok": False, "reason": str(exc), "command": command}
-    try:
-        payload = json.loads(proc.stdout.decode("utf-8", "replace") or "{}")
+        payload = strict_json_loads(result["stdout"].decode("utf-8", "replace") or "{}")
     except ValueError:
         payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
     return {
-        "ok": proc.returncode == 0 and bool(payload.get("ok")),
-        "returncode": proc.returncode,
+        "ok": result["returncode"] == 0 and bool(payload.get("ok")),
+        "returncode": result["returncode"],
         "result": payload,
-        "stderr": proc.stderr.decode("utf-8", "replace")[-1000:],
+        "stderr": result["stderr"].decode("utf-8", "replace")[-1000:],
     }
 
 
@@ -1109,7 +1476,8 @@ def latest_observations(connection, field_id):
     result = []
     for row in rows:
         item = dict(row)
-        item["payload"] = json.loads(item.pop("payload_json"))
+        payload = safe_json_loads(item.pop("payload_json"), {})
+        item["payload"] = payload if isinstance(payload, dict) else {}
         result.append(item)
     return result
 
@@ -1126,7 +1494,8 @@ def latest_operation(connection, field_id, operation_types=None):
     if not row:
         return None
     item = dict(row)
-    item["payload"] = json.loads(item.pop("payload_json"))
+    payload = safe_json_loads(item.pop("payload_json"), {})
+    item["payload"] = payload if isinstance(payload, dict) else {}
     return item
 
 
@@ -1138,10 +1507,8 @@ def field_operations(connection, field_id):
     result = []
     for row in rows:
         item = dict(row)
-        try:
-            item["payload"] = json.loads(item.pop("payload_json"))
-        except (TypeError, ValueError):
-            item["payload"] = {}
+        payload = safe_json_loads(item.pop("payload_json"), {})
+        item["payload"] = payload if isinstance(payload, dict) else {}
         item["operation_type"] = str(item.get("operation_type") or "").lower()
         item["occurred_datetime"] = parse_datetime(item.get("occurred_at"))
         item["recorded_datetime"] = operation_recorded_at(item)
@@ -1279,8 +1646,10 @@ def ensure_variety_research_requests(connection, profiles):
         source_urls = set()
         for row in profile_rows:
             try:
-                value = json.loads(row["value_json"])
+                value = safe_json_loads(row["value_json"], {})
             except (TypeError, ValueError):
+                continue
+            if not isinstance(value, dict):
                 continue
             if str(value.get("variety") or "").casefold() != variety.casefold():
                 continue
@@ -1373,8 +1742,35 @@ def phrase(language, key, **values):
     return texts.get(lang, texts["en"])[key].format(**values)
 
 
-def signal_summary(observations, language):
+def field_alert_thresholds(connection, field_id):
+    thresholds = dict(DEFAULT_ALERT_THRESHOLDS)
+    row = connection.execute(
+        "SELECT value_json FROM facts WHERE field_id=? AND predicate='alert_thresholds' "
+        "ORDER BY updated_at DESC LIMIT 1",
+        (field_id,),
+    ).fetchone()
+    if row:
+        stored = safe_json_loads(row["value_json"], {})
+        if isinstance(stored, dict):
+            for key in DEFAULT_ALERT_THRESHOLDS:
+                value = as_float(stored.get(key))
+                if value is not None and math.isfinite(value):
+                    thresholds[key] = value
+            if as_bool(stored.get("raised"), False):
+                thresholds["raised"] = True
+            if isinstance(stored.get("updated_at"), str) and stored["updated_at"]:
+                thresholds["updated_at"] = stored["updated_at"]
+            if stored.get("source_proposal_id") is not None:
+                thresholds["source_proposal_id"] = stored["source_proposal_id"]
+    return thresholds
+
+
+def signal_summary(observations, language, thresholds=None):
     lang = str(language or "en").lower()[:2]
+    thresholds = thresholds or DEFAULT_ALERT_THRESHOLDS
+    downy_threshold = as_float(thresholds.get("downy_mildew"), 50.0)
+    powdery_threshold = as_float(thresholds.get("powdery_mildew"), 50.0)
+    black_rot_threshold = as_float(thresholds.get("black_rot"), 85.0)
     labels = {
         "ca": {
             "downy": "míldiu", "powdery": "oïdi", "degree_hours": "graus-hora",
@@ -1421,7 +1817,7 @@ def signal_summary(observations, language):
         if disease == "downy_mildew":
             goi = as_float(payload.get("goidanich_daily_risk"), 0.0)
             rossi = as_float(payload.get("rossi_risk"), 0.0)
-            if max(goi, rossi) >= 50.0:
+            if max(goi, rossi) >= downy_threshold:
                 alert = True
                 alert_diseases.append(disease)
                 signals.append(f"{labels['downy']} Goidanich {goi:.1f}% / Rossi {rossi:.1f}%")
@@ -1429,7 +1825,7 @@ def signal_summary(observations, language):
             uc = as_float(payload.get("powdery_uc_risk"), 0.0)
             pmi = as_float(payload.get("powdery_pmi"), 0.0)
             due = bool(payload.get("powdery_pmi_treatment_due"))
-            if uc >= 50.0 or due:
+            if uc >= powdery_threshold or due:
                 alert = True
                 alert_diseases.append(disease)
                 signals.append(f"{labels['powdery']} UC {uc:.1f}% / PMI {pmi:.1f}")
@@ -1439,11 +1835,11 @@ def signal_summary(observations, language):
             forecast_max = as_float(payload.get("forecast_max"), 0.0)
             forecast_day = str(payload.get("forecast_first_watch_day") or "").strip()
             wetness_watch = wetness_watch or bool(payload.get("black_rot_wetness_uncertain_watch"))
-            if index >= 85.0 or (forecast_max >= 85.0 and forecast_day):
+            if index >= black_rot_threshold or (forecast_max >= black_rot_threshold and forecast_day):
                 alert = True
                 alert_diseases.append(disease)
-                signal_index = index if index >= 85.0 else forecast_max
-                timing = labels["today"] if index >= 85.0 else labels["forecast"].format(day=forecast_day)
+                signal_index = index if index >= black_rot_threshold else forecast_max
+                timing = labels["today"] if index >= black_rot_threshold else labels["forecast"].format(day=forecast_day)
                 uncertainty = labels["unverified"] if inoculum != "present" else ""
                 signals.append(
                     f"{labels['black_rot']} {signal_index:.1f} "
@@ -1478,6 +1874,8 @@ def nano_experiment_assessment(observations):
             continue
         payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
         verdict = str(payload.get("verdict") or "").strip().lower()
+        if verdict not in NANO_PROBLEM_VERDICTS | NANO_SUCCESS_VERDICTS:
+            continue
         steps_run = as_float(payload.get("steps_run"))
         steps_passed = as_float(payload.get("steps_passed"))
         incomplete = (
@@ -1499,7 +1897,12 @@ def nano_experiment_assessment(observations):
         if verdict in NANO_PROBLEM_VERDICTS or incomplete:
             evidence["summary"] = str(payload.get("summary") or "")[:500]
             issues.append(evidence)
-        elif verdict in NANO_SUCCESS_VERDICTS and not incomplete:
+        elif (
+            verdict in NANO_SUCCESS_VERDICTS
+            and not incomplete
+            and steps_run is not None and steps_passed is not None
+            and steps_run >= 1 and steps_passed == steps_run
+        ):
             evidence["metrics_after"] = payload.get("metrics_after") or {}
             successes.append(evidence)
     return {"issues": issues, "successes": successes}
@@ -1671,7 +2074,8 @@ def proposal_by_id(connection, proposal_id):
 
 def proposal_dict(row):
     item = dict(row)
-    item["evidence"] = json.loads(item.pop("evidence_json"))
+    evidence = safe_json_loads(item.pop("evidence_json"), [])
+    item["evidence"] = evidence if isinstance(evidence, list) else []
     item["requires_confirmation"] = bool(item["requires_confirmation"])
     return item
 
@@ -1680,22 +2084,79 @@ def investigation_kind(topic):
     return f"{INVESTIGATION_KIND_PREFIX}{topic}"
 
 
-def hardware_option_allowed(connection, field_id):
+def proposal_evidence_has_hardware(evidence):
+    if not isinstance(evidence, list):
+        return False
+    for item in evidence:
+        if not isinstance(item, dict):
+            continue
+        if "hardware" in (item.get("option_costs") or []):
+            return True
+        for option in item.get("options") or []:
+            if isinstance(option, dict) and option.get("cost") == "hardware":
+                return True
+    return False
+
+
+def hardware_option_allowed(connection, field_id, profile=None, repo_path=None, now=None):
     """True while no hardware option has been offered or refused this season."""
-    since = (utcnow() - dt.timedelta(days=HARDWARE_OPTION_COOLDOWN_DAYS)).isoformat()
+    moment = now or utcnow()
+    # A refusal is permanent: check every decision ever recorded against a
+    # proposal that carried a hardware option, not just recent proposals.
+    # Legacy leaf_wetness_research proposals carried the same option.
+    refused = connection.execute(
+        "SELECT p.kind, p.evidence_json FROM proposals p JOIN decisions d ON d.proposal_id=p.id "
+        "WHERE p.field_id=? AND (p.kind LIKE ? OR p.kind='leaf_wetness_research') "
+        "AND lower(d.decision)='rejected'",
+        (field_id, INVESTIGATION_KIND_PREFIX + "%"),
+    ).fetchall()
+    for row in refused:
+        # Every legacy leaf_wetness_research proposal asked for direct
+        # sensing; a refusal of that question is a refusal of the hardware
+        # even though old rows did not carry option-cost metadata.
+        if (
+            row["kind"] == "leaf_wetness_research"
+            or proposal_evidence_has_hardware(safe_json_loads(row["evidence_json"], []))
+        ):
+            return False
+    fact = connection.execute(
+        "SELECT 1 FROM facts WHERE field_id=? AND predicate='hardware_option_refused' LIMIT 1",
+        (field_id,),
+    ).fetchone()
+    if fact:
+        return False
+    since = None
+    if profile:
+        status = season.board_season(
+            repo_path or DEFAULT_REPO, [profile], day=moment.date(),
+        )
+        window = (status.get("fields") or {}).get(field_id)
+        if window and window.get("start") and window.get("end"):
+            start = parse_date(window.get("start"))
+            end = parse_date(window.get("end"))
+            if start and end:
+                today = moment.date()
+                if today < start:
+                    # Before this season opens, last season's offer still
+                    # counts: the new season has not begun, so the query must
+                    # not look from a date in the future and forget the last
+                    # one.
+                    try:
+                        start = start.replace(year=start.year - 1)
+                    except ValueError:
+                        start = start.replace(year=start.year - 1, day=28)
+                since = start.isoformat()
+    if not since:
+        since = (moment - dt.timedelta(days=HARDWARE_OPTION_COOLDOWN_DAYS)).isoformat()
     rows = connection.execute(
         "SELECT evidence_json FROM proposals "
-        "WHERE field_id=? AND kind LIKE ? AND created_at>=?",
+        "WHERE field_id=? AND (kind LIKE ? OR kind='leaf_wetness_research') "
+        "AND created_at>=?",
         (field_id, INVESTIGATION_KIND_PREFIX + "%", since),
     ).fetchall()
     for row in rows:
-        try:
-            evidence = json.loads(row["evidence_json"])
-        except ValueError:
-            continue
-        for item in evidence:
-            if isinstance(item, dict) and "hardware" in (item.get("option_costs") or []):
-                return False
+        if proposal_evidence_has_hardware(safe_json_loads(row["evidence_json"], [])):
+            return False
     return True
 
 
@@ -1730,8 +2191,11 @@ def run_field_investigations(connection, profile, repo_path, observations=None, 
         repo_path,
         observations if observations is not None else latest_observations(connection, field_id),
         now=now,
-        hardware_option_allowed=hardware_option_allowed(connection, field_id),
+        hardware_option_allowed=hardware_option_allowed(
+            connection, field_id, profile=profile, repo_path=repo_path, now=now,
+        ),
         wetness_reference_peer=wetness_reference_peer(repo_path, profile),
+        alert_thresholds=field_alert_thresholds(connection, field_id),
     )
 
 
@@ -1747,6 +2211,38 @@ def open_topic_proposal(connection, field_id, kinds):
     return proposal_dict(row) if row else None
 
 
+def supersede_pending_investigations(connection, field_id, topic, current_id):
+    """Close unnotified proposals a newer investigation verdict replaced."""
+    if not current_id:
+        return []
+    kinds = [investigation_kind(topic)]
+    if topic == investigations.TOPIC_WETNESS:
+        kinds.append("leaf_wetness_research")
+    marks = ",".join("?" for _ in kinds)
+    rows = connection.execute(
+        f"SELECT * FROM proposals WHERE field_id=? AND kind IN ({marks}) "
+        "AND status='pending' AND notified_at IS NULL AND outbox_path IS NULL",
+        [field_id, *kinds],
+    ).fetchall()
+    superseded = []
+    old_prefix = f"{investigation_kind(topic)}:closure"
+    for row in rows:
+        proposal = proposal_dict(row)
+        if proposal["kind"] == old_prefix:
+            continue
+        linked = proposal_investigation_id(proposal)
+        if linked is None or int(linked) == int(current_id):
+            continue
+        connection.execute(
+            "UPDATE proposals SET status='completed', delivery_status='superseded', updated_at=? WHERE id=?",
+            (iso_now(), proposal["id"]),
+        )
+        superseded.append(proposal["id"])
+    if superseded:
+        connection.commit()
+    return superseded
+
+
 def investigation_candidates(connection, profile, records):
     """Turn stored findings into farmer messages, or into nothing at all.
 
@@ -1758,11 +2254,19 @@ def investigation_candidates(connection, profile, records):
     language = profile["language"]
     name = profile["name"]
     candidates = []
+    latest_by_topic = {}
+    for record in records:
+        if isinstance(record, dict) and record.get("topic") and record.get("id"):
+            topic = record["topic"]
+            latest_by_topic[topic] = max(int(latest_by_topic.get(topic) or 0), int(record["id"]))
     for record in records:
         topic = record.get("topic")
         verdict = record.get("verdict")
         if not record.get("id") or not topic:
             continue
+        supersede_pending_investigations(
+            connection, field_id, topic, latest_by_topic.get(topic, record.get("id")),
+        )
         kind = investigation_kind(topic)
         legacy_kinds = [kind]
         if topic == investigations.TOPIC_WETNESS:
@@ -1927,7 +2431,10 @@ def research_findings(params, limit=5, *, field_id=None, include_board_wide=True
     except ImportError:
         return []
     try:
-        connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+        connection = sqlite3.connect(
+            database.resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0,
+        )
+        connection.execute("PRAGMA busy_timeout=30000")
         connection.row_factory = sqlite3.Row
         try:
             clauses = ["status='open'", "verdict=?"]
@@ -1983,18 +2490,26 @@ def research_findings(params, limit=5, *, field_id=None, include_board_wide=True
 def display_measurement(value, digits=1):
     if value is None:
         return None
-    number = round(float(value), digits)
+    try:
+        number = round(float(value), digits)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
     return str(int(number)) if number.is_integer() else f"{number:.{digits}f}"
 
 
 def report_metric(report, section, key):
     holder = report.get(section) if isinstance(report.get(section), dict) else {}
-    return as_float(holder.get(key))
+    value = as_float(holder.get(key))
+    if value is None or not math.isfinite(value):
+        return None
+    return value
 
 
 def metric_range(reports, section, key, digits=1):
     values = [report_metric(report, section, key) for report in reports]
-    values = [value for value in values if value is not None]
+    values = [value for value in values if value is not None and math.isfinite(value)]
     if not values:
         return None
     low, high = min(values), max(values)
@@ -2014,8 +2529,10 @@ def latest_season_condition_reports(repo_path, profiles):
         parsed = []
         for path in candidates:
             try:
-                report = json.loads(path.read_text(encoding="utf-8"))
+                report = strict_json_loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
+                continue
+            if not isinstance(report, dict):
                 continue
             if report.get("status") not in {None, "success"}:
                 continue
@@ -2034,48 +2551,37 @@ def latest_season_condition_reports(repo_path, profiles):
     return reports
 
 
+def _max_report_metric(reports, section, key):
+    values = [
+        report_metric(report, section, key)
+        for report in reports
+    ]
+    values = [value for value in values if value is not None]
+    return max(values) if values else None
+
+
 def condition_interpretation(language, reports):
     lang = str(language or "en").lower()[:2]
     recent = "preharvest_or_recent_30d"
     hourly = "preharvest_or_recent_30d_hourly"
-    days = max(report_metric(report, recent, "days") or 0 for report in reports)
-    rain = max(report_metric(report, recent, "rain_total_mm") or 0 for report in reports)
-    dry_spell = max(
-        report_metric(report, recent, "longest_dry_spell_days") or 0
-        for report in reports
+    days = _max_report_metric(reports, recent, "days") or 0
+    rain = _max_report_metric(reports, recent, "rain_total_mm")
+    dry_spell = _max_report_metric(reports, recent, "longest_dry_spell_days")
+    heat_days = _max_report_metric(reports, recent, "heat_days_ge_30c") or 0
+    extreme_heat_days = _max_report_metric(reports, recent, "heat_days_ge_35c") or 0
+    maximum_temperature = _max_report_metric(reports, recent, "temperature_max_c")
+    diurnal_range = _max_report_metric(reports, recent, "mean_diurnal_range_c")
+    tropical_nights = _max_report_metric(reports, recent, "tropical_nights_ge_20c") or 0
+    night_temperature = _max_report_metric(reports, hourly, "night_temperature_mean_c")
+    night_humidity = _max_report_metric(reports, hourly, "night_humidity_mean_pct") or 0
+    dry = (
+        (rain is not None and rain <= 5.0)
+        or (dry_spell is not None and dry_spell >= 14)
     )
-    heat_days = max(
-        report_metric(report, recent, "heat_days_ge_30c") or 0
-        for report in reports
-    )
-    extreme_heat_days = max(
-        report_metric(report, recent, "heat_days_ge_35c") or 0
-        for report in reports
-    )
-    maximum_temperature = max(
-        report_metric(report, recent, "temperature_max_c") or -99
-        for report in reports
-    )
-    diurnal_range = max(
-        report_metric(report, recent, "mean_diurnal_range_c") or -99
-        for report in reports
-    )
-    tropical_nights = max(
-        report_metric(report, recent, "tropical_nights_ge_20c") or 0
-        for report in reports
-    )
-    night_temperature = max(
-        report_metric(report, hourly, "night_temperature_mean_c") or -99
-        for report in reports
-    )
-    night_humidity = max(
-        report_metric(report, hourly, "night_humidity_mean_pct") or 0
-        for report in reports
-    )
-    dry = rain <= 5.0 or dry_spell >= 14
     hot = bool(days) and heat_days >= max(3, days * 0.2)
-    warm_nights = night_temperature >= 20.0 or (
-        bool(days) and tropical_nights >= max(5, days * 0.25)
+    warm_nights = (
+        (night_temperature is not None and night_temperature >= 20.0)
+        or (bool(days) and tropical_nights >= max(5, days * 0.25))
     )
     humid_nights = night_humidity >= 80.0
     texts = {
@@ -2089,6 +2595,7 @@ def condition_interpretation(language, reports):
             "wide_range": "Equilibri tèrmic: una amplitud marcada entre dia i nit afavoreix la conservació d'acidesa i aromes respecte d'un règim de nits igualment càlides.",
             "narrow_range": "Equilibri tèrmic: la baixa amplitud entre dia i nit, combinada amb nits càlides, afavoreix una respiració sostinguda i una pèrdua més ràpida d'acidesa.",
             "neutral": "Maduració: la temperatura i l'aigua dels darrers 30 dies no mostren una pressió extrema sobre el desenvolupament de la baia.",
+            "water_unavailable": "No hi ha dada de pluja per a aquest període; no interpreto la disponibilitat d'aigua.",
         },
         "es": {
             "dry_hot": "Maduración y tamaño de baya: la sequedad y el calor favorecen la concentración y el avance de la maduración mientras la vid mantiene actividad. Si el estrés hídrico se intensifica, puede frenar la fotosíntesis, el crecimiento de la baya y la acumulación de azúcar.",
@@ -2100,6 +2607,7 @@ def condition_interpretation(language, reports):
             "wide_range": "Equilibrio térmico: una amplitud marcada entre día y noche favorece la conservación de acidez y aromas respecto a un régimen de noches igualmente cálidas.",
             "narrow_range": "Equilibrio térmico: la baja amplitud entre día y noche, combinada con noches cálidas, favorece una respiración sostenida y una pérdida más rápida de acidez.",
             "neutral": "Maduración: la temperatura y el agua de los últimos 30 días no muestran una presión extrema sobre el desarrollo de la baya.",
+            "water_unavailable": "No hay dato de lluvia para este periodo; no interpreto la disponibilidad de agua.",
         },
         "en": {
             "dry_hot": "Ripening and berry size: dry, warm conditions favour concentration and faster ripening while vines remain active. If water stress intensifies, it can slow photosynthesis, berry growth, and sugar accumulation.",
@@ -2111,6 +2619,7 @@ def condition_interpretation(language, reports):
             "wide_range": "Thermal balance: a marked day-night range favours acid and aroma retention compared with a regime of equally warm nights.",
             "narrow_range": "Thermal balance: a narrow day-night range combined with warm nights favours sustained respiration and faster acid loss.",
             "neutral": "Ripening: temperature and water conditions over the last 30 days show no extreme pressure on berry development.",
+            "water_unavailable": "Rain data for this period is unavailable, so water availability is not interpreted.",
         },
     }
     text = texts.get(lang, texts["en"])
@@ -2121,16 +2630,18 @@ def condition_interpretation(language, reports):
         messages.append(text["dry"])
     elif hot:
         messages.append(text["hot"])
-    if extreme_heat_days > 0 or maximum_temperature >= 35.0:
+    if extreme_heat_days > 0 or (maximum_temperature is not None and maximum_temperature >= 35.0):
         messages.append(text["extreme_heat"])
     if warm_nights:
         messages.append(text["warm_nights"])
     if humid_nights:
         messages.append(text["humid_nights"])
-    if diurnal_range >= 12.0:
+    if diurnal_range is not None and diurnal_range >= 12.0:
         messages.append(text["wide_range"])
-    elif warm_nights and 0 <= diurnal_range <= 8.0:
+    elif warm_nights and diurnal_range is not None and 0 <= diurnal_range <= 8.0:
         messages.append(text["narrow_range"])
+    if rain is None:
+        messages.append(text["water_unavailable"])
     return " ".join(messages or [text["neutral"]])
 
 
@@ -2292,6 +2803,7 @@ def render_field_condition_result(language, reports):
             "humidity": "Humitat nocturna mitjana: {night_humidity}%.",
             "solar": " Radiació solar mitjana: {value} MJ/m²/dia.",
             "effect": "Efecte probable sobre el raïm: {interpretation}",
+            "berry": "Per interpretar la maduració real calen mesures de la baia: Brix, acidesa titulable i pH, i el pes de la baia o la càrrega del cep.",
             "shared": "Aquests camps comparteixen la mateixa estació; el clima és comú. Les diferències entre camps poden reflectir sòl, orientació, vigor i maneig.",
         },
         "es": {
@@ -2304,6 +2816,7 @@ def render_field_condition_result(language, reports):
             "humidity": "Humedad nocturna media: {night_humidity}%.",
             "solar": " Radiación solar media: {value} MJ/m²/día.",
             "effect": "Efecto probable sobre la uva: {interpretation}",
+            "berry": "Para interpretar la maduración real hacen falta medidas de la baya: Brix, acidez titulable y pH, y el peso de la baya o la carga del cep.",
             "shared": "Estos campos comparten la misma estación; el clima es común. Las diferencias entre campos pueden reflejar suelo, orientación, vigor y manejo.",
         },
         "en": {
@@ -2316,6 +2829,7 @@ def render_field_condition_result(language, reports):
             "humidity": "Mean night humidity: {night_humidity}%.",
             "solar": " Mean solar exposure: {value} MJ/m²/day.",
             "effect": "Likely effect on grapes: {interpretation}",
+            "berry": "Interpreting actual ripening still requires berry measurements: Brix, titratable acidity and pH, and berry weight or crop load.",
             "shared": "These fields share one station, so their climate is common. Differences among fields may reflect soil, aspect, vigour, and management.",
         },
     }
@@ -2403,6 +2917,7 @@ def render_field_condition_result(language, reports):
             lines.append(monthly)
         if len(grouped) > 1:
             lines.append(text["shared"])
+    lines.append(text["berry"])
     return {
         "title": text["title"],
         "message": "\n\n".join(lines),
@@ -2427,16 +2942,49 @@ def growing_season(params, profiles, lead_days=0):
     )
 
 
-def close_out_of_season_proposals(connection):
+def season_window_for(status, field_id):
+    """The field's own (start, end) dates when the board knows its season."""
+    if not isinstance(status, dict):
+        return None
+    fields = status.get("fields") if isinstance(status.get("fields"), dict) else {}
+    window = fields.get(field_id) if field_id else None
+    if not isinstance(window, dict):
+        return None
+    start = parse_date(window.get("start"))
+    end = parse_date(window.get("end"))
+    if not start or not end:
+        return None
+    return start, end
+
+
+def field_in_season(status, field_id, today):
+    """Per-field season gate; fall back to the board only when unknown."""
+    window = season_window_for(status, field_id)
+    if window:
+        start, end = window
+        return start <= today <= end
+    return bool(isinstance(status, dict) and status.get("active"))
+
+
+def close_out_of_season_proposals(connection, field_ids=None):
     """Withdraw seasonal messages that were queued but not sent before the season ended."""
     kinds = ",".join("?" for _ in SEASONAL_PROPOSAL_KINDS)
+    values = [iso_now(), *SEASONAL_PROPOSAL_KINDS, INVESTIGATION_KIND_PREFIX + "%"]
+    field_clause = ""
+    if field_ids is not None:
+        identifiers = sorted({str(item) for item in field_ids if item})
+        if not identifiers:
+            return 0
+        marks = ",".join("?" for _ in identifiers)
+        field_clause = f" AND field_id IN ({marks})"
+        values.extend(identifiers)
     cursor = connection.execute(
         f"""
         UPDATE proposals SET status='completed', delivery_status='out_of_season', updated_at=?
         WHERE status='pending' AND notified_at IS NULL AND outbox_path IS NULL
-          AND target='farmer' AND (kind IN ({kinds}) OR kind LIKE ?)
+          AND target='farmer' AND (kind IN ({kinds}) OR kind LIKE ?){field_clause}
         """,
-        [iso_now(), *SEASONAL_PROPOSAL_KINDS, INVESTIGATION_KIND_PREFIX + "%"],
+        values,
     )
     connection.commit()
     return int(cursor.rowcount or 0)
@@ -2580,34 +3128,61 @@ def first_symptom_question_candidate(connection, profiles, params):
     week = first_symptom_week(today)
     if not week:
         return None
-    opening = parse_date(status.get("start"))
+    window_map = {}
+    for profile in profiles:
+        window = season_window_for(status, profile["field_id"])
+        if window:
+            window_map[profile["field_id"]] = window
+    if not window_map:
+        board_window_start = parse_date(status.get("start"))
+        board_window_end = parse_date(status.get("end"))
+        if not board_window_start or not board_window_end:
+            return None
+        for profile in profiles:
+            window_map[profile["field_id"]] = (board_window_start, board_window_end)
+    season_profiles = []
+    for profile in profiles:
+        window = window_map.get(profile["field_id"])
+        if not window:
+            continue
+        start, end = window
+        if not (start <= today <= end):
+            continue
+        season_profiles.append(profile)
+    if not season_profiles:
+        return None
     asking_day = today - dt.timedelta(days=(today.weekday() - FIRST_SYMPTOM_WEEKDAY) % 7)
     # Catching up is for a board that was off on its asking day, not for a
     # season that opens in the middle of a week: the first question waits
-    # for the first asking day in season.
-    if opening and asking_day < opening:
+    # for the first asking day in that field's season.
+    eligible = [
+        profile for profile in season_profiles
+        if asking_day >= window_map[profile["field_id"]][0]
+    ]
+    if not eligible:
         return None
     asked_before = connection.execute(
         "SELECT * FROM proposals WHERE kind=? ORDER BY id DESC LIMIT 8", (FIRST_SYMPTOM_KIND,),
     ).fetchall()
     if any((first_symptom_question_of(proposal_dict(row)) or {}).get("week") == week for row in asked_before):
         return None
-    since = (
-        (parse_date(status.get("start")) or dt.date(today.year, 1, 1))
-        - dt.timedelta(days=FIRST_SYMPTOM_LOOKBACK_DAYS)
-    ).isoformat()
-    found = first_symptom_days(connection, profiles, since)
-    asked = [profile for profile in profiles if profile["field_id"] not in found]
+    found = {}
+    for profile in eligible:
+        start, _ = window_map[profile["field_id"]]
+        since = (start - dt.timedelta(days=FIRST_SYMPTOM_LOOKBACK_DAYS)).isoformat()
+        found.update(first_symptom_days(connection, [profile], since))
+    asked = [profile for profile in eligible if profile["field_id"] not in found]
     if not asked:
         return None
     known = [
         (short_field_label(profile), found[profile["field_id"]])
-        for profile in profiles if profile["field_id"] in found
+        for profile in eligible if profile["field_id"] in found
     ]
-    rendered = render_first_symptom_question(profiles[0]["language"], asked, known, today, opening)
+    opening = min(window_map[profile["field_id"]][0] for profile in eligible)
+    rendered = render_first_symptom_question(eligible[0]["language"], asked, known, today, opening)
     return {
-        # One message for the board: it is kept under the board's first field.
-        "field_id": profiles[0]["field_id"],
+        # One message for the board: it is kept under an eligible field.
+        "field_id": eligible[0]["field_id"],
         "kind": FIRST_SYMPTOM_KIND,
         "target": "farmer",
         "priority": FIRST_SYMPTOM_PRIORITY,
@@ -2669,6 +3244,8 @@ def close_first_symptom_questions(connection, current_week=None):
                 for operation in field_operations(connection, field_id):
                     if str(operation.get("disease_id") or "") != question.get("disease"):
                         continue
+                    if str(operation.get("operation_type") or "").lower() not in FIRST_SYMPTOM_ANSWER_TYPES:
+                        continue
                     written = operation.get("recorded_datetime")
                     if written and created and written > created:
                         answered = True
@@ -2693,7 +3270,15 @@ def field_condition_result_candidate(connection, profiles, params):
     """Publish an agronomic condition synthesis at most once per six days."""
     if not profiles:
         return None
-    if not growing_season(params, profiles)["active"]:
+    status = growing_season(params, profiles)
+    if not status["active"]:
+        return None
+    today = board_day(params)
+    season_profiles = [
+        profile for profile in profiles
+        if field_in_season(status, profile["field_id"], today)
+    ]
+    if not season_profiles:
         return None
     now = utcnow()
     row = connection.execute(
@@ -2708,12 +3293,12 @@ def field_condition_result_candidate(connection, profiles, params):
     if last and (now - last).total_seconds() < interval * 3600:
         return None
     repo_path = params.get("repo_path") or DEFAULT_REPO
-    reports = latest_season_condition_reports(repo_path, profiles)
-    rendered = render_field_condition_result(profiles[0]["language"], reports)
+    reports = latest_season_condition_reports(repo_path, season_profiles)
+    rendered = render_field_condition_result(season_profiles[0]["language"], reports)
     if not rendered:
         return None
     return {
-        "field_id": profiles[0]["field_id"],
+        "field_id": season_profiles[0]["field_id"],
         "kind": "field_condition_result",
         "target": "farmer",
         "priority": FIELD_CONDITION_PRIORITY,
@@ -2741,7 +3326,10 @@ def research_study_results(params, subject):
         return []
     try:
         import engine as research_engine
-        with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as research:
+        with sqlite3.connect(
+            database.resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0,
+        ) as research:
+            research.execute("PRAGMA busy_timeout=30000")
             research.row_factory = sqlite3.Row
             return research_engine.study_results(research, subject)
     except (ImportError, sqlite3.Error, ValueError):
@@ -2794,18 +3382,21 @@ def write_research_study_artifact(repo_path, rendered):
         (results / "research_study_latest.md").write_text(
             f"# {rendered['title']}\n\n{rendered['message']}\n", encoding="utf-8",
         )
-        (results / "research_study_latest.json").write_text(json.dumps({
-            "generated_at": iso_now(), "title": rendered["title"],
-            "message": rendered["message"], "sources": rendered["sources"],
-        }, ensure_ascii=False, indent=2), encoding="utf-8")
-    except OSError:
+        (results / "research_study_latest.json").write_text(json.dumps(
+            sanitize_json({
+                "generated_at": iso_now(), "title": rendered["title"],
+                "message": rendered["message"], "sources": rendered["sources"],
+            }),
+            ensure_ascii=False, indent=2, allow_nan=False,
+        ), encoding="utf-8")
+    except (OSError, TypeError, ValueError):
         pass
 
 
 def published_notebook_data_end(row):
     """The last data day of an already published notebook, when it recorded one."""
     try:
-        evidence = json.loads(row["evidence_json"] or "[]")
+        evidence = strict_json_loads(row["evidence_json"] or "[]")
     except (TypeError, ValueError):
         return None
     for item in evidence if isinstance(evidence, list) else []:
@@ -2932,7 +3523,10 @@ def history_entities(repo_path):
     if not database.exists():
         return []
     try:
-        with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as history:
+        with sqlite3.connect(
+            database.resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0,
+        ) as history:
+            history.execute("PRAGMA busy_timeout=30000")
             history.row_factory = sqlite3.Row
             return [dict(row) for row in history.execute(
                 "SELECT entity_id, kind, label, station, station_name, distance_km "
@@ -2967,7 +3561,7 @@ def research_candidates(connection, profile, params, include_board_wide=False, p
                 blocked_kinds.add(row["kind"])
             checked_kinds.add(row["kind"])
         try:
-            evidence = json.loads(row["evidence_json"])
+            evidence = strict_json_loads(row["evidence_json"])
         except (TypeError, ValueError):
             continue
         if isinstance(evidence, list):
@@ -3044,11 +3638,17 @@ def generate_proposals(connection, profiles, investigation_records=None, params=
     created = []
     investigation_records = investigation_records or {}
     params = params or {}
-    in_season = growing_season(params, profiles)["active"]
+    season_status = growing_season(params, profiles)
+    today = board_day(params)
+
+    def field_in_season_for(field_id):
+        return field_in_season(season_status, field_id, today)
+
     for profile in profiles:
         field_id = profile["field_id"]
         name = profile["name"]
         language = profile["language"]
+        profile_in_season = field_in_season_for(field_id)
         observations = latest_observations(connection, field_id)
         disease_observations = [item for item in observations if item["kind"].startswith("disease_state:")]
         nano_assessment = nano_experiment_assessment(observations)
@@ -3067,9 +3667,10 @@ def generate_proposals(connection, profiles, investigation_records=None, params=
                 "confidence": 1.0, "requires_confirmation": False, "cooldown_days": 1,
             })
         if not incomplete_diseases:
-            summary = signal_summary(current, language)
+            alert_thresholds = field_alert_thresholds(connection, field_id)
+            summary = signal_summary(current, language, alert_thresholds)
             treatment = latest_operation(connection, field_id, {"treatment", "treated", "application", "spray"})
-            if summary["alert"]:
+            if summary["alert"] and profile_in_season:
                 signal = ", ".join(summary["signals"])
                 question = phrase(language, "question")
                 candidates.append({
@@ -3081,13 +3682,14 @@ def generate_proposals(connection, profiles, investigation_records=None, params=
                         summary["evidence"]
                         + [{"alert_diseases": summary["alert_diseases"]}]
                         + ([{"operation": treatment["event_id"], "occurred_at": treatment["occurred_at"]}] if treatment else [])
+                        + [{"alert_thresholds": alert_thresholds}]
                     ),
                     "confidence": 0.9, "requires_confirmation": True, "cooldown_days": 2,
                 })
-            if summary["untrained"]:
+            if summary["untrained"] and profile_in_season:
                 candidates.append({
                     "field_id": field_id, "kind": "scouting_evidence", "target": "farmer",
-                    "priority": 45, "title": phrase(language, "model_title", name=name),
+                    "priority": SCOUTING_EVIDENCE_PRIORITY, "title": phrase(language, "model_title", name=name),
                     "message": phrase(language, "model", name=name),
                     "rationale": "The field-specific learned layer is untrained and needs confirmed local outcomes.",
                     "evidence": summary["evidence"], "confidence": 1.0,
@@ -3157,7 +3759,7 @@ def generate_proposals(connection, profiles, investigation_records=None, params=
             missing_text = ", ".join(localized_missing_items(missing, language))
             candidates.append({
                 "field_id": field_id, "kind": "profile_clarification", "target": "farmer",
-                "priority": 55, "title": phrase(language, "profile_title", name=name),
+                "priority": PROFILE_CLARIFICATION_PRIORITY, "title": phrase(language, "profile_title", name=name),
                 "message": phrase(language, "profile", name=name, missing=missing_text),
                 "rationale": "Variety, vine age/planting year and rootstock are stable covariates required for cross-board model comparison.",
                 "evidence": [{"source_ref": "agent_config.yaml", "profile_fingerprint": digest(profile["profile"])}],
@@ -3165,7 +3767,7 @@ def generate_proposals(connection, profiles, investigation_records=None, params=
             })
         records = investigation_records.get(field_id) or []
         apply_investigation_actions(connection, field_id, records)
-        if in_season:
+        if profile_in_season:
             candidates.extend(investigation_candidates(connection, profile, records))
         # Field findings stay with their field. Domain-neutral board findings
         # have no field route, so attach those once to the first profile.
@@ -3212,7 +3814,8 @@ def generate_proposals(connection, profiles, investigation_records=None, params=
     return created
 
 
-def next_proposal(connection, field_id=None, include_system=False, only_unnotified=False):
+def next_proposal(connection, field_id=None, include_system=False, only_unnotified=False,
+                  only_notified=False):
     clauses = ["status IN ('pending','notified')"]
     values = []
     if field_id:
@@ -3225,9 +3828,20 @@ def next_proposal(connection, field_id=None, include_system=False, only_unnotifi
         clauses.append("notified_at IS NULL")
         clauses.append("outbox_path IS NULL")
         clauses.append("delivery_status=''")
+    if only_notified:
+        clauses.append("notified_at IS NOT NULL")
+        # A covered briefing or a legacy row without a receipt was never
+        # confirmed delivered to the farmer; a bare reply cannot be answering
+        # one of those.
+        clauses.append(
+            "(delivery_status NOT IN ('covered','legacy_unverified') "
+            "OR delivered_at IS NOT NULL)"
+        )
+        order = " ORDER BY notified_at DESC, id DESC LIMIT 1"
+    else:
+        order = " ORDER BY priority DESC, created_at ASC LIMIT 1"
     row = connection.execute(
-        "SELECT * FROM proposals WHERE " + " AND ".join(clauses) +
-        " ORDER BY priority DESC, created_at ASC LIMIT 1",
+        "SELECT * FROM proposals WHERE " + " AND ".join(clauses) + order,
         values,
     ).fetchone()
     return proposal_dict(row) if row else None
@@ -3244,8 +3858,15 @@ def pending_research(connection, field_id=None):
     if not row:
         return None
     item = dict(row)
-    item["evidence"] = json.loads(item.pop("evidence_json"))
+    evidence = safe_json_loads(item.pop("evidence_json"), [])
+    item["evidence"] = evidence if isinstance(evidence, list) else []
     return item
+
+
+PUBLIC_URL_INTERNAL_SUFFIXES = (
+    ".local", ".localhost", ".localdomain", ".internal", ".intranet",
+    ".lan", ".home", ".home.arpa", ".corp", ".private",
+)
 
 
 def public_url(value):
@@ -3253,19 +3874,48 @@ def public_url(value):
         parsed = urllib.parse.urlparse(str(value))
     except ValueError:
         return None
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+    # Public research sources are fetched by downstream consumers; require
+    # HTTPS so a source cannot be downgraded to plaintext.
+    if parsed.scheme != "https" or not parsed.hostname:
         return None
     if parsed.username or parsed.password:
         return None
-    host = parsed.hostname.lower()
-    if host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
+    host = parsed.hostname.rstrip(".").lower()
+    if not host:
         return None
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(PUBLIC_URL_INTERNAL_SUFFIXES):
+        return None
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,3}", host) or host.startswith("0x"):
+        parts = host.split(".")
+        if (
+            len(parts) != 4
+            or any(not part.isdigit() or str(int(part)) != part or int(part) > 255 for part in parts)
+        ):
+            return None
     try:
         address = ipaddress.ip_address(host)
         if not address.is_global:
             return None
     except ValueError:
-        pass
+        # A single-label name can only be an internal host.
+        if "." not in host:
+            return None
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except (OSError, ValueError, UnicodeError):
+            # Fail closed: an unresolvable hostname is not a verified public
+            # source (this also refuses an embedded-IP name such as nip.io
+            # while DNS is unavailable).
+            return None
+        if not infos:
+            return None
+        try:
+            for info in infos:
+                address = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
+                if not address.is_global:
+                    return None
+        except (IndexError, TypeError, ValueError):
+            return None
     return parsed.geturl()
 
 
@@ -3328,13 +3978,15 @@ def search_tavily(query, limit, key=None):
         headers={"Content-Type": "application/json", "User-Agent": "PicoClaw-ProactiveField/1.0"},
     )
     with urllib.request.urlopen(request, timeout=12) as response:
-        data = json.loads(response.read(512 * 1024).decode("utf-8", "replace"))
+        data = strict_json_loads(response.read(512 * 1024).decode("utf-8", "replace"))
+    if not isinstance(data, dict):
+        return []
     return [{
         "title": str(item.get("title") or item.get("url") or "Source")[:300],
         "url": item.get("url"),
         "snippet": str(item.get("content") or "")[:1200],
         "provider": "tavily",
-    } for item in data.get("results") or []]
+    } for item in data.get("results") or [] if isinstance(item, dict)]
 
 
 def search_brave(query, limit, key=None):
@@ -3355,13 +4007,16 @@ def search_brave(query, limit, key=None):
         },
     )
     with urllib.request.urlopen(request, timeout=12) as response:
-        data = json.loads(response.read(512 * 1024).decode("utf-8", "replace"))
+        data = strict_json_loads(response.read(512 * 1024).decode("utf-8", "replace"))
+    if not isinstance(data, dict):
+        return []
+    web = data.get("web") if isinstance(data.get("web"), dict) else {}
     return [{
         "title": str(item.get("title") or item.get("url") or "Source")[:300],
         "url": item.get("url"),
         "snippet": str(item.get("description") or "")[:1200],
         "provider": "brave",
-    } for item in ((data.get("web") or {}).get("results") or [])]
+    } for item in web.get("results") or [] if isinstance(item, dict)]
 
 
 def parse_duckduckgo_results(body, limit, provider):
@@ -3505,8 +4160,10 @@ def store_research_synthesis(connection, request_row, sources):
     direct_observations = []
     for row in wetness_facts:
         try:
-            value = json.loads(row["value_json"])
+            value = strict_json_loads(row["value_json"])
         except (TypeError, ValueError):
+            continue
+        if not isinstance(value, dict):
             continue
         direct_observations.append({
             "wet": bool(value.get("wet")),
@@ -3520,8 +4177,10 @@ def store_research_synthesis(connection, request_row, sources):
     request_evidence = request_row.get("evidence")
     if not isinstance(request_evidence, list):
         try:
-            request_evidence = json.loads(request_row.get("evidence_json") or "[]")
+            request_evidence = strict_json_loads(request_row.get("evidence_json") or "[]")
         except (TypeError, ValueError):
+            request_evidence = []
+        if not isinstance(request_evidence, list):
             request_evidence = []
     reason = str(request_row.get("reason") or "")
     is_variety_profile = reason.startswith("Variety evidence profile:")
@@ -3726,8 +4385,10 @@ def reconcile_proposals_from_operations(connection, profiles):
                 if proposal["kind"] == "field_check":
                     if operation_type not in OUTCOME_OPERATION_TYPES | TREATMENT_OPERATION_TYPES:
                         continue
+                    if operation_type in {"follow_up_observation", "operation_outcome"}:
+                        continue
                     disease = str(operation.get("disease_id") or "")
-                    if diseases and disease and disease not in diseases:
+                    if diseases and (not disease or disease not in diseases):
                         continue
                 else:
                     if operation_type not in OUTCOME_OPERATION_TYPES:
@@ -3764,11 +4425,191 @@ def reconcile_proposals_from_operations(connection, profiles):
     return completed
 
 
-def proposal_media(proposal):
+def _has_symlink_component_below_alias(path):
+    current = Path("/")
+    parts = Path(os.path.abspath(str(path))).parts[1:]
+    for index, part in enumerate(parts, start=1):
+        current = current / part
+        if os.path.islink(current):
+            if index == 1 and current in {Path("/tmp"), Path("/var")}:
+                continue
+            return True
+    return False
+
+
+def _media_results_root(repo_path):
+    raw_repo = Path(os.path.abspath(str(repo_path or DEFAULT_REPO)))
+    if _has_symlink_component_below_alias(raw_repo):
+        return None
+    repo = Path(os.path.realpath(str(raw_repo)))
+    results = repo / "results"
+    if _has_symlink_component_below_alias(results) or os.path.islink(results):
+        return None
+    return results
+
+
+def _infer_results_roots(proposal):
+    roots = []
+    for item in proposal.get("evidence") or []:
+        if not isinstance(item, dict):
+            continue
+        for key in ("source_ref", "plot_path"):
+            raw = str(item.get(key) or "").strip()
+            if not raw or "\x00" in raw:
+                continue
+            path = Path(raw)
+            if not path.is_absolute():
+                continue
+            for ancestor in path.parents:
+                if ancestor.name != "results":
+                    continue
+                if _has_symlink_component_below_alias(ancestor):
+                    break
+                repo = ancestor.parent
+                if any(
+                    (repo / marker).exists()
+                    for marker in ("agent_config.yaml", "goidanich.db", "season_gate.py")
+                ):
+                    roots.append(Path(os.path.realpath(str(ancestor))))
+                break
+    return roots
+
+
+def _no_symlink_components(raw_path, real_root):
+    raw = Path(os.path.abspath(str(raw_path)))
+    root = Path(os.path.realpath(str(real_root)))
+    parts = raw.parts
+    prefix_len = None
+    for index in range(1, len(parts) + 1):
+        try:
+            if Path(os.path.realpath(str(Path(*parts[:index])))) == root:
+                prefix_len = index
+                break
+        except OSError:
+            return False
+    if prefix_len is None:
+        return False
+    current = Path(*parts[:prefix_len])
+    for part in parts[prefix_len:]:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode):
+            return False
+    return True
+
+
+def _validate_media_path(path, results_roots):
+    """Return (raw_absolute, real_path) for a regular file inside results."""
+    text = str(path or "").strip()
+    if not text or "\x00" in text:
+        return None
+    raw = Path(text)
+    if not raw.is_absolute() or ".." in raw.parts:
+        return None
+    try:
+        info = os.lstat(raw)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    try:
+        real = Path(os.path.realpath(str(raw)))
+    except OSError:
+        return None
+    matched = None
+    for root in results_roots:
+        try:
+            real_root = Path(os.path.realpath(str(root)))
+            real.relative_to(real_root)
+        except (OSError, ValueError):
+            continue
+        matched = real_root
+        break
+    if matched is None:
+        return None
+    if not _no_symlink_components(raw, matched):
+        return None
+    try:
+        final = os.lstat(real)
+    except OSError:
+        return None
+    if not stat.S_ISREG(final.st_mode):
+        return None
+    return Path(os.path.abspath(str(raw))), real
+
+
+def _media_roots_for(proposal, repo_path=None):
+    roots = []
+    if repo_path:
+        results_root = _media_results_root(repo_path)
+        if results_root is not None:
+            roots.append(results_root)
+    roots.extend(_infer_results_roots(proposal))
+    unique = []
+    for root in roots:
+        if root not in unique:
+            unique.append(root)
+    return unique
+
+
+def _copy_regular_file(source, destination):
+    """Copy a validated regular file without following a source symlink."""
+    source_fd = None
+    dest_fd = None
+    try:
+        source_fd = os.open(
+            str(source), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+        )
+        source_info = os.fstat(source_fd)
+        if not stat.S_ISREG(source_info.st_mode):
+            return False
+        try:
+            os.lstat(destination)
+        except FileNotFoundError:
+            pass
+        else:
+            # A stale target is replaced only when it is a regular file.
+            target_info = os.lstat(destination)
+            if stat.S_ISLNK(target_info.st_mode) or not stat.S_ISREG(target_info.st_mode):
+                return False
+            os.unlink(destination)
+        dest_fd = os.open(
+            str(destination),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        while True:
+            chunk = os.read(source_fd, 1024 * 1024)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            while view:
+                written = os.write(dest_fd, view)
+                if written <= 0:
+                    return False
+                view = view[written:]
+        os.fsync(dest_fd)
+        return True
+    except OSError:
+        return False
+    finally:
+        if source_fd is not None:
+            os.close(source_fd)
+        if dest_fd is not None:
+            os.close(dest_fd)
+
+
+def proposal_media(proposal, repo_path=None):
     alert_diseases = set(proposal_alert_diseases(proposal))
     media = []
     seen = set()
     if not alert_diseases:
+        return media
+    results_roots = _media_roots_for(proposal, repo_path)
+    if not results_roots:
         return media
     for item in proposal.get("evidence") or []:
         if not isinstance(item, dict):
@@ -3780,19 +4621,31 @@ def proposal_media(proposal):
             continue
         path = str(item.get("plot_path") or "").strip()
         if not path:
-            state_path = Path(str(item.get("source_ref") or ""))
-            try:
-                state = json.loads(state_path.read_text(encoding="utf-8"))
+            source_raw = str(item.get("source_ref") or "").strip()
+            validated_state = _validate_media_path(source_raw, results_roots)
+            state = None
+            if validated_state:
+                try:
+                    state = strict_json_loads(
+                        validated_state[1].read_text(encoding="utf-8"),
+                    )
+                except (OSError, TypeError, ValueError):
+                    state = None
+            if isinstance(state, dict):
                 path = str(state.get("plot_path") or state.get("plot") or "").strip()
-            except (OSError, ValueError):
-                path = ""
-        if not path or path in seen or not Path(path).is_file():
+        if not path:
             continue
-        seen.add(path)
+        validated = _validate_media_path(path, results_roots)
+        if not validated:
+            continue
+        raw_path = str(validated[0])
+        if raw_path in seen:
+            continue
+        seen.add(raw_path)
         media.append({
             "type": "photo",
-            "path": path,
-            "source_path": path,
+            "path": raw_path,
+            "source_path": raw_path,
             "caption": proposal.get("title") or "",
             "mime_type": "image/png",
             "exists": True,
@@ -3830,8 +4683,10 @@ def recent_daily_notification_cover(proposal, outbox_dir):
         return None
     for path in candidates:
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            payload = strict_json_loads(path.read_text(encoding="utf-8"))
+        except (OSError, TypeError, ValueError):
+            continue
+        if not isinstance(payload, dict):
             continue
         if payload.get("status") != "sent":
             continue
@@ -3840,10 +4695,20 @@ def recent_daily_notification_cover(proposal, outbox_dir):
         created = parse_datetime(payload.get("created_at"))
         if created and created < cutoff:
             continue
-        covered_diseases = set(notification_meta(payload, "alert_diseases", []) or [])
+        raw_diseases = notification_meta(payload, "alert_diseases", [])
+        if raw_diseases is None:
+            raw_diseases = []
+        if not isinstance(raw_diseases, (list, tuple)):
+            continue
+        covered_diseases = {str(item) for item in raw_diseases if item is not None}
         if not diseases.intersection(covered_diseases):
             continue
-        covered_fields = set(notification_meta(payload, "alert_fields", []) or [])
+        raw_fields = notification_meta(payload, "alert_fields", [])
+        if raw_fields is None:
+            raw_fields = []
+        if not isinstance(raw_fields, (list, tuple)):
+            continue
+        covered_fields = {str(item) for item in raw_fields if item is not None}
         if covered_fields and proposal.get("field_id") not in covered_fields:
             continue
         return str(path)
@@ -3873,39 +4738,103 @@ def delivery_sender():
     raise RuntimeError("receipt-aware Telegram sender is not installed; update the scheduler scripts with this skill")
 
 
+def _research_state_directory(params):
+    params = params or {}
+    return (
+        params.get("research_state_dir")
+        or os.environ.get("NORA_STATE_DIR")
+        or params.get("state_dir")
+        or "/root/.picoclaw/workspace/research"
+    )
+
+
+def _research_proposal_valid(proposal, params=None):
+    """The research finding behind a proposal is still open and unchanged."""
+    finding_id = proposal_research_finding_id(proposal)
+    if not finding_id:
+        return False
+    database = Path(_research_state_directory(params)) / "research.db"
+    if not database.is_file():
+        return False
+    try:
+        import engine
+    except ImportError:
+        return False
+    try:
+        uri = database.resolve().as_uri() + "?mode=ro"
+        with sqlite3.connect(uri, uri=True, timeout=30.0) as research:
+            research.row_factory = sqlite3.Row
+            research.execute("PRAGMA busy_timeout=30000")
+            row = research.execute(
+                "SELECT * FROM findings WHERE id=?", (finding_id,),
+            ).fetchone()
+            if not row:
+                return False
+            finding = engine.finding_dict(row)
+            if finding.get("status") not in {"open", "deferred"}:
+                return False
+            if finding.get("verdict") != "material_unresolved":
+                return False
+            if not current_answer(research, finding):
+                return False
+            if stale_study(finding):
+                return False
+            options = farmer_actionable_research_options(finding.get("options"))
+            if not options:
+                return False
+            return bool(
+                research_proposal_evidence(finding, options) == proposal["evidence"]
+            )
+    except (OSError, sqlite3.Error, ValueError, TypeError, ImportError):
+        return False
+
+
+@contextmanager
+def _sender_env(state_root):
+    """Expose the proposal state root to in-process sender calls temporarily."""
+    if not state_root:
+        yield
+        return
+    root = str(Path(state_root).resolve())
+    saved = {key: os.environ.get(key) for key in ("NORA_STATE_DIR", "NORA_TRUSTED_ROOTS")}
+    try:
+        os.environ["NORA_STATE_DIR"] = root
+        trusted = [
+            part for part in (saved["NORA_TRUSTED_ROOTS"] or "").split(os.pathsep) if part
+        ]
+        if root not in trusted:
+            trusted.insert(0, root)
+        os.environ["NORA_TRUSTED_ROOTS"] = os.pathsep.join(dict.fromkeys(trusted))
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def _state_root_for_connection(connection, params=None):
+    params = params or {}
+    if params.get("state_dir"):
+        return Path(str(params["state_dir"])).resolve()
+    try:
+        row = connection.execute("PRAGMA database_list").fetchone()
+        if row and row[2]:
+            return Path(str(row[2])).resolve().parent
+    except sqlite3.Error:
+        pass
+    if os.environ.get("NORA_STATE_DIR"):
+        return Path(os.environ["NORA_STATE_DIR"]).resolve()
+    return None
+
+
 def proposal_retry_appropriate(connection, proposal, params):
     """Revalidate stored evidence only; never refresh a disease model for delivery."""
+    params = params or {}
     kind = proposal["kind"]
     if kind.startswith(RESEARCH_KIND_PREFIX):
-        database = Path(
-            params.get("research_state_dir") or os.environ.get("NORA_STATE_DIR")
-            or "/root/.picoclaw/workspace/research"
-        ) / "research.db"
-        try:
-            import engine
-            with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as research:
-                research.row_factory = sqlite3.Row
-                row = research.execute(
-                    "SELECT * FROM findings WHERE id=?", (proposal_research_finding_id(proposal),),
-                ).fetchone()
-                if not row:
-                    return False
-                finding = engine.finding_dict(row)
-                if finding.get("question_id"):
-                    newer = research.execute(
-                        "SELECT id FROM findings WHERE question_id=? AND updated_at>? LIMIT 1",
-                        (finding["question_id"], finding["updated_at"]),
-                    ).fetchone()
-                    if newer:
-                        return False
-            options = farmer_actionable_research_options(finding.get("options"))
-            return bool(
-                finding["status"] in {"open", "deferred"}
-                and finding["verdict"] == "material_unresolved" and options
-                and research_proposal_evidence(finding, options) == proposal["evidence"]
-            )
-        except (OSError, sqlite3.Error, ValueError, ImportError):
-            return False
+        return _research_proposal_valid(proposal, params)
     if kind == "operation_follow_up":
         source = proposal_source_operation(proposal)
         operations = field_operations(connection, proposal["field_id"])
@@ -3921,7 +4850,7 @@ def proposal_retry_appropriate(connection, proposal, params):
         # Still this week's question, on a day it may still be asked.
         week = first_symptom_week(board_day(params))
         status = growing_season(
-            params, field_profiles((params or {}).get("repo_path") or DEFAULT_REPO),
+            params, field_profiles(params.get("repo_path") or DEFAULT_REPO),
         )
         return bool(
             week and (first_symptom_question_of(proposal) or {}).get("week") == week
@@ -3932,10 +4861,58 @@ def proposal_retry_appropriate(connection, proposal, params):
     return False
 
 
+def proposal_delivery_valid(connection, proposal, params=None, repo_path=None):
+    """Whether mutable evidence still supports a first delivery."""
+    params = params or {}
+    kind = proposal["kind"]
+    if kind.startswith(RESEARCH_KIND_PREFIX):
+        return _research_proposal_valid(proposal, params)
+    if kind.startswith(INVESTIGATION_KIND_PREFIX) and not kind.endswith(":closure"):
+        record = proposal_investigation(connection, proposal)
+        if not record or record.get("verdict") != investigations.VERDICT_MATERIAL:
+            return False
+        latest = investigations.list_investigations(
+            connection, proposal["field_id"], record["topic"], 1,
+        )
+        return bool(latest and latest[0]["id"] == record["id"])
+    if kind == "operation_follow_up":
+        source = proposal_source_operation(proposal)
+        operations = field_operations(connection, proposal["field_id"])
+        operation = next(
+            (item for item in operations if source and item["event_id"] == source["event_id"]),
+            None,
+        )
+        return bool(operation and not operation_outcome_after(operations, operation))
+    if kind == "field_check":
+        observations = [
+            item for item in latest_observations(connection, proposal["field_id"])
+            if item["kind"].startswith("disease_state:") and item["freshness"] == "current"
+        ]
+        if not observations:
+            return False
+        summary = signal_summary(
+            observations, "en", field_alert_thresholds(connection, proposal["field_id"]),
+        )
+        diseases = set(proposal_alert_diseases(proposal))
+        if not summary["alert"]:
+            return False
+        return not diseases or bool(diseases.intersection(summary["alert_diseases"]))
+    if kind == FIRST_SYMPTOM_KIND:
+        context = dict(params, repo_path=repo_path or params.get("repo_path") or DEFAULT_REPO)
+        week = first_symptom_week(board_day(context))
+        status = growing_season(context, field_profiles(context["repo_path"]))
+        return bool(
+            week and (first_symptom_question_of(proposal) or {}).get("week") == week
+            and status.get("active") and status.get("known")
+        )
+    return True
+
+
 def reconcile_deliveries(connection, params):
     sender = delivery_sender()
     now = utcnow()
     restored, delivered, expired, reactivated, abandoned = [], [], [], [], []
+    state_root = _state_root_for_connection(connection, params)
     rows = connection.execute(
         "SELECT * FROM proposals WHERE outbox_path IS NOT NULL AND "
         "(status='pending' OR delivery_status IN ('queued','pending','deferred'))",
@@ -3949,7 +4926,7 @@ def reconcile_deliveries(connection, params):
             )
             connection.commit()
             continue
-        with sender.delivery_lock(path):
+        with _sender_env(state_root), sender.delivery_lock(path):
             payload = sender.load_payload(path)
             if payload.get("status") == "sent":
                 sender.reconcile_proposal_receipt(payload)
@@ -4048,18 +5025,23 @@ def mark_proposal_notified(connection, proposal_id, completed=False):
 def notify_proposal(
     connection, proposal, state_dir,
     threshold=DEFAULT_NOTIFICATION_THRESHOLD,
+    repo_path=None, params=None,
 ):
     sender = delivery_sender()
     Path(state_dir).mkdir(parents=True, exist_ok=True)
     with open(Path(state_dir) / "delivery.lock", "a") as lock:
         sender.fcntl.flock(lock, sender.fcntl.LOCK_EX)
         try:
-            return queue_proposal(connection, proposal, state_dir, threshold, sender)
+            return queue_proposal(
+                connection, proposal, state_dir, threshold, sender,
+                repo_path=repo_path, params=params,
+            )
         finally:
             sender.fcntl.flock(lock, sender.fcntl.LOCK_UN)
 
 
-def queue_proposal(connection, proposal, state_dir, threshold, sender):
+def queue_proposal(connection, proposal, state_dir, threshold, sender,
+                   repo_path=None, params=None):
     if not proposal:
         return {"status": "skipped", "reason": "no pending proposal"}
     proposal = proposal_by_id(connection, proposal["id"])
@@ -4073,6 +5055,19 @@ def queue_proposal(connection, proposal, state_dir, threshold, sender):
         return {"status": "skipped", "reason": "proposal already notified"}
     if proposal.get("outbox_path"):
         return {"status": "skipped", "reason": "proposal already queued", "delivery_status": proposal["delivery_status"]}
+    if not proposal_delivery_valid(
+        connection, proposal, params=params, repo_path=repo_path,
+    ):
+        connection.execute(
+            "UPDATE proposals SET status='completed', delivery_status='superseded', updated_at=? WHERE id=?",
+            (iso_now(), proposal["id"]),
+        )
+        connection.commit()
+        return {
+            "status": "skipped",
+            "reason": "proposal evidence is no longer current",
+            "proposal_id": proposal["id"],
+        }
     outbox_dir = os.environ.get("PICOCLAW_OUTBOX", "/tmp/picoclaw_outbox")
     covered_by = recent_daily_notification_cover(proposal, outbox_dir)
     if covered_by:
@@ -4096,9 +5091,40 @@ def queue_proposal(connection, proposal, state_dir, threshold, sender):
     message = proposal["message"]
     if proposal["requires_confirmation"]:
         message += f"\n\nRef: PF-{proposal['id']}"
-    media = proposal_media(proposal)
+    state_root = Path(state_dir).resolve()
+    media = proposal_media(proposal, repo_path=repo_path)
+    media_roots = _media_roots_for(proposal, repo_path)
+    staged_media = []
+    if media:
+        media_dir = state_root / "delivery" / f"proposal_{proposal['id']}_{proposal['delivery_generation']}_media"
+        try:
+            delivery_root = state_root / "delivery"
+            if delivery_root.is_symlink():
+                media_dir = None
+            else:
+                delivery_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                media_dir.mkdir(exist_ok=True, mode=0o700)
+                if media_dir.is_symlink() or not media_dir.is_dir():
+                    media_dir = None
+        except OSError:
+            media_dir = None
+        if media_dir is not None:
+            for index, item in enumerate(media):
+                validated = _validate_media_path(item.get("path"), media_roots)
+                if not validated:
+                    continue
+                raw_path, real_path = validated
+                destination = media_dir / f"{index}_{real_path.name}"
+                if not _copy_regular_file(real_path, destination):
+                    continue
+                staged_media.append({
+                    **item,
+                    "path": str(destination),
+                    "source_path": str(raw_path),
+                })
+    media = staged_media
     alert_diseases = proposal_alert_diseases(proposal)
-    durable_dir = Path(state_dir).resolve() / "delivery" / f"proposal_{proposal['id']}_{proposal['delivery_generation']}"
+    durable_dir = state_root / "delivery" / f"proposal_{proposal['id']}_{proposal['delivery_generation']}"
     payload = {
         "title": proposal["title"], "message": message,
         "caption": proposal["title"], "channel": "picoclaw_telegram",
@@ -4124,23 +5150,36 @@ def queue_proposal(connection, proposal, state_dir, threshold, sender):
             "alert_diseases": alert_diseases,
         },
     }
+    trusted_roots = [str(state_root)]
+    existing_trusted = os.environ.get("NORA_TRUSTED_ROOTS")
+    if existing_trusted:
+        trusted_roots.extend(
+            part for part in existing_trusted.split(os.pathsep) if part
+        )
+    notify_env = os.environ.copy()
+    notify_env["NORA_STATE_DIR"] = str(state_root)
+    notify_env["NORA_TRUSTED_ROOTS"] = os.pathsep.join(dict.fromkeys(trusted_roots))
     proc = subprocess.run(
-        [sys.executable, str(notify_script)], input=json.dumps(payload).encode("utf-8"),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+        [sys.executable, str(notify_script)],
+        input=json_text(payload).encode("utf-8"),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, env=notify_env,
     )
+    raw_stdout = proc.stdout.decode("utf-8", "replace")
     try:
-        result = json.loads(proc.stdout.decode("utf-8", "replace") or "{}")
+        parsed = strict_json_loads(raw_stdout or "{}")
     except ValueError:
-        result = {"raw_stdout": proc.stdout.decode("utf-8", "replace")}
+        parsed = None
+    result = parsed if isinstance(parsed, dict) else {"raw_stdout": raw_stdout}
     if proc.returncode == 0 and result.get("status") in {"success", "skipped_duplicate"}:
         durable_path = str(Path(result["outbox_json"]).resolve())
-        package = sender.load_payload(durable_path)
+        with _sender_env(state_root):
+            package = sender.load_payload(durable_path)
         dispatch_path = str(Path(outbox_dir).resolve() / f"proactive_{proposal['id']}_{proposal['delivery_generation']}.json")
         package["delivery"] = {
             "version": 1,
             "durable_path": durable_path,
             "dispatch_path": dispatch_path,
-            "proposal_db": str(Path(state_dir).resolve() / "proactive_field.db"),
+            "proposal_db": str(state_root / "proactive_field.db"),
             "proposal_id": proposal["id"],
             "expires_at": utcnow().timestamp() + 18 * 3600,
             "expiry_renewals": 0,
@@ -4149,14 +5188,16 @@ def queue_proposal(connection, proposal, state_dir, threshold, sender):
             if item.get("path") and Path(item["path"]).exists():
                 with open(item["path"], "rb") as handle:
                     os.fsync(handle.fileno())
-        sender.save_payload(durable_path, package)
+        with _sender_env(state_root):
+            sender.save_payload(durable_path, package)
         connection.execute("PRAGMA synchronous=FULL")
         connection.execute(
             "UPDATE proposals SET outbox_path=?, queued_at=?, delivery_status='queued' WHERE id=?",
             (durable_path, iso_now(), proposal["id"]),
         )
         connection.commit()
-        sender.save_payload(dispatch_path, package)
+        with _sender_env(state_root):
+            sender.save_payload(dispatch_path, package)
         return {
             "status": "success", "delivery_status": "queued", "proposal_id": proposal["id"],
             "outbox": {**result, "outbox_json": dispatch_path, "durable_json": durable_path},
@@ -4175,7 +5216,8 @@ def compact_status(connection, field_id=None):
     profiles = []
     for row in connection.execute(profiles_query, values):
         item = dict(row)
-        item["profile"] = json.loads(item.pop("profile_json"))
+        profile = safe_json_loads(item.pop("profile_json"), {})
+        item["profile"] = profile if isinstance(profile, dict) else {}
         profiles.append(item)
     proposal_query = "SELECT * FROM proposals WHERE status IN ('pending','notified','deferred')"
     proposal_values = []
@@ -4205,7 +5247,8 @@ def compact_status(connection, field_id=None):
         operations[current_field] = []
         for row in operation_rows:
             item = dict(row)
-            item["payload"] = json.loads(item.pop("payload_json"))
+            payload = safe_json_loads(item.pop("payload_json"), {})
+            item["payload"] = payload if isinstance(payload, dict) else {}
             operations[current_field].append(item)
         fact_rows = connection.execute(
             "SELECT * FROM facts WHERE field_id=? ORDER BY updated_at DESC LIMIT 50",
@@ -4214,7 +5257,7 @@ def compact_status(connection, field_id=None):
         facts[current_field] = []
         for row in fact_rows:
             item = dict(row)
-            item["value"] = json.loads(item.pop("value_json"))
+            item["value"] = safe_json_loads(item.pop("value_json"), None)
             facts[current_field].append(item)
         derived_insights[current_field] = [
             item for item in facts[current_field]
@@ -4274,17 +5317,26 @@ def mode_observe(connection, params, create=False):
     reconciled_proposals = reconcile_proposals_from_operations(connection, profiles)
     reconciled_proposals += close_first_symptom_questions(connection)
     board_season = growing_season(params, profiles)
+    today = board_day(params)
+    active_fields = {
+        profile["field_id"]
+        for profile in profiles
+        if field_in_season(board_season, profile["field_id"], today)
+    }
+    inactive_fields = sorted({
+        profile["field_id"] for profile in profiles
+    } - active_fields)
     # The investigations question the disease models against the canopy. With
     # no canopy they have nothing to compare, and their records would be noise.
     investigation_records = {
         profile["field_id"]: (
             run_field_investigations(connection, profile, repo_path)
-            if board_season["active"] else []
+            if profile["field_id"] in active_fields else []
         )
         for profile in profiles
     }
-    withdrawn = 0 if board_season["active"] else close_out_of_season_proposals(connection)
-    if not board_season["active"]:
+    withdrawn = close_out_of_season_proposals(connection, inactive_fields) if inactive_fields else 0
+    if not active_fields:
         # The season's last weekly question does not stay open over winter.
         close_first_symptom_questions(connection, current_week="")
     delivery = reconcile_deliveries(connection, params) if create else {}
@@ -4321,7 +5373,7 @@ def mode_observe(connection, params, create=False):
 
 
 def compact_investigations(investigation_records):
-    """Report what was investigated without repeating every stored metric."""
+    """Report what was investigated with the evidence needed to render it."""
     summary = []
     for field_id, records in sorted(investigation_records.items()):
         for record in records:
@@ -4332,6 +5384,11 @@ def compact_investigations(investigation_records):
                 "verdict": record.get("verdict"),
                 "sample_size": record.get("sample_size"),
                 "confidence": record.get("confidence"),
+                "window_start": record.get("window_start"),
+                "window_end": record.get("window_end"),
+                "headline": record.get("headline") or {},
+                "findings": record.get("findings") or {},
+                "options": record.get("options") or [],
                 "open_question": record.get("open_question"),
                 "created": record.get("created"),
             })
@@ -4406,7 +5463,8 @@ def mode_ingest_research(connection, params):
         row = connection.execute("SELECT * FROM research_requests WHERE id=?", (int(request_id),)).fetchone()
         request = dict(row) if row else None
         if request:
-            request["evidence"] = json.loads(request.pop("evidence_json"))
+            evidence = safe_json_loads(request.pop("evidence_json"), [])
+            request["evidence"] = evidence if isinstance(evidence, list) else []
     else:
         request = pending_research(connection, params.get("field"))
     if not request:
@@ -4430,14 +5488,76 @@ def mode_decision(connection, params):
     proposal = proposal_by_id(connection, int(proposal_id)) if proposal_id else next_proposal(connection, params.get("field"), only_unnotified=False)
     if not proposal:
         return {"status": "error", "error": "no matching pending proposal"}
+    if proposal.get("target") != "farmer":
+        return {
+            "status": "error",
+            "error": "proposal is internal and cannot receive a farmer decision",
+            "proposal_id": proposal["id"],
+        }
+    if proposal.get("status") not in {"pending", "notified", "deferred"}:
+        return {
+            "status": "error",
+            "error": "proposal is already decided or closed",
+            "proposal_id": proposal["id"],
+            "proposal_status": proposal.get("status"),
+        }
     note = str(params.get("note") or "").strip()
     option_id = str(params.get("option_id") or "").strip()
+    offered_options = proposal_offered_options(proposal, connection)
+    if option_id and option_id not in offered_options:
+        return {
+            "status": "error",
+            "error": (
+                f"option_id {option_id!r} is not offered by proposal {proposal['id']}"
+                + (
+                    " (offered options: " + ", ".join(sorted(offered_options)) + ")"
+                    if offered_options else " (offered options: none)"
+                )
+            ),
+            "proposal_id": proposal["id"],
+            "offered_options": offered_options,
+            "written": False,
+        }
+    if decision == "accepted" and offered_options and not option_id:
+        return {
+            "status": "confirmation_required",
+            "mode": "record_decision",
+            "proposal_id": proposal["id"],
+            "written": False,
+            "missing": ["option_id"],
+            "offered_options": offered_options,
+            "confirmation_question": (
+                "Confirmeu quina opció trieu: " + ", ".join(sorted(offered_options)) + "."
+                if str(params.get("language") or "").lower().startswith("ca") else
+                "Confirme qué opción elige: " + ", ".join(sorted(offered_options)) + "."
+                if str(params.get("language") or "").lower().startswith("es") else
+                "Confirm which option you choose: " + ", ".join(sorted(offered_options)) + "."
+            ),
+        }
+    mirror_params = params
+    if not (
+        params.get("research_state_dir")
+        or os.environ.get("NORA_STATE_DIR")
+        or params.get("state_dir")
+    ):
+        root = _state_root_for_connection(connection, params)
+        if root is not None:
+            mirror_params = {**params, "research_state_dir": str(root)}
+    research_preflight = _preflight_research_mirror(
+        proposal, decision, option_id, mirror_params,
+    )
+    if research_preflight:
+        return research_preflight
+    now = iso_now()
+    observed_at = dt.datetime.now().astimezone().isoformat()
     wetness_reply = None
     wetness_observation_route = (
         decision == "accepted"
         and proposal_analysis(proposal) == investigations.TOPIC_WETNESS
         and option_id == "same_day_canopy_check"
     )
+    field_evidence = None
+    model_refresh = None
     if wetness_observation_route:
         explicit_wetness = params.get("leaf_wet")
         wetness_reply = (
@@ -4460,7 +5580,61 @@ def mode_decision(connection, params):
                     "Confirm whether the leaves were wet or dry."
                 ),
             }
-    now = iso_now()
+        explicit_observed_at = params.get("observed_at")
+        if explicit_observed_at not in (None, ""):
+            parsed_observed_at = parse_observed_at(explicit_observed_at)
+            if not parsed_observed_at:
+                return {
+                    "status": "confirmation_required",
+                    "mode": "record_decision",
+                    "proposal_id": proposal["id"],
+                    "written": False,
+                    "missing": ["valid observed_at"],
+                    "confirmation_question": (
+                        "Indiqueu la data i hora de l'observació en format ISO (per exemple, 2026-06-01T06:00:00+02:00)."
+                        if str(params.get("language") or "").lower().startswith("ca") else
+                        "Indique la fecha y hora de la observación en formato ISO (por ejemplo, 2026-06-01T06:00:00+02:00)."
+                        if str(params.get("language") or "").lower().startswith("es") else
+                        "Provide the observation date and time in ISO format (for example, 2026-06-01T06:00:00+02:00)."
+                    ),
+                }
+            observed_at = parsed_observed_at.isoformat()
+        # Persist the field database row before touching the decision state so a
+        # failed write leaves the proposal pending and retryable.
+        field_evidence = record_leaf_wetness_observation(
+            connection, proposal, wetness_reply, note,
+            {**params, "observed_at": observed_at},
+            observed_at=observed_at, recorded_at=now,
+        )
+        if not field_evidence.get("written_to_model_database"):
+            return {
+                "status": "error",
+                "error": field_evidence.get("error") or "leaf-wetness evidence was not stored",
+                "proposal_id": proposal["id"],
+                "written": False,
+                "field_evidence": field_evidence,
+                "message": (
+                    "The observation could not be stored in the field database, so the proposal "
+                    "remains pending and no decision was recorded."
+                ),
+            }
+        repo_path = str(params.get("repo_path") or DEFAULT_REPO)
+        model_refresh = refresh_black_rot_from_observation(
+            repo_path, proposal.get("field_id"), field_evidence["observed_at"],
+        )
+        if not model_refresh.get("ok"):
+            return {
+                "status": "error",
+                "error": "leaf-wetness evidence was stored but the local black-rot rerun failed",
+                "proposal_id": proposal["id"],
+                "written": False,
+                "field_evidence": field_evidence,
+                "model_refresh": model_refresh,
+                "message": (
+                    "The leaf-wetness observation was saved in the field database, but the local "
+                    "black-rot investigation could not be rerun. The proposal remains pending for retry."
+                ),
+            }
     connection.execute(
         "INSERT INTO decisions(proposal_id, decision, note, source, created_at) VALUES(?,?,?,?,?)",
         (proposal["id"], decision, note, str(params.get("source") or "farmer"), now),
@@ -4478,6 +5652,37 @@ def mode_decision(connection, params):
         "delivery_status=CASE WHEN ?='deferred' THEN 'deferred' ELSE delivery_status END WHERE id=?",
         (new_status, cooldown, now, decision, proposal["id"]),
     )
+    if decision == "rejected" and proposal_evidence_has_hardware(proposal.get("evidence")):
+        upsert_fact(
+            connection, proposal.get("field_id") or "board", "hardware_option",
+            "hardware_option_refused",
+            {
+                "proposal_id": proposal["id"],
+                "kind": proposal.get("kind"),
+                "refused_at": now,
+            },
+            "farmer_confirmed", f"proposal:{proposal['id']}", confidence=1.0, status="confirmed",
+        )
+    threshold_change = None
+    if (
+        decision == "accepted"
+        and option_id == "raise_alert_threshold"
+        and proposal_analysis(proposal) == investigations.TOPIC_CALIBRATION
+    ):
+        field_id = proposal.get("field_id") or "board"
+        current = field_alert_thresholds(connection, field_id)
+        raised = {
+            key: max(float(current.get(key, DEFAULT_ALERT_THRESHOLDS[key])), target)
+            for key, target in RAISED_ALERT_THRESHOLDS.items()
+        }
+        raised["raised"] = True
+        raised["source_proposal_id"] = proposal["id"]
+        raised["updated_at"] = now
+        upsert_fact(
+            connection, field_id, "field", "alert_thresholds", raised,
+            "farmer_confirmed", f"proposal:{proposal['id']}", confidence=1.0, status="confirmed",
+        )
+        threshold_change = raised
     investigation_id = proposal_investigation_id(proposal)
     if investigation_id and decision in {"accepted", "rejected"}:
         investigations.mark_investigation(
@@ -4490,22 +5695,14 @@ def mode_decision(connection, params):
             proposal["kind"], note, "farmer_confirmed", f"proposal:{proposal['id']}",
             confidence=1.0, status="confirmed",
         )
-    field_evidence = None
     retired_research_requests = []
-    model_refresh = None
     autonomous_follow_up = None
     send_text = None
     if wetness_observation_route:
-        field_evidence = record_leaf_wetness_observation(
-            connection, proposal, wetness_reply, note, params,
-        )
         retired_research_requests = close_wetness_research(
             connection, proposal.get("field_id"),
         )
         repo_path = str(params.get("repo_path") or DEFAULT_REPO)
-        model_refresh = refresh_black_rot_from_observation(
-            repo_path, proposal.get("field_id"), field_evidence["observed_at"],
-        )
         profiles = [
             profile for profile in field_profiles(repo_path)
             if profile["field_id"] == proposal.get("field_id")
@@ -4543,25 +5740,53 @@ def mode_decision(connection, params):
             (iso_now(), proposal["id"]),
         )
     connection.commit()
-    return {
+    stored_and_rerun = bool(
+        field_evidence and field_evidence.get("written_to_model_database")
+        and model_refresh and model_refresh.get("ok")
+    )
+    try:
+        research_feedback = mirror_decision_to_research(
+            proposal, decision, note, mirror_params,
+        )
+    except Exception as exc:
+        research_feedback = {
+            "mirrored": False,
+            "reason": f"{type(exc).__name__}: {exc}",
+        }
+    result = {
         "status": "success", "proposal_id": proposal["id"], "decision": decision,
         "option_id": option_id or None,
-        "note": note, "executed_action": False,
+        "note": note, "observed_at": observed_at, "recorded_at": now,
+        "executed_action": False,
         "reopens_after": cooldown if decision == "rejected" else None,
-        "research_feedback": mirror_decision_to_research(proposal, decision, note, params),
+        "research_feedback": research_feedback,
         "field_evidence": field_evidence,
         "retired_research_requests": retired_research_requests,
         "model_refresh": model_refresh,
         "autonomous_follow_up": autonomous_follow_up,
+        "alert_thresholds": threshold_change,
         "send_text": send_text,
         "must_send_exactly": bool(send_text),
         "message": (
             "Farmer-confirmed leaf wetness was stored and the local black-rot investigation was rerun. "
             "The answered question is closed; no treatment or hardware action was executed."
-            if wetness_observation_route else
+            if wetness_observation_route and stored_and_rerun else
             "Decision recorded. No treatment or hardware action was executed automatically."
         ),
     }
+    mirror_reason = str(research_feedback.get("reason") or "")
+    if not research_feedback.get("mirrored") and "unavailable" not in mirror_reason:
+        # The proactive decision is stored, but the research engine rejected
+        # or could not record its copy. Never report success while the two
+        # stores disagree.
+        result.update({
+            "status": "error",
+            "written": True,
+            "error": f"decision recorded but research mirror failed: {mirror_reason or 'unknown error'}",
+        })
+    else:
+        result["written"] = True
+    return result
 
 
 def research_subject(field_id):
@@ -4594,11 +5819,7 @@ def mirror_decision_to_research(proposal, decision, note, params):
     Best effort by design: a board without the research skill installed keeps
     working exactly as before.
     """
-    state_dir = (
-        params.get("research_state_dir")
-        or os.environ.get("NORA_STATE_DIR")
-        or "/root/.picoclaw/workspace/research"
-    )
+    state_dir = _research_state_directory(params)
     try:
         import engine as research_engine
     except ImportError as exc:
@@ -4617,6 +5838,11 @@ def mirror_decision_to_research(proposal, decision, note, params):
                     source="proactive-field-agent",
                     drafts_dir=params.get("task_drafts_dir"),
                 )
+                if stored is None:
+                    return {
+                        "mirrored": False,
+                        "reason": f"research finding {finding_id} not found",
+                    }
                 record = {
                     "finding_id": finding_id,
                     "subject": (stored or {}).get("subject"),
@@ -4674,6 +5900,123 @@ def proposal_sent_options(proposal, record):
     if not sent:
         return list(stored.values())
     return [stored.get(option_id) or {"id": option_id, "params": {}} for option_id in sent]
+
+
+def _evidence_option_ids(proposal):
+    for item in proposal.get("evidence") or []:
+        if not isinstance(item, dict):
+            continue
+        options = item.get("options")
+        if not isinstance(options, list) or not options:
+            continue
+        ids = []
+        for option in options:
+            value = option.get("id") if isinstance(option, dict) else option
+            if value not in (None, ""):
+                ids.append(str(value))
+        return ids
+    return []
+
+
+def proposal_offered_options(proposal, connection):
+    """Option ids the farmer actually received for this proposal."""
+    explicit = _evidence_option_ids(proposal)
+    kind = str(proposal.get("kind") or "")
+    if kind.startswith(INVESTIGATION_KIND_PREFIX) and not kind.endswith(":closure"):
+        if explicit:
+            return explicit
+        record = proposal_investigation(connection, proposal)
+        return [
+            str(option.get("id"))
+            for option in proposal_sent_options(proposal, record)
+            if option.get("id")
+        ]
+    return explicit
+
+
+def _preflight_research_mirror(proposal, decision, option_id, params):
+    """Validate a finding-backed decision against the live research finding.
+
+    The research engine refuses an unknown option itself, but that refusal
+    used to happen after the proactive decision was committed, leaving the two
+    stores divergent. Check first so an invalid reply writes nothing.
+    """
+    finding_id = proposal_research_finding_id(proposal)
+    if not finding_id:
+        return None
+    try:
+        import engine as research_engine
+    except ImportError:
+        # A board without the research skill keeps working; mirror_decision
+        # reports the unavailable engine visibly as before.
+        return None
+    database = Path(_research_state_directory(params)) / "research.db"
+    if not database.is_file():
+        return {
+            "status": "error",
+            "error": (
+                f"research finding {finding_id} is unavailable; "
+                "no decision was recorded"
+            ),
+            "proposal_id": proposal["id"],
+            "written": False,
+        }
+    try:
+        uri = database.resolve().as_uri() + "?mode=ro"
+        with sqlite3.connect(uri, uri=True, timeout=30.0) as research:
+            research.row_factory = sqlite3.Row
+            research.execute("PRAGMA busy_timeout=30000")
+            row = research.execute(
+                "SELECT * FROM findings WHERE id=?", (finding_id,),
+            ).fetchone()
+            if not row:
+                return {
+                    "status": "error",
+                    "error": (
+                        f"research finding {finding_id} was not found; "
+                        "no decision was recorded"
+                    ),
+                    "proposal_id": proposal["id"],
+                    "written": False,
+                }
+            finding = research_engine.finding_dict(row)
+            offered = sorted(research_engine.option_ids(finding))
+            chosen = option_id or None
+            if chosen is not None and chosen not in offered:
+                return {
+                    "status": "error",
+                    "error": (
+                        f"option_id {chosen!r} is not offered by research finding "
+                        f"{finding_id}"
+                        + (
+                            " (offered options: " + ", ".join(offered) + ")"
+                            if offered else " (offered options: none)"
+                        )
+                    ),
+                    "proposal_id": proposal["id"],
+                    "offered_options": offered,
+                    "written": False,
+                }
+            if chosen is None and decision == "accepted" and offered:
+                return {
+                    "status": "confirmation_required",
+                    "mode": "record_decision",
+                    "proposal_id": proposal["id"],
+                    "written": False,
+                    "missing": ["option_id"],
+                    "offered_options": offered,
+                    "confirmation_question": (
+                        "Confirm which option you choose: " + ", ".join(offered) + "."
+                    ),
+                }
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return {
+            "status": "error",
+            "error": "research finding could not be validated; no decision was recorded",
+            "proposal_id": proposal["id"],
+            "written": False,
+        }
+    return None
 
 
 def extract_proposal_id(value):
@@ -4817,15 +6160,35 @@ def mode_proposal_context(connection, params):
     proposal_id = params.get("proposal_id") or extract_proposal_id(raw_text)
     proposal = proposal_by_id(connection, int(proposal_id)) if proposal_id else None
     candidates = []
+    if proposal_id and proposal:
+        if proposal.get("target") != "farmer":
+            return {
+                "status": "error",
+                "error": "proposal is internal and has no farmer context",
+                "proposal_id": proposal["id"],
+                "written": False,
+            }
+        if proposal.get("status") not in {"pending", "notified", "deferred"}:
+            return {
+                "status": "error",
+                "error": "proposal is already decided or closed",
+                "proposal_id": proposal["id"],
+                "proposal_status": proposal.get("status"),
+                "written": False,
+            }
     if not proposal and not proposal_id:
         selected_field = resolve_context_field(connection, params.get("field"), raw_text)
         rows = connection.execute(
-            "SELECT * FROM proposals WHERE kind IN ('field_check','operation_follow_up',?) "
-            "AND status IN ('pending','notified','deferred') "
-            "ORDER BY priority DESC, created_at DESC LIMIT 12",
+            "SELECT * FROM proposals WHERE target='farmer' "
+            "AND status IN ('pending','notified','deferred') AND ("
+            "kind IN ('field_check','operation_follow_up',?) "
+            "OR kind LIKE 'research:%' "
+            "OR (kind LIKE 'investigation:%' AND kind NOT LIKE '%:closure')) "
+            "ORDER BY priority DESC, created_at DESC LIMIT 50",
             (FIRST_SYMPTOM_KIND,),
         ).fetchall()
         candidates = []
+        explicit_disease = explicit_feedback_disease(raw_text)
         for row in rows:
             item = proposal_dict(row)
             question = first_symptom_question_of(item)
@@ -4833,24 +6196,25 @@ def mode_proposal_context(connection, params):
             covered = (question or {}).get("fields") or [item.get("field_id")]
             if selected_field and selected_field not in covered:
                 continue
+            if explicit_disease:
+                diseases = set(proposal_alert_diseases(item))
+                source_disease = str((proposal_source_operation(item) or {}).get("disease") or "")
+                if source_disease:
+                    diseases.add(source_disease)
+                if question and question.get("disease"):
+                    diseases.add(str(question["disease"]))
+                # An investigation or research proposal may not name a
+                # disease at all; only a conflicting disease rules it out.
+                if diseases and explicit_disease not in diseases:
+                    continue
             candidates.append(item)
-        candidates = candidates[:3]
-        explicit_disease = explicit_feedback_disease(raw_text)
-        if explicit_disease:
-            candidates = [
-                item for item in candidates
-                if explicit_disease in (
-                    proposal_alert_diseases(item)
-                    + ([str((proposal_source_operation(item) or {}).get("disease"))]
-                       if (proposal_source_operation(item) or {}).get("disease") else [])
-                )
-            ]
         # Words about spots, with nothing else said, answer the weekly question.
         weekly = [item for item in candidates if item.get("kind") == FIRST_SYMPTOM_KIND]
         if len(candidates) > 1 and len(weekly) == 1 and FIRST_SYMPTOM_REPLY_RE.search(
             normalized_lookup(raw_text)
         ):
             candidates = weekly
+        candidates = candidates[:3]
         if len(candidates) == 1:
             proposal = candidates[0]
     if not proposal:
@@ -5034,9 +6398,10 @@ SOIL_AMENDMENT_TOKENS = (
     "fertil", "abon", "adob", "compost", "esmena", "enmienda", "fems", "estiercol", "estiércol", "manure",
 )
 PLANT_PROTECTION_TOKENS = (
-    "spray", "tractament", "tratamiento", "fungic", "copper", "coure", "cobre", "sofre", "azufre",
+    "spray", "tractament", "tratamiento", "fungic", "copper", "coure", "cobre",
+    "sofre", "azufre", "sulfur", "sulphur",
 )
-APPLIED_TOKENS = ("aplicat", "aplicado")
+APPLIED_TOKENS = ("aplicat", "aplicado", "applied")
 
 
 def infer_operation_type(raw_text):
@@ -5136,13 +6501,29 @@ def mode_operation(connection, params, force_draft=False):
     language = operation_language(
         connection, draft.get("field_id"), str(params.get("language") or "en")
     )
-    if operation_type in DISEASE_OPERATION_TYPES:
+    if (
+        operation_type in REDIRECT_OPERATION_TYPES
+        or operation_type.startswith("grade_")
+        or (
+            operation_type in {"follow_up_observation", "operation_outcome"}
+            and str(params.get("disease") or "").strip()
+        )
+    ):
         return {
             "status": "redirect",
             "route": "farmer-feedback-capture",
             "reason": "Treatments and disease inspections require product/catalog and disease-state validation.",
             "draft": draft,
             "missing": missing,
+        }
+    if operation_type and operation_type not in GENERAL_OPERATION_TYPES:
+        return {
+            "status": "error",
+            "error": (
+                "unsupported general operation type; treatments and disease outcomes "
+                "must use farmer-feedback-capture"
+            ),
+            "draft": draft,
         }
     confirmed = as_bool(params.get("confirmed"), False) and not force_draft
     if missing or not confirmed:
@@ -5301,6 +6682,8 @@ def main():
                         params.get("notify_threshold")
                         or DEFAULT_NOTIFICATION_THRESHOLD
                     ),
+                    repo_path=params.get("repo_path"),
+                    params=params,
                 )
         elif mode == "season":
             result = {
@@ -5323,7 +6706,14 @@ def main():
         elif mode == "status":
             result = {"status": "success", "mode": mode, **compact_status(connection, params.get("field"))}
         elif mode == "next_proposal":
-            result = {"status": "success", "mode": mode, "proposal": next_proposal(connection, params.get("field"), as_bool(params.get("include_system"), False))}
+            result = {
+                "status": "success", "mode": mode,
+                "proposal": next_proposal(
+                    connection, params.get("field"),
+                    as_bool(params.get("include_system"), False),
+                    only_notified=as_bool(params.get("only_notified"), False),
+                ),
+            }
         elif mode == "next_research":
             result = {"status": "success", "mode": mode, "research_request": pending_research(connection, params.get("field"))}
         elif mode == "research":
@@ -5358,6 +6748,8 @@ def main():
                     params.get("notify_threshold")
                     or DEFAULT_NOTIFICATION_THRESHOLD
                 ),
+                repo_path=params.get("repo_path"),
+                params=params,
             )
         else:
             result = {"status": "error", "error": f"unsupported mode: {mode}"}

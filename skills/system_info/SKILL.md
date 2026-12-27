@@ -5,10 +5,6 @@ command: ./run.sh
 input_format: env
 output_format: json
 timeout: 15
-parameters:
-  - name: sections
-    type: string
-    default: "all"
 returns:
   - cpu_temp_c
   - ram_free_mb
@@ -18,7 +14,11 @@ returns:
   - kernel
   - modules_loaded
   - network_interfaces
+  - load_avg
 ---
 # System Information Collector
-Collects comprehensive system state from LicheeRV Nano for hardware monitoring.
-Returns JSON with CPU temperature, RAM usage, disk space, kernel info, and network state.
+Collects comprehensive system state for hardware monitoring.
+Returns JSON (always all fields) with CPU temperature, RAM usage, disk space,
+uptime, kernel, loaded modules, network state and load average. Missing sysfs or
+tool output falls back to zero/`unknown` values and all strings are
+JSON-encoded.

@@ -28,6 +28,10 @@ run normal monitor
 
 ## Useful Skills
 
+> **Proposed interfaces.** Skill names listed here are application interfaces;
+> only those present under `skills/` ship in this repository. Build and
+> validate the rest before using them in tasks.
+
 - `curate_observation_dataset`: stores image/audio with metadata.
 - `hard_negative_miner`: saves confusing false positives.
 - `active_sample_request`: asks for missing examples.

@@ -1,5 +1,5 @@
 diff --git a/pkg/agent/agent_message.go b/pkg/agent/agent_message.go
-index 419664ed..335dd0bd 100644
+index 419664e..335dd0b 100644
 --- a/pkg/agent/agent_message.go
 +++ b/pkg/agent/agent_message.go
 @@ -205,6 +205,25 @@ func (al *AgentLoop) processMessage(ctx context.Context, msg bus.InboundMessage)
@@ -29,16 +29,13 @@ index 419664ed..335dd0bd 100644
  		opts.ForcedSkills = append(opts.ForcedSkills, pending...)
  		logger.InfoCF("agent", "Applying pending skill override",
 diff --git a/pkg/agent/agent_outbound.go b/pkg/agent/agent_outbound.go
-index f5de6fa4..22848c3f 100644
+index b19ea75..375f437 100644
 --- a/pkg/agent/agent_outbound.go
 +++ b/pkg/agent/agent_outbound.go
-@@ -74,6 +74,13 @@ func (al *AgentLoop) PublishResponseIfNeeded(ctx context.Context, channel, chatI
+@@ -73,6 +73,10 @@ func (al *AgentLoop) PublishResponseIfNeeded(ctx context.Context, channel, chatI
  		return
  	}
  
-+	if al.publishStructuredResponseIfNeeded(ctx, channel, chatID, sessionKey, response) {
-+		return
-+	}
 +	if looksLikeStaleVineyardSummary(response) {
 +		response = "Blocked stale vineyard answer: session memory is not a truth source. Call daily-vineyard-briefing and send its structured send_text plus photo attachments."
 +	}
@@ -47,7 +44,7 @@ index f5de6fa4..22848c3f 100644
  		Context:    bus.NewOutboundContext(channel, chatID, ""),
  		SessionKey: sessionKey,
 diff --git a/pkg/agent/context.go b/pkg/agent/context.go
-index 74c278f3..2e18a953 100644
+index 74c278f..2e18a95 100644
 --- a/pkg/agent/context.go
 +++ b/pkg/agent/context.go
 @@ -174,9 +174,9 @@ func (cb *ContextBuilder) getIdentity(includeToolUseRule bool) string {
@@ -63,15 +60,34 @@ index 74c278f3..2e18a953 100644
  ## Workspace
  Your workspace is at: %s
 diff --git a/pkg/agent/pipeline_execute.go b/pkg/agent/pipeline_execute.go
-index 81fc06ec..b39e85f1 100644
+index 59e3331..5c806e7 100644
 --- a/pkg/agent/pipeline_execute.go
 +++ b/pkg/agent/pipeline_execute.go
-@@ -620,6 +620,14 @@ toolLoop:
+@@ -32,7 +32,16 @@ func toolErrorSummary(result *tools.ToolResult) string {
+ }
+ 
+ func inferSkillNamesFromToolCall(ts *turnState, toolName string, toolArgs map[string]any) []string {
+-	if ts == nil || toolName != "read_file" {
++	if ts == nil {
++		return nil
++	}
++	if isGenericStructuredSkillTool(toolName) {
++		if skill := structuredSkillNameFromArgs(toolArgs); skill != "" {
++			return []string{normalizeStructuredSkillName(skill)}
++		}
++		return nil
++	}
++	if toolName != "read_file" {
+ 		return nil
+ 	}
+ 
+@@ -615,6 +624,15 @@ toolLoop:
  			toolResult = tools.ErrorResult("hook returned nil tool result")
  		}
  
 +		if !toolResult.IsError && !toolResult.ResponseHandled &&
-+			al.publishStructuredResponseIfNeeded(ctx, ts.channel, ts.chatID, ts.sessionKey, toolResult.ForLLM) {
++			isTrustedStructuredSkillTool(toolName, toolArgs) &&
++			al.publishStructuredResponseIfNeeded(ctx, ts.channel, ts.chatID, ts.sessionKey, toolResult.ForLLM, true) {
 +			toolResult.ResponseHandled = true
 +			toolResult.Silent = true
 +			toolResult.ForUser = ""
@@ -81,8 +97,718 @@ index 81fc06ec..b39e85f1 100644
  		if len(toolResult.Media) > 0 && toolResult.ResponseHandled {
  			parts := make([]bus.MediaPart, 0, len(toolResult.Media))
  			for _, ref := range toolResult.Media {
+diff --git a/pkg/agent/vineyard_structured_delivery.go b/pkg/agent/vineyard_structured_delivery.go
+new file mode 100644
+index 0000000..8f2704c
+--- /dev/null
++++ b/pkg/agent/vineyard_structured_delivery.go
+@@ -0,0 +1,704 @@
++// PicoClaw - Ultra-lightweight personal AI agent
++
++package agent
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strings"
++	"time"
++
++	"github.com/sipeed/picoclaw/pkg/bus"
++	"github.com/sipeed/picoclaw/pkg/config"
++	"github.com/sipeed/picoclaw/pkg/constants"
++	"github.com/sipeed/picoclaw/pkg/logger"
++	"github.com/sipeed/picoclaw/pkg/media"
++)
++
++type structuredTelegramPayload struct {
++	SendText        string                 `json:"send_text"`
++	Message         string                 `json:"message"`
++	SendPhotoPath   string                 `json:"send_photo_path"`
++	SendImagePath   string                 `json:"send_image_path"`
++	PhotoPath       string                 `json:"photo_path"`
++	ImagePath       string                 `json:"image_path"`
++	AttachmentPath  string                 `json:"attachment_path"`
++	MustSendExactly bool                   `json:"must_send_exactly"`
++	MustAttachImage bool                   `json:"must_attach_image"`
++	Telegram        map[string]any         `json:"telegram"`
++	Attachments     []structuredAttachment `json:"attachments"`
++	Media           []structuredAttachment `json:"media"`
++}
++
++type structuredAttachment struct {
++	Type       string `json:"type"`
++	Path       string `json:"path"`
++	SourcePath string `json:"source_path"`
++	Caption    string `json:"caption"`
++	MimeType   string `json:"mime_type"`
++	Exists     bool   `json:"exists"`
++	Disease    string `json:"disease"`
++}
++
++func (al *AgentLoop) publishStructuredResponseIfNeeded(ctx context.Context, channel, chatID, sessionKey, response string, trustedEnvelope bool) bool {
++	if !trustedEnvelope {
++		return false
++	}
++	payload, ok := parseStructuredTelegramPayload(response)
++	if !ok {
++		return false
++	}
++
++	text := payload.SendText
++	if text == "" {
++		if v, _ := payload.Telegram["text_after_photo"].(string); v != "" {
++			text = v
++		} else if payload.Message != "" {
++			text = payload.Message
++		}
++	}
++
++	parts, attempted, failed := al.structuredPayloadMediaParts(payload)
++	if payload.MustAttachImage && (len(parts) == 0 || failed > 0) {
++		logger.WarnCF("agent", "Structured payload requires media but attachment resolution failed", map[string]any{
++			"channel":         channel,
++			"chat_id":         chatID,
++			"media_attempted": attempted,
++			"media_parts":     len(parts),
++			"media_failed":    failed,
++		})
++		return false
++	}
++
++	mediaDelivered := false
++	if len(parts) > 0 {
++		outbound := bus.OutboundMediaMessage{
++			Channel:    channel,
++			ChatID:     chatID,
++			Context:    bus.NewOutboundContext(channel, chatID, ""),
++			SessionKey: sessionKey,
++			Parts:      parts,
++		}
++		if al.channelManager != nil && channel != "" && !constants.IsInternalChannel(channel) {
++			if err := al.channelManager.SendMedia(ctx, outbound); err != nil {
++				logger.WarnCF("agent", "Failed to send structured media payload", map[string]any{
++					"channel": channel,
++					"chat_id": chatID,
++					"error":   err.Error(),
++				})
++			} else {
++				mediaDelivered = true
++			}
++		} else if al.bus != nil {
++			if err := al.bus.PublishOutboundMedia(ctx, outbound); err != nil {
++				logger.WarnCF("agent", "Failed to publish structured media payload", map[string]any{
++					"channel": channel,
++					"chat_id": chatID,
++					"error":   err.Error(),
++				})
++			} else {
++				mediaDelivered = true
++			}
++		} else {
++			logger.WarnCF("agent", "No media channel available for structured payload", map[string]any{
++				"channel": channel,
++				"chat_id": chatID,
++			})
++		}
++	}
++	if payload.MustAttachImage && !mediaDelivered {
++		logger.WarnCF("agent", "Structured payload required media delivery but media was not delivered", map[string]any{
++			"channel":     channel,
++			"chat_id":     chatID,
++			"media_parts": len(parts),
++		})
++		return false
++	}
++
++	textDelivered := false
++	if text != "" {
++		if al.bus == nil {
++			logger.WarnCF("agent", "Cannot publish structured text: outbound bus is unavailable", map[string]any{
++				"channel": channel,
++				"chat_id": chatID,
++			})
++		} else {
++			msg := bus.OutboundMessage{
++				Context:    bus.NewOutboundContext(channel, chatID, ""),
++				SessionKey: sessionKey,
++				Content:    text,
++			}
++			markFinalOutbound(&msg)
++			if err := al.bus.PublishOutbound(ctx, msg); err != nil {
++				logger.WarnCF("agent", "Failed to publish structured text payload", map[string]any{
++					"channel": channel,
++					"chat_id": chatID,
++					"error":   err.Error(),
++				})
++			} else {
++				textDelivered = true
++			}
++		}
++	}
++
++	if !mediaDelivered && !textDelivered {
++		logger.WarnCF("agent", "Structured payload was not delivered", map[string]any{
++			"channel":         channel,
++			"chat_id":         chatID,
++			"media_attempted": attempted,
++			"media_parts":     len(parts),
++			"media_failed":    failed,
++			"text_len":        len(text),
++		})
++		return false
++	}
++
++	logger.InfoCF("agent", "Published structured Telegram payload", map[string]any{
++		"channel":     channel,
++		"chat_id":     chatID,
++		"media_parts": len(parts),
++		"text_len":    len(text),
++	})
++	return true
++}
++
++func parseStructuredTelegramPayload(response string) (structuredTelegramPayload, bool) {
++	for _, candidate := range jsonCandidates(response) {
++		var payload structuredTelegramPayload
++		if err := json.Unmarshal([]byte(candidate), &payload); err != nil {
++			continue
++		}
++		if payload.MustSendExactly || payload.MustAttachImage || payload.SendText != "" ||
++			payload.SendPhotoPath != "" || payload.SendImagePath != "" || payload.PhotoPath != "" ||
++			payload.ImagePath != "" || len(payload.Attachments) > 0 || len(payload.Media) > 0 ||
++			len(payload.Telegram) > 0 {
++			return payload, true
++		}
++	}
++	return structuredTelegramPayload{}, false
++}
++
++func jsonCandidates(response string) []string {
++	response = strings.TrimSpace(response)
++	candidates := []string{response}
++	if strings.Contains(response, "```") {
++		parts := strings.Split(response, "```")
++		for _, part := range parts {
++			part = strings.TrimSpace(part)
++			part = strings.TrimPrefix(part, "json")
++			part = strings.TrimSpace(part)
++			if strings.HasPrefix(part, "{") {
++				candidates = append(candidates, part)
++			}
++		}
++	}
++	start := strings.Index(response, "{")
++	end := strings.LastIndex(response, "}")
++	if start >= 0 && end > start {
++		candidates = append(candidates, response[start:end+1])
++	}
++	return candidates
++}
++
++func (al *AgentLoop) structuredPayloadMediaParts(payload structuredTelegramPayload) ([]bus.MediaPart, int, int) {
++	var attachments []structuredAttachment
++	if len(payload.Media) > 0 {
++		attachments = payload.Media
++	} else if len(payload.Attachments) > 0 {
++		attachments = payload.Attachments
++	}
++	if len(attachments) == 0 {
++		path := firstNonEmpty(payload.SendPhotoPath, payload.SendImagePath, payload.PhotoPath, payload.ImagePath, payload.AttachmentPath)
++		if path == "" {
++			if v, _ := payload.Telegram["photo"].(string); v != "" {
++				path = v
++			}
++		}
++		if path != "" {
++			attachments = []structuredAttachment{{Type: "photo", Path: path}}
++		}
++	}
++	attempted := len(attachments)
++	if attempted == 0 {
++		return nil, 0, 0
++	}
++	if al.mediaStore == nil {
++		return nil, attempted, attempted
++	}
++	roots := al.structuredMediaRoots()
++	parts := make([]bus.MediaPart, 0, attempted)
++	failed := 0
++	for _, attachment := range attachments {
++		path := firstNonEmpty(attachment.Path, attachment.SourcePath)
++		if path == "" {
++			failed++
++			continue
++		}
++		resolved, contentType, err := resolveStructuredMediaPath(path, roots)
++		if err != nil {
++			failed++
++			logger.WarnCF("agent", "Rejected structured media path", map[string]any{
++				"path":  path,
++				"error": err.Error(),
++			})
++			continue
++		}
++		ref, err := al.mediaStore.Store(resolved, media.MediaMeta{
++			Filename:      filepath.Base(resolved),
++			ContentType:   contentType,
++			Source:        "structured-skill-payload",
++			CleanupPolicy: media.CleanupPolicyForgetOnly,
++		}, "structured-telegram")
++		if err != nil {
++			failed++
++			logger.WarnCF("agent", "Failed to register structured media path", map[string]any{
++				"path":  path,
++				"error": err.Error(),
++			})
++			continue
++		}
++		parts = append(parts, bus.MediaPart{
++			Type:        mediaPartType(attachment.Type, contentType, resolved),
++			Ref:         ref,
++			Caption:     attachment.Caption,
++			Filename:    filepath.Base(resolved),
++			ContentType: contentType,
++		})
++	}
++	return parts, attempted, failed
++}
++
++const structuredMediaMaxBytes = int64(config.DefaultMaxMediaSize)
++
++var structuredMediaContentTypes = map[string]string{
++	".png":  "image/png",
++	".jpg":  "image/jpeg",
++	".jpeg": "image/jpeg",
++	".webp": "image/webp",
++	".gif":  "image/gif",
++}
++
++var structuredTrustedSkillNames = map[string]struct{}{
++	"daily-vineyard-briefing":  {},
++	"black-rot-risk":           {},
++	"proactive-field-agent":    {},
++	"farmer-notify":            {},
++	"farmer-feedback-capture":  {},
++	"vineyard-model-explainer": {},
++}
++
++func normalizeStructuredSkillName(name string) string {
++	name = strings.ToLower(strings.TrimSpace(name))
++	return strings.ReplaceAll(name, "_", "-")
++}
++
++func isAllowedStructuredSkillName(name string) bool {
++	_, ok := structuredTrustedSkillNames[normalizeStructuredSkillName(name)]
++	return ok
++}
++
++func structuredSkillNameFromArgs(toolArgs map[string]any) string {
++	if len(toolArgs) == 0 {
++		return ""
++	}
++	for _, key := range []string{"skill_name", "skillName", "skill", "name"} {
++		raw, ok := toolArgs[key]
++		if !ok {
++			continue
++		}
++		value, ok := raw.(string)
++		if !ok {
++			return ""
++		}
++		return strings.TrimSpace(value)
++	}
++	return ""
++}
++
++func isGenericStructuredSkillTool(toolName string) bool {
++	name := strings.ToLower(strings.TrimSpace(toolName))
++	if name == "call_skill" || name == "run_skill" || name == "skill" {
++		return true
++	}
++	if strings.HasPrefix(name, "mcp_") {
++		if strings.Contains(name, "call_skill") || strings.Contains(name, "run_skill") {
++			return true
++		}
++		if strings.HasSuffix(name, "_skill") || strings.HasSuffix(name, "_skill_tool") {
++			return true
++		}
++	}
++	return false
++}
++
++func isDirectStructuredSkillTool(toolName string) bool {
++	name := strings.ToLower(strings.TrimSpace(toolName))
++	if name == "" {
++		return false
++	}
++	normalized := strings.ReplaceAll(name, "_", "-")
++	if _, ok := structuredTrustedSkillNames[normalized]; ok {
++		return true
++	}
++	if strings.HasPrefix(normalized, "mcp-") {
++		for allowed := range structuredTrustedSkillNames {
++			if strings.HasSuffix(normalized, "-"+allowed) ||
++				strings.Contains(normalized, "-"+allowed+"-") {
++				return true
++			}
++		}
++	}
++	return false
++}
++
++func isTrustedStructuredSkillTool(toolName string, toolArgs map[string]any) bool {
++	if isDirectStructuredSkillTool(toolName) {
++		return true
++	}
++	if isGenericStructuredSkillTool(toolName) {
++		return isAllowedStructuredSkillName(structuredSkillNameFromArgs(toolArgs))
++	}
++	return false
++}
++
++func (al *AgentLoop) structuredMediaRoots() []string {
++	workspace := ""
++	if al != nil && al.cfg != nil {
++		workspace = strings.TrimSpace(al.cfg.WorkspacePath())
++	}
++	if workspace == "" {
++		workspace = strings.TrimSpace(os.Getenv("PICOCLAW_AGENTS_DEFAULTS_WORKSPACE"))
++	}
++	if workspace == "" {
++		workspace = "/root/.picoclaw/workspace"
++	}
++	return []string{
++		"/root/nano-os-agent/artifacts",
++		"/root/nano-os-agent/results",
++		filepath.Join(workspace, "artifacts"),
++		filepath.Join(workspace, "goidanich", "results"),
++		filepath.Join(workspace, "results"),
++		"/tmp/picoclaw_outbox",
++		"/tmp/observations",
++		"/tmp/monitors",
++		"/tmp/nano-task-runner",
++	}
++}
++
++func resolveStructuredMediaPath(path string, roots []string) (string, string, error) {
++	trimmed := strings.TrimSpace(path)
++	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
++		return "", "", fmt.Errorf("invalid media path")
++	}
++	clean, err := filepath.Abs(filepath.Clean(trimmed))
++	if err != nil || clean == "" {
++		return "", "", fmt.Errorf("invalid media path")
++	}
++	ext := strings.ToLower(filepath.Ext(clean))
++	contentType, ok := structuredMediaContentTypes[ext]
++	if !ok {
++		return "", "", fmt.Errorf("unsupported media extension %q", ext)
++	}
++	resolved, err := resolveRegularMediaPath(clean, roots)
++	if err != nil {
++		return "", "", err
++	}
++	file, err := os.Open(resolved)
++	if err != nil {
++		return "", "", fmt.Errorf("media path could not be opened: %w", err)
++	}
++	defer file.Close()
++	info, err := file.Stat()
++	if err != nil {
++		return "", "", fmt.Errorf("media path could not be stat'ed: %w", err)
++	}
++	if !info.Mode().IsRegular() {
++		return "", "", fmt.Errorf("media path must be a regular file")
++	}
++	if info.Size() <= 0 {
++		return "", "", fmt.Errorf("media file is empty")
++	}
++	if info.Size() > structuredMediaMaxBytes {
++		return "", "", fmt.Errorf("media file exceeds %d bytes", structuredMediaMaxBytes)
++	}
++	header := make([]byte, 512)
++	n, readErr := file.Read(header)
++	if readErr != nil && readErr != io.EOF {
++		return "", "", fmt.Errorf("media file could not be read: %w", readErr)
++	}
++	detected := http.DetectContentType(header[:n])
++	if !strings.HasPrefix(detected, contentType) {
++		return "", "", fmt.Errorf("media content type %q does not match extension %q", detected, ext)
++	}
++	return resolved, contentType, nil
++}
++
++func resolveRegularMediaPath(clean string, roots []string) (string, error) {
++	for _, root := range roots {
++		root = strings.TrimSpace(root)
++		if root == "" {
++			continue
++		}
++		rootAbs, err := filepath.Abs(filepath.Clean(root))
++		if err != nil || rootAbs == "" {
++			continue
++		}
++		rel, err := filepath.Rel(rootAbs, clean)
++		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
++			continue
++		}
++		rootInfo, err := os.Lstat(rootAbs)
++		if err != nil {
++			continue
++		}
++		if rootInfo.Mode()&os.ModeSymlink != 0 {
++			return "", fmt.Errorf("approved media root must not be a symlink")
++		}
++		if !rootInfo.IsDir() {
++			return "", fmt.Errorf("approved media root must be a directory")
++		}
++		rootResolved, err := filepath.EvalSymlinks(rootAbs)
++		if err != nil {
++			continue
++		}
++		resolved, err := filepath.EvalSymlinks(clean)
++		if err != nil {
++			return "", fmt.Errorf("media path could not be resolved: %w", err)
++		}
++		if resolved != filepath.Join(rootResolved, rel) {
++			return "", fmt.Errorf("media path must not traverse symlinks")
++		}
++		info, err := os.Lstat(clean)
++		if err != nil {
++			return "", fmt.Errorf("media path not found: %w", err)
++		}
++		if info.Mode()&os.ModeSymlink != 0 {
++			return "", fmt.Errorf("media symlinks are not allowed")
++		}
++		if !info.Mode().IsRegular() {
++			return "", fmt.Errorf("media path must be a regular file")
++		}
++		return resolved, nil
++	}
++	return "", fmt.Errorf("media path is outside approved artifact directories")
++}
++
++func mediaPartType(kind, contentType, path string) string {
++	kind = strings.ToLower(strings.TrimSpace(kind))
++	contentType = strings.ToLower(strings.TrimSpace(contentType))
++	switch {
++	case kind == "photo" || kind == "image" || strings.HasPrefix(contentType, "image/"):
++		return "image"
++	case strings.HasPrefix(contentType, "audio/"):
++		return "audio"
++	case strings.HasPrefix(contentType, "video/"):
++		return "video"
++	default:
++		ext := strings.ToLower(filepath.Ext(path))
++		if ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" {
++			return "image"
++		}
++		return "file"
++	}
++}
++
++func firstNonEmpty(values ...string) string {
++	for _, value := range values {
++		if strings.TrimSpace(value) != "" {
++			return strings.TrimSpace(value)
++		}
++	}
++	return ""
++}
++
++func (al *AgentLoop) handleDirectVineyardReportRoute(ctx context.Context, msg bus.InboundMessage, sessionKey string) (bool, error) {
++	lower := strings.ToLower(msg.Content)
++	if hasStructuredVineyardMarker(lower, []string{"what", "which", "should", "need", "recommend", "advice", "advise", "?"}) &&
++		hasStructuredVineyardMarker(lower, []string{"product", "treatment", "spray", "apply", "copper", "sulfur", "sulphur"}) {
++		return false, nil
++	}
++	skill, _, ok := forcedVineyardSkillRoute(msg.Channel, msg.Content)
++	if !ok || (skill != "daily-vineyard-briefing" && skill != "black-rot-risk") {
++		return false, nil
++	}
++	response, err := runStructuredVineyardSkill(ctx, skill)
++	if err != nil {
++		logger.WarnCF("agent", "Direct vineyard report route failed", map[string]any{
++			"channel": msg.Channel,
++			"chat_id": msg.ChatID,
++			"skill":   skill,
++			"error":   err.Error(),
++		})
++		al.PublishResponseIfNeeded(ctx, msg.Channel, msg.ChatID, sessionKey,
++			fmt.Sprintf("Could not generate the requested vineyard plot from the board: %v", err))
++		return true, nil
++	}
++	if !al.publishStructuredResponseIfNeeded(ctx, msg.Channel, msg.ChatID, sessionKey, response, true) {
++		logger.WarnCF("agent", "Direct vineyard report returned unstructured output", map[string]any{
++			"channel":      msg.Channel,
++			"chat_id":      msg.ChatID,
++			"output_bytes": len(response),
++		})
++		al.PublishResponseIfNeeded(ctx, msg.Channel, msg.ChatID, sessionKey,
++			"The vineyard report ran, but the gateway could not parse the plot payload.")
++	}
++	logger.InfoCF("agent", "Handled vineyard report directly", map[string]any{
++		"channel": msg.Channel,
++		"chat_id": msg.ChatID,
++		"skill":   skill,
++	})
++	return true, nil
++}
++
++func runStructuredVineyardSkill(ctx context.Context, skill string) (string, error) {
++	payload := map[string]any{
++		"mode":       "both_disease_report",
++		"repo_path":  "/root/.picoclaw/workspace/goidanich",
++		"days":       31,
++		"notify":     false,
++		"board_only": true,
++		"channel":    "picoclaw_telegram",
++	}
++	envVar := "PICOCLAW_VINEYARD_BRIEFING_RUN"
++	candidates := []string{
++		"/root/nano-os-agent/skills/daily_vineyard_briefing/run.py",
++		"/root/.picoclaw/workspace/skills/daily_vineyard_briefing/run.py",
++	}
++	if skill == "black-rot-risk" {
++		payload = map[string]any{
++			"mode":      "report",
++			"repo_path": "/root/.picoclaw/workspace/goidanich",
++			"days":      31,
++			"notify":    false,
++		}
++		envVar = "PICOCLAW_BLACK_ROT_RISK_RUN"
++		candidates = []string{
++			"/root/nano-os-agent/skills/black_rot_risk/run.py",
++			"/root/.picoclaw/workspace/skills/black_rot_risk/run.py",
++		}
++	}
++	body, err := json.Marshal(payload)
++	if err != nil {
++		return "", err
++	}
++	path := structuredVineyardSkillPath(envVar, candidates...)
++	runCtx, cancel := context.WithTimeout(ctx, 6*time.Minute)
++	defer cancel()
++	cmd := exec.CommandContext(runCtx, path)
++	cmd.Stdin = bytes.NewReader(body)
++	cmd.Dir = filepath.Dir(path)
++	output, err := cmd.CombinedOutput()
++	if runCtx.Err() == context.DeadlineExceeded {
++		return "", fmt.Errorf("%s timed out after 6 minutes", skill)
++	}
++	if err != nil {
++		detail := strings.TrimSpace(string(output))
++		if detail == "" {
++			detail = err.Error()
++		}
++		return "", fmt.Errorf("%s", detail)
++	}
++	return string(output), nil
++}
++
++func structuredVineyardSkillPath(envVar string, candidates ...string) string {
++	if path := strings.TrimSpace(os.Getenv(envVar)); path != "" {
++		return path
++	}
++	for _, path := range candidates {
++		if stat, err := os.Stat(path); err == nil && !stat.IsDir() {
++			return path
++		}
++	}
++	if len(candidates) > 0 {
++		return candidates[0]
++	}
++	return ""
++}
++
++func forcedVineyardSkillRoute(channel, text string) (string, string, bool) {
++	normalizedChannel := strings.ToLower(strings.TrimSpace(channel))
++	if normalizedChannel != "telegram" && normalizedChannel != "pico" {
++		return "", "", false
++	}
++	lower := strings.ToLower(text)
++	if hasStructuredVineyardMarker(lower, []string{"black rot", "black-rot", "blackrot", "guignardia", "bidwellii"}) {
++		return "black-rot-risk", structuredBlackRotPrompt(text), true
++	}
++	if hasStructuredVineyardMarker(lower, []string{
++		"vineyard", "goidanich", "avgvstvs", "mildew", "downy", "powdery",
++		"mildiu", "míldiu", "oidi", "oïdi", "risk", "risc", "plot", "plots",
++		"graph", "chart", "gràfica", "grafica", "forecast", "weather", "temps",
++		"camera", "treatment", "tractament", "spray",
++	}) {
++		return "daily-vineyard-briefing", structuredBriefingPrompt(text), true
++	}
++	return "", "", false
++}
++
++func hasStructuredVineyardMarker(lower string, markers []string) bool {
++	for _, marker := range markers {
++		if strings.Contains(lower, marker) {
++			return true
++		}
++	}
++	return false
++}
++
++func structuredBriefingPrompt(raw string) string {
++	return "This is a vineyard/Goidanich board request. Do not answer from session memory. " +
++		"First call skill daily-vineyard-briefing with " +
++		"{\"mode\":\"both_disease_report\",\"days\":31,\"notify\":false,\"board_only\":true,\"channel\":\"picoclaw_telegram\"}. " +
++		"Use the current skill payload: send_text plus all attachments/media. Do not paste raw JSON, history rows, or image paths to the farmer. " +
++		"User request: " + raw
++}
++
++func structuredBlackRotPrompt(raw string) string {
++	return "This is an explicit black-rot request. Do not answer from session memory. " +
++		"First call skill black-rot-risk with {\"mode\":\"report\",\"days\":31,\"notify\":false}. " +
++		"Use only the returned black-rot send_text and attachments/media. Do not attach downy-mildew or powdery-mildew plots. User request: " + raw
++}
++
++func appendMissingSkill(skills []string, skill string) []string {
++	for _, existing := range skills {
++		if strings.EqualFold(existing, skill) {
++			return skills
++		}
++	}
++	return append(skills, skill)
++}
++
++func looksLikeStaleVineyardSummary(response string) bool {
++	lower := strings.ToLower(response)
++	if !strings.Contains(lower, "vineyard") && !strings.Contains(lower, "goidanich") &&
++		!strings.Contains(lower, "downy") && !strings.Contains(lower, "powdery") &&
++		!strings.Contains(lower, "mildew") && !strings.Contains(lower, "oidi") {
++		return false
++	}
++	for _, marker := range []string{
++		"the risk today is low",
++		"risk today: 15.0%",
++		"general personalized risk",
++		"generic personalized risk",
++		"powdery mildew: the general personalized risk",
++		"refer to the specific powdery risk indicators",
++		"please remember to monitor the specific powdery risk indicators",
++		"historically been higher",
++		"overall, the current risk for both diseases is low",
++		"overall, the disease pressure is currently low",
++	} {
++		if strings.Contains(lower, marker) {
++			return true
++		}
++	}
++	return strings.Contains(lower, "powdery") &&
++		strings.Contains(lower, "15.0%") &&
++		strings.Contains(lower, "personalized")
++}
 diff --git a/pkg/commands/cmd_start.go b/pkg/commands/cmd_start.go
-index 8b500aa1..7980d4bf 100644
+index 8b500aa..7980d4b 100644
 --- a/pkg/commands/cmd_start.go
 +++ b/pkg/commands/cmd_start.go
 @@ -8,7 +8,7 @@ func startCommand() Definition {
@@ -95,7 +821,7 @@ index 8b500aa1..7980d4bf 100644
  	}
  }
 diff --git a/pkg/env.go b/pkg/env.go
-index b9a77dab..f116f414 100644
+index b9a77da..f116f41 100644
 --- a/pkg/env.go
 +++ b/pkg/env.go
 @@ -3,7 +3,7 @@
@@ -108,10 +834,10 @@ index b9a77dab..f116f414 100644
  	AppName = "PicoClaw"
  
 diff --git a/pkg/gateway/gateway.go b/pkg/gateway/gateway.go
-index c95f586d..68b8898c 100644
+index 4159293..958f147 100644
 --- a/pkg/gateway/gateway.go
 +++ b/pkg/gateway/gateway.go
-@@ -487,6 +487,8 @@ func setupAndStartServices(
+@@ -529,6 +529,8 @@ func setupAndStartServices(
  		fmt.Println("✓ Device event service started")
  	}
  
@@ -120,7 +846,7 @@ index c95f586d..68b8898c 100644
  	return runningServices, nil
  }
  
-@@ -494,6 +496,10 @@ func stopAndCleanupServices(runningServices *services, shutdownTimeout time.Dura
+@@ -536,6 +538,10 @@ func stopAndCleanupServices(runningServices *services, shutdownTimeout time.Dura
  	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
  	defer shutdownCancel()
  

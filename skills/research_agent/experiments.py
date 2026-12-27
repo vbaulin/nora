@@ -17,6 +17,7 @@ decided once, on that first new sample.
 
 import datetime as dt
 import math
+import time
 
 import analyses
 import engine
@@ -29,7 +30,9 @@ STEP_ALPHA = 0.01
 CONFIRM_ALPHA = 0.05
 MIN_CONFIRM_PAIRS = 30
 MAX_CONFIRM_PAIRS = 200
-CONFIRM_MAX_LINES = 5000
+# A confirmation reads a time-filtered slice after the discovery, bounded by
+# bytes rather than by a fixed row count that breaks at subdaily cadence.
+CONFIRM_MAX_BYTES = 16 * 1024 * 1024
 CONFIRMABLE = ("lagged_association", "timed_association")
 # A day number far from the ends of the calendar, for the shared statistics
 # helper that expects dates.
@@ -98,7 +101,9 @@ def timed_association(ctx):
     """Do two channels of one experiment change together or in sequence?"""
     params = ctx.get("params") or {}
     first_spec, second_spec = params.get("driver") or {}, params.get("response") or {}
-    minimum = int(params.get("min_pairs") or MIN_STEP_PAIRS)
+    minimum = engine.as_int(params.get("min_pairs"), MIN_STEP_PAIRS)
+    if minimum is None or minimum < 1:
+        minimum = MIN_STEP_PAIRS
     first_points, second_points = channel_points(ctx, first_spec), channel_points(ctx, second_spec)
     names = analyses.series_label(first_spec), analyses.series_label(second_spec)
     finding = analyses.base_finding(
@@ -193,7 +198,10 @@ def required_pairs(rho):
     """New pairs needed to see this strength again nine times out of ten."""
     # One-sided test at CONFIRM_ALPHA. The factor covers the serial dependence
     # that differencing introduces, for which the test halves the sample.
-    strength = math.atanh(min(0.99, max(0.05, abs(rho))))
+    value = engine.as_float(rho)
+    if value is None:
+        return MIN_CONFIRM_PAIRS
+    strength = math.atanh(min(0.99, max(0.05, abs(value))))
     return int(min(MAX_CONFIRM_PAIRS, max(
         MIN_CONFIRM_PAIRS, math.ceil(2 * (((1.645 + 1.282) / strength) ** 2 + 3)),
     )))
@@ -203,16 +211,20 @@ def confirmation_params(question, finding, now=None):
     """Freeze what was found, so that later data can only pass or fail it."""
     metrics = finding.get("metrics") or {}
     params = question.get("params") or {}
-    rho = metrics.get("strongest_rho")
+    rho = engine.as_float(metrics.get("strongest_rho"))
     if rho is None or not params.get("driver") or not params.get("response"):
         return None
     driver, response = dict(params["driver"]), dict(params["response"])
     if question["analysis"] == "timed_association":
-        step, lag = float(metrics["step_seconds"]), int(metrics["strongest_lag_steps"])
+        step = engine.as_float(metrics.get("step_seconds"))
+        lag = engine.as_int(metrics.get("strongest_lag_steps"))
     else:
-        step, lag = 86400.0, int(metrics["strongest_lag_days"])
+        step = 86400.0
+        lag = engine.as_int(metrics.get("strongest_lag_days"))
         if metrics.get("driver_hours"):
             driver["hours"] = metrics["driver_hours"]
+    if step is None or step <= 0 or lag is None:
+        return None
     return {
         "driver": driver, "response": response,
         "step_seconds": step, "lag_steps": lag, "expected_rho": rho,
@@ -250,21 +262,44 @@ def confirm_association(ctx):
     found_at = engine.parse_moment(params.get("found_at"))
     if found_at is None:
         raise ValueError("a confirmation needs the time of the discovery")
-    step, lag = float(params["step_seconds"]), int(params["lag_steps"])
-    expected, needed = float(params["expected_rho"]), int(params["required_pairs"])
+    step = engine.as_float(params.get("step_seconds"))
+    lag = engine.as_int(params.get("lag_steps"))
+    expected = engine.as_float(params.get("expected_rho"))
+    needed = engine.as_int(params.get("required_pairs"))
+    if step is None or step <= 0:
+        raise ValueError("a confirmation needs a finite positive step")
+    if lag is None:
+        raise ValueError("a confirmation needs a finite lag")
+    if expected is None:
+        raise ValueError("a confirmation needs a finite expected correlation")
+    if needed is None or needed < 1:
+        raise ValueError("a confirmation needs a positive required_pairs count")
     daily = step == 86400.0
+    now = ctx.get("now") or engine.utcnow()
+    today = now.date() if isinstance(now, dt.datetime) else now
     series = []
     for name in ("driver", "response"):
         spec = dict(params[name])
         source = dict(spec.get("source") or {})
-        source["limit" if source.get("kind") == "sqlite" else "max_lines"] = CONFIRM_MAX_LINES
+        kind = str(source.get("kind") or "journal")
+        # Only observations recorded after the discovery count, so the read is
+        # time-filtered instead of capped by a fixed number of tail rows.
+        source["not_before"] = found_at.isoformat()
+        if kind == "sqlite":
+            source["limit"] = None
+        else:
+            source.pop("max_lines", None)
+            source["max_bytes"] = max(
+                engine.as_int(source.get("max_bytes"), 0) or 0, CONFIRM_MAX_BYTES,
+            )
         spec["source"] = source
         if daily:
-            # The first whole day after the discovery is the first new day.
+            # The first whole day after the discovery is the first new day,
+            # and today's still-partial day never decides the test.
             series.append({
                 dt.date.fromisoformat(day).toordinal(): value
                 for day, value in analyses.load_daily(ctx, spec).items()
-                if day > found_at.date().isoformat()
+                if found_at.date().isoformat() < day < today.isoformat()
             })
         else:
             series.append(binned(channel_points(ctx, spec, after=found_at), step,
@@ -306,7 +341,9 @@ def settle_original(connection, question, finding):
     if question.get("analysis") != "confirm_association" \
             or finding.get("verdict") != engine.VERDICT_NOT_MATERIAL:
         return
-    original = int((question.get("params") or {}).get("original_question") or 0)
+    original = engine.as_int(
+        (question.get("params") or {}).get("original_question"), 0,
+    ) or 0
     connection.execute(
         "UPDATE findings SET status='refuted', updated_at=? WHERE question_id=? AND status='open'",
         (engine.iso_now(), original),
@@ -352,9 +389,32 @@ def notebook(connection):
 def scan_running_experiments(connection, context, limits=None):
     """Pair the channels of running experiments that overlap in time."""
     limits = dict(engine.DEFAULT_BUDGET, **(limits or {}))
+    deadline = limits.get("deadline_monotonic")
+    deadline_value = None if deadline is None else engine.as_float(deadline)
+    max_checks = engine.as_int(
+        context.get("max_pair_checks") or limits.get("max_pair_checks") or 2000,
+        2000,
+    )
+    if max_checks is None or max_checks < 0:
+        max_checks = 2000
+
+    def expired():
+        if deadline is None:
+            return False
+        if deadline_value is None:
+            return True
+        return time.monotonic() >= deadline_value
+
+    if expired():
+        return []
     channels = []
-    for path in analyses.journal_paths(context.get("journal_dirs"), int(limits["max_files"])):
-        records = analyses.read_journal(path, max_lines=int(limits["max_lines"]))
+    for path in analyses.journal_paths(
+        context.get("journal_dirs"),
+        engine.as_int(limits.get("max_files"), 12) or 12,
+    ):
+        records = analyses.read_journal(
+            path, max_lines=engine.as_int(limits.get("max_lines"), 400) or 400,
+        )
         moments = [m for m in (analyses.record_moment(r) for r in records) if m]
         if len(moments) < MIN_STEP_PAIRS or not 0 < typical_step(moments) <= MAX_STEP_SECONDS:
             continue
@@ -372,24 +432,41 @@ def scan_running_experiments(connection, context, limits=None):
                 "window": (min(moments), max(moments)),
             })
     raised = []
+    budget = engine.as_int(
+        context.get("max_new_pairs") or limits.get("max_new_pairs") or 2, 2,
+    )
+    if budget is None or budget < 0:
+        budget = 0
+    known = {row["fingerprint"] for row in connection.execute(
+        "SELECT fingerprint FROM questions"
+    )}
+    checked = 0
     for index, second in enumerate(channels):
         for first in channels[:index]:
-            if len(raised) >= int(context.get("max_new_pairs") or 2):
+            if len(raised) >= budget or expired():
                 return raised
             if min(first["window"][1], second["window"][1]) <= \
                     max(first["window"][0], second["window"][0]):
                 continue
+            params = {name: {key: channel[key] for key in ("source", "key", "label")}
+                      for name, channel in (("driver", first), ("response", second))}
+            # A growing record can show what a short one could not.
+            params["min_interval_seconds"] = 3600
+            claim = f"{first['label']} and {second['label']} are related"
+            fingerprint = engine.question_fingerprint(
+                second["subject"], "timed_association", params,
+            )
+            if fingerprint in known:
+                continue
+            if checked >= max_checks:
+                return raised
+            checked += 1
             question = engine.open_question(
-                connection, second["subject"],
-                f"{first['label']} and {second['label']} are related",
-                "timed_association",
-                {name: {key: channel[key] for key in ("source", "key", "label")}
-                 for name, channel in (("driver", first), ("response", second))}
-                # A growing record can show what a short one could not.
-                | {"min_interval_seconds": 3600},
+                connection, second["subject"], claim, "timed_association", params,
                 source=engine.SOURCE_SIGNAL,
                 origin=f"timed:{first['name']}~{second['name']}", priority=45,
             )
+            known.add(fingerprint)
             if question.get("created"):
                 raised.append(question)
     return raised

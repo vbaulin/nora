@@ -31,6 +31,10 @@ observe for days
 
 ## Useful Skills
 
+> **Proposed interfaces.** Skill names listed here are application interfaces;
+> only those present under `skills/` ship in this repository. Build and
+> validate the rest before using them in tasks.
+
 - `monitor_summary`: compact trend evidence.
 - `validate_skill`: checks draft skill structure and safety.
 - `promote_skill`: installs trusted learned skills.

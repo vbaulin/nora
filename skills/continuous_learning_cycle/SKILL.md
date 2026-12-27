@@ -31,6 +31,7 @@ returns:
   - status
   - final_state
   - next_action
+  - partial_cycles
 ---
 # continuous_learning_cycle Skill
 
@@ -76,6 +77,17 @@ Output JSON:
   "next_action": "continue_learning" | "objective_met" | "manual_review_needed"
 }
 ```
+
+## Status and failures
+- A capture/setup failure preserves `status: "error"` with the failing cycle and
+  `partial_state`; it is never overwritten as `cycle_complete`, and the skill
+  exits nonzero.
+- If inference fails after a successful capture, the cycle is recorded as
+  `partial_success` and the loop continues so later cycles can still learn.
+  If every cycle is only partial, the final status is `partial_success` and the
+  skill exits nonzero.
+- Completed runs report `cycle_complete` (or `objective_met`) and include
+  `partial_cycles` when any cycle had failed inference.
 
 ## Learning Cycle
 1. **Capture**: Take picture using maix.camera (320x240 RGB888)

@@ -109,7 +109,9 @@ The current Task Runner status payload reports:
   executable;
 - task inventory from `/root/nano-os-agent/tasks` and
   `/root/.picoclaw/workspace/tasks`;
-- recent one-shot runs from `/tmp/nano-task-runner`;
+- recent one-shot runs from private per-run directories under
+  `/tmp/nano-task-runner/` (mode `0700`; each run has `task.yaml`, `meta.json`,
+  and `run.log`);
 - background PicoClaw cron jobs from
   `/root/.picoclaw/workspace/cron/jobs.json`;
 - artifacts from nano-os-agent, Vineyard Guard results, Telegram outbox,
@@ -121,10 +123,12 @@ Verified UI screenshot:
 
 ![nano-os-agent Task Runner Markdown preview](assets/picoclaw-nano-agent-md-preview.png)
 
-The web runner starts nano-os-agent in one-shot mode:
+The web runner creates a private run directory under
+`/tmp/nano-task-runner/<slug>-<random>/` (mode `0700`) containing the copied
+task, `meta.json`, and `run.log`, then starts nano-os-agent in one-shot mode:
 
 ```text
-/root/nano-os-agent/nano-os-agent --once /tmp/nano-task-runner/tasks/<run>.yaml
+/root/nano-os-agent/nano-os-agent --once /tmp/nano-task-runner/<slug>-<random>/task.yaml
 ```
 
 This keeps web-triggered operations journaled and bounded. The normal

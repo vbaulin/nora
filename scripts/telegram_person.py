@@ -21,11 +21,13 @@ never a number or a name, unless it has to ask which of several chats is meant.
 """
 
 import argparse
+import errno
 import json
 import os
 import re
-import shutil
+import stat
 import sys
+import tempfile
 import time
 
 
@@ -66,15 +68,113 @@ def env_values(lines):
     return values
 
 
+def _validate_settings_source(path):
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RuntimeError(f"settings file cannot be inspected: {path}: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise RuntimeError(f"settings file must not be a symlink: {path}")
+    if not stat.S_ISREG(info.st_mode):
+        raise RuntimeError(f"settings file must be a regular file: {path}")
+    return info
+
+
+def _read_source_bytes(path):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise RuntimeError(f"settings file must not be a symlink: {path}") from exc
+        raise
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError(f"settings file must be a regular file: {path}")
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = None
+            return handle.read()
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def _fsync_directory(directory):
+    try:
+        descriptor = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
+
+
+def _write_backup(path, data):
+    directory = os.path.dirname(os.path.abspath(path))
+    prefix = f"{os.path.basename(path)}.bak.{time.strftime('%Y%m%d_%H%M%S')}."
+    descriptor, backup = tempfile.mkstemp(prefix=prefix, dir=directory)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "wb") as handle:
+            descriptor = None
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(backup, 0o600)
+    except BaseException:
+        if descriptor is not None:
+            os.close(descriptor)
+        try:
+            os.unlink(backup)
+        except OSError:
+            pass
+        raise
+    return backup
+
+
 def write_private(path, text):
-    """Replace a settings file whole, readable by its owner only, keeping one copy of the old one."""
-    if os.path.exists(path):
-        shutil.copy2(path, f"{path}.bak.{time.strftime('%Y%m%d_%H%M%S')}")
-    temporary = f"{path}.new"
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(text)
-    os.replace(temporary, path)
+    """Replace a settings file whole, readable by its owner only, keeping one 0600 copy of the old one."""
+    path = os.fspath(path)
+    if not path or "\x00" in path:
+        raise RuntimeError("settings path must be a non-empty path")
+    existing = _validate_settings_source(path)
+    directory = os.path.dirname(os.path.abspath(path))
+    try:
+        dir_info = os.lstat(directory)
+    except OSError as exc:
+        raise RuntimeError(f"settings directory cannot be inspected: {directory}: {exc}") from exc
+    if stat.S_ISLNK(dir_info.st_mode) or not stat.S_ISDIR(dir_info.st_mode):
+        raise RuntimeError(f"settings directory must be a real directory: {directory}")
+    if existing is not None:
+        _write_backup(path, _read_source_bytes(path))
+        _fsync_directory(directory)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=directory,
+    )
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            descriptor = None
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+    _fsync_directory(directory)
 
 
 def set_env(lines, key, value):

@@ -54,6 +54,10 @@ This lets picoClaw ask useful questions:
 
 ## Useful Skills
 
+> **Proposed interfaces.** Skill names listed here are application interfaces;
+> only those present under `skills/` ship in this repository. Build and
+> validate the rest before using them in tasks.
+
 - `fermentation_phase_estimate`: lag/active/slow/complete phase from multimodal trends.
 - `bubble_rate_from_audio`: airlock or bubbling rhythm from microphone.
 - `bubble_rate_from_video`: visual airlock or surface bubble activity.

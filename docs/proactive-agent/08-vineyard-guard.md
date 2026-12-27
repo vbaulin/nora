@@ -267,15 +267,16 @@ engine. Neither defines the other; see
 
 ## Why copy the example manifest?
 
-The repository file
-[`config/vineyard-board.example.json`](https://github.com/vbaulin/nora/blob/main/config/vineyard-board.example.json)
-is a generic, version-controlled template. It should remain free of a real
-farm's GPS coordinates, identities, private notes, and credentials.
+The application repository's `board/config/vineyard-board.example.json` is a
+generic, version-controlled template. It should remain free of a real farm's
+GPS coordinates, identities, private notes, and credentials. This nora
+checkout does not contain the Vineyard Guard manifest schema or provisioner.
 
-For a disposable tutorial run:
+For a disposable tutorial run, copy it from the application repository's
+`board/` folder:
 
 ```bash
-cp config/vineyard-board.example.json /tmp/my-board.json
+cp board/config/vineyard-board.example.json /tmp/my-board.json
 ```
 
 Edit `/tmp/my-board.json`, not the template. This avoids leaking deployment
@@ -284,6 +285,8 @@ onto another board. For a persistent operator manifest, store it outside the
 checkout, for example `$HOME/.config/nano-os-agent/boards/my-board.json`.
 
 ## Provision a field identity
+
+From the application repository's `board/` folder:
 
 ```bash
 python3 scripts/provision_vineyard_sd.py \

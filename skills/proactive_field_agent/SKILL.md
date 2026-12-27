@@ -49,6 +49,15 @@ parameters:
   - name: notify_threshold
     type: integer
     default: 70
+  - name: only_notified
+    type: boolean
+    default: false
+  - name: option_id
+    type: string
+  - name: observed_at
+    type: string
+  - name: leaf_wet
+    type: boolean
   - name: topic
     type: string
   - name: limit
@@ -121,17 +130,30 @@ If required disease state is absent or stale, create an internal
   farmer to read or compare papers.
 - `next_research`: return the oldest queued research request.
 - `ingest_research`: store externally collected, source-attributed results.
-- `next_proposal`: return the highest-priority pending proposal.
+- `next_proposal`: return the highest-priority pending proposal. With
+  `only_notified: true`, return only the most recently notified proposal
+  (`notified_at IS NOT NULL`, ordered by `notified_at DESC, id DESC`); never
+  return a never-notified pending proposal for reply routing.
 - `proposal_context`: resolve a `PF-<id>` or the single active field-check,
-  operation-follow-up or weekly first-symptom proposal. Disease checks resolve
-  to their configured field and exact alert disease(s). General-operation
-  follow-ups resolve to `draft_operation`; treatment outcomes resolve to
-  `farmer-feedback-capture`. A weekly first-symptom question resolves to all
-  the fields it was put about, as a comma-separated `field`. It never writes.
-  If more than one field or disease is possible, return one localized
+  operation-follow-up, investigation, research or weekly first-symptom
+  proposal. Closed, internal and non-farmer proposals are rejected. Disease
+  checks resolve to their configured field and exact alert disease(s), and
+  field/disease filters run before the bounded candidate list is truncated.
+  General-operation follow-ups resolve to `draft_operation`; treatment outcomes
+  resolve to `farmer-feedback-capture`. A weekly first-symptom question resolves
+  to all the fields it was put about, as a comma-separated `field`. It never
+  writes. If more than one field or disease is possible, return one localized
   clarification question instead of guessing.
 - `record_decision`: record farmer `accepted`, `rejected`, `deferred` or
-  `corrected` feedback for a proposal.
+  `corrected` feedback for a farmer-facing proposal in an open state. Closed
+  or internal proposals are rejected. `option_id` must be one the farmer was
+  actually offered, and accepting an option-bearing proposal requires naming
+  the option; an invalid option writes nothing, and a research-finding option
+  is checked against the live finding before any decision is stored. Accepts
+  an optional `observed_at` event time for direct canopy observations and
+  stores both `observed_at` (preserving its local calendar date) and the reply
+  `recorded_at`; water/observation state is only completed after the field
+  database row and black-rot rerun succeed.
 - `draft_operation` / `record_operation`: structure and confirm general field
   operations such as pruning, mowing, soil work, irrigation, fertilization,
   cover-crop work or harvest. Treatments and disease inspections are redirected
@@ -206,11 +228,16 @@ at most once per six days from fresh observed `vineyard-season-climate`
 artifacts. It reports the climatic conditions experienced by named fields,
 month-to-month evolution, matched 30-day and prior-year comparisons when data
 coverage is adequate, and the berry measurements required to interpret actual
-ripening. It does not expose research-engine bookkeeping.
+ripening. Missing rain data is reported as unavailable rather than treated as
+zero rainfall. It does not expose research-engine bookkeeping.
 
-Outside the growing season `field_condition_result`, `leaf_wetness_research`
-and model investigations are not proposed, and a queued one that was never
-sent is closed with delivery status `out_of_season`. The season is the
+Outside the growing season `field_condition_result`, `leaf_wetness_research`,
+`field_check`, `scouting_evidence` and model investigations are not proposed,
+and a queued one that was never sent is closed with delivery status
+`out_of_season`. On a mixed-season board each field follows its own window:
+an out-of-season field is skipped and withdrawn while another field keeps the
+board active. The same per-field window governs the weekly first-symptom
+question and the first-symptom record lookback. The season is the
 application's own (`season_gate.py` in the field repository); the board is in
 season while any field is. `{"mode":"season"}` reports the board's window
 and, under `fields`, each field's own; `lead_days` opens the board's window
@@ -223,9 +250,13 @@ came out, and what remains open, using its own numbers. Options are ordered by
 cost: an observation the farmer can make for free comes first, a comparison
 with an existing peer board next, and hardware last. A hardware option is
 offered only when cheaper options accompany it, at most once per field per
-season, and never again after any refusal. Refusing is always an offered
-answer; a rejected proposal closes its subject for the season instead of
-returning after a short cooldown.
+season (including legacy `leaf_wetness_research` proposals and pre-season
+lookback to the previous season), and never again after any refusal. Refusing
+is always an offered answer; a rejected proposal closes its subject for the
+season instead of returning after a short cooldown.
+- `alert_calibration` counts only alerts that were not already covered by a
+  daily briefing, and after a threshold is raised it ignores alerts sent
+  before the raise so the same threshold decision is not proposed again.
 
 An external search is queued only for the question a local investigation could
 not settle, and it asks the scientific question, not a product question.
@@ -264,6 +295,10 @@ proposal when additional local computation is the only available next step.
 
 For `leaf_wetness_proxy`, a direct answer such as `sí, les fulles són
 mullades`, `están secas`, or `yes, wet` is itself the requested observation.
+The wet/dry parser accepts full `humit*`/`humid*`/`humed*` forms, common
+contractions and trailing negations, ignores unrelated idiom negations ("wet,
+no doubt"), scopes `sense`/`sin`/`without` to the claim it belongs to ("wet,
+sense pluja" is wet), and fails closed on mixed claims or negated dryness.
 Record it immediately with `option_id=same_day_canopy_check`, a timestamp and
 the farmer's exact note. Persist it to `leaf_wetness_observations`, rerun the
 black-rot model and local investigation, close the answered proposal and any
@@ -298,11 +333,19 @@ caused the outcome without stronger evidence.
 
 The notification path is `proactive-field-agent -> farmer-notify -> existing
 Telegram outbox/sender`. Alert proposals attach only plots belonging to the
-alert disease(s). If today's daily disease briefing already covers the same
-field and signal, notification is marked `skipped_covered`; the proposal stays
-in evidence memory without generating a duplicate Telegram message.
+alert disease(s). A media path must be a real regular file inside the field
+repository's `results/` directory (checked with lstat/realpath; symlinks and
+other file types are rejected), and is copied into the state delivery directory
+before `farmer-notify` sees it. The state root is passed to sender calls
+explicitly, so notifications work without ambient `NORA_STATE_DIR`; payloads
+never extend `NORA_TRUSTED_ROOTS` with arbitrary media parents. If today's
+daily disease briefing already covers the same field and signal, notification
+is marked `skipped_covered`; the proposal stays in evidence memory without
+generating a duplicate Telegram message.
 
-Bounded internet research stores source-attributed internal syntheses. The
+Bounded internet research stores source-attributed internal syntheses. A
+public source URL must use HTTPS and resolve only to global addresses; DNS
+failure, single-label/internal host names and non-HTTPS URLs are rejected. The
 board performs the field-specific comparison automatically; source lists and
 snippets never become proactive Telegram proposals. Search evidence does not
 become a treatment instruction, product selection, threshold change, hardware
@@ -339,17 +382,19 @@ treatments before it. Nobody volunteers those dates, so the board asks.
   oil spots this season?", with four example answers.
 - One message for the whole board, however many fields it has. It names the
   fields still open: `Vinya Nord (N1–N5)`, later `Vinya Nord (N1, N3–N5)`.
-- Every Monday inside the growing season of the field repository's
-  `season_gate`. A board that was off on Monday asks on the first day it runs
-  again, up to Thursday. A season that opens in the middle of a week is not a
-  missed Monday: the first question waits for the first Monday in season.
-  Outside the season, or when the season cannot be read, nothing is asked.
+- Every Monday inside the growing season of each field's own window in the
+  field repository's `season_gate`; only fields then in season are asked
+  about. A board that was off on Monday asks on the first day it runs again,
+  up to Thursday. A season that opens in the middle of a week is not a missed
+  Monday: the first question waits for the first Monday in season. Outside
+  the season, or when the season cannot be read, nothing is asked.
 - Every example can be sent back word for word and be kept. A record dated
   before the season is refused, so in the first days of a season the examples
   name its first day instead of "Tuesday" or a date three days back.
-- A field is no longer asked about once a first symptom of this season is on
-  record for it (`detected_mildew` or a grade above 0). When every field has
-  one, the question stops.
+- A field is no longer asked about once a first symptom of this season (from
+  its own lookback window before the field's season start) is on record for it
+  (`detected_mildew` or a grade above 0). When every in-season field has one,
+  the question stops.
 - It states no risk and predicts nothing.
 - `notifications.first_symptom_question: false` in the field repository's
   `agent_config.yaml` switches it off.
@@ -368,6 +413,9 @@ week's whether answered or not.
 - Web snippets are candidate evidence, never agronomic truth.
 - A proposal may ask for scouting, records, a sensor, or expert review. It must
   never claim that a treatment was applied or order an automatic application.
+- `profile_clarification` and `scouting_evidence` proposals are deliverable at
+  the default notification threshold; accepted `raise_alert_threshold`
+  decisions persist per-field thresholds used by later signal evaluation.
 - Hardware is a last option inside a finished investigation, never the answer
   to an open question, never offered alone, and never repeated after a refusal.
 - Product selection, dose and treatment recording remain the two-step

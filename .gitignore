@@ -1,4 +1,6 @@
 # Binaries
+/python3
+physics_dynamics.png
 nora
 nano-os-agent
 main_v2
@@ -35,6 +37,12 @@ telegram.env
 # Logs & OS
 *.log
 .DS_Store
+
+# Backups and local caches
+*.bak
+*.backup
+*.new
+.benchmarks/
 
 # Python
 __pycache__/

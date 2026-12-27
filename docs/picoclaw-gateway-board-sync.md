@@ -10,7 +10,7 @@ break `/api/pico/info` and `/ready`.
 
 ## Verified Board State
 
-Current validated boards (2026-08-01):
+Pre-PR deployment snapshot (validated boards, recorded 2026-08-01):
 
 ```text
 boards: two field boards on the local network
@@ -30,6 +30,11 @@ nano-os-agent checksum: c7ddc09b6d0e4dd7636a0726718b4a9ea4e37358cfea8e6e7ff06e3e
 dashboard password: <launcher-password>   (set on the board; not written in this repository)
 gateway init timezone: TZ=Europe/Madrid
 ```
+
+These checksums and version labels are a pre-PR deployment snapshot, not
+expected outputs of this PR's patches or rebuilds. In particular `nano-os-agent`
+and `skills/proactive_field_agent/run.py` changed in this PR; verify the
+embedded version string and re-record checksums after installing a new build.
 
 The three disease routes are independent:
 
@@ -79,7 +84,11 @@ cannot time out.
 
 ## Source Of Truth
 
-- Repo skills live in `skills/` for versioning and review.
+- Platform skills live in this repository's `skills/` for versioning and
+  review (`farmer_notify`, `observation_time`, `proactive_field_agent`,
+  `research_agent`, and the general hardware/research skills).
+- Application skills live in the Vineyard Guard application repository's
+  `board/skills/` folder, not in this repository.
 - Board canonical runtime skills live in `/root/nano-os-agent/skills/`.
 - PicoClaw discovers skills under `/root/.picoclaw/workspace/skills/`.
 - Do not maintain independent copied skills on the board. Use bind mounts from
@@ -92,38 +101,48 @@ The board init script is:
 /etc/init.d/S96picoclaw_skill_mounts
 ```
 
-It must run before the PicoClaw gateway. It bind-mounts the vineyard and
-farmer-facing skills, including:
+It must run before the PicoClaw gateway. It bind-mounts the platform and
+application skills installed on the board.
+
+Platform skills shipped in this repository:
+
+```text
+farmer_notify
+observation_time
+proactive_field_agent
+research_agent
+```
+
+Vineyard Guard application skills to bind from the application repository's
+`board/skills/` folder when installed:
 
 ```text
 daily_vineyard_briefing
 vineyard_disease_risk
 risk_alert_policy
 farmer_report_compose
-farmer_notify
 farmer_feedback_capture
-observation_time
 report_guard
 vineyard_guard_scheduler
 vineyard_model_explainer
 black_rot_risk
-proactive_field_agent
 ```
 
 Use underscore directory names on disk when the nano-os-agent skill directory
 already uses them. Inside each `SKILL.md`, `name:` must be hyphenated, for
 example `daily-vineyard-briefing`.
 
-## Vineyard Guard PicoClaw Patch
+## PicoClaw Source Patches
 
-The local source patch for the Vineyard Guard PicoClaw gateway runtime is:
+The current combined patch is
+`patches/sipeed-picoclaw-task-runner-tool-first.patch`. It supersedes the two
+historical patches below and already contains their hunks; use it for a fresh
+rebuild.
 
-```text
-patches/sipeed-picoclaw-structured-telegram.patch
-```
-
-It is intentionally small. Its purpose is to make Telegram and Pico channel
-turns tool-first for board/vineyard requests:
+The historical source patch for the Vineyard Guard PicoClaw gateway runtime is
+`patches/sipeed-picoclaw-structured-telegram.patch` (superseded). It is
+intentionally small. Its purpose is to make Telegram and Pico channel turns
+tool-first for board/vineyard requests:
 
 1. Force vineyard requests through the appropriate skill instead of session
    memory.
@@ -135,13 +154,8 @@ turns tool-first for board/vineyard requests:
 Do not replace this with broad application rewrites for the field board. The
 SG2002 board has limited RAM and should run stripped, static RISC-V binaries.
 
-The local source patch for the launcher runtime page is:
-
-```text
-patches/sipeed-picoclaw-runtime-dashboard.patch
-```
-
-It adds:
+The historical source patch for the launcher runtime page is
+`patches/sipeed-picoclaw-runtime-dashboard.patch` (superseded). It adds:
 
 - authenticated `GET /api/runtime/status`;
 - compatibility `GET /api/vineyard-guard/status`;
@@ -151,13 +165,8 @@ It adds:
   Goidanich checkout exists;
 - extension slots for future apps such as AdBlock.
 
-The local source patch for the tool-first gateway and Task Runner UI is:
-
-```text
-patches/sipeed-picoclaw-task-runner-tool-first.patch
-```
-
-It adds:
+The current combined source patch for the tool-first gateway and Task Runner UI
+is `patches/sipeed-picoclaw-task-runner-tool-first.patch`. It adds:
 
 - stricter board evidence requirements for chat and Telegram;
 - a finalization guard that refuses board/vineyard/hardware answers when no
@@ -200,19 +209,15 @@ git clone https://github.com/sipeed/picoclaw "$WORK"
 cd "$WORK"
 git checkout 49183d7e8daed0dba89ddbb6fcb60089401d9680
 git apply "$NORA/patches/sipeed-picoclaw-task-runner-tool-first.patch"
-git apply \
-  --include=pkg/commands/cmd_start.go \
-  --include=pkg/env.go \
-  --include=pkg/gateway/gateway.go \
-  "$NORA/patches/sipeed-picoclaw-structured-telegram.patch"
 ```
 
 The patch is tested against upstream commit
 `49183d7e8daed0dba89ddbb6fcb60089401d9680` (2026-07-23). The task-runner
 patch already contains the runtime dashboard and the agent-side
-structured-delivery changes. Apply only the three non-overlapping gateway
-files from the older structured Telegram patch; applying all three complete
-patches would duplicate hunks and fail.
+structured-delivery changes (and the structured-Telegram changes). Do not apply
+`sipeed-picoclaw-structured-telegram.patch` or
+`sipeed-picoclaw-runtime-dashboard.patch` afterwards: those are historical and
+superseded, and applying them would duplicate hunks and fail.
 
 Do not edit or downgrade upstream `go.mod`. Its pinned Go toolchain is part of
 the tested source. Use `GOTOOLCHAIN=auto` on the build host so Go downloads the
@@ -243,8 +248,8 @@ GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux GOARCH=riscv64 \
   -o /private/tmp/picoclaw-gateway-riscv64 ./cmd/picoclaw
 ```
 
-The verified deployed build for this change is a stripped, statically linked
-RISC-V ELF executable:
+The pre-PR verified deployed build is a stripped, statically linked RISC-V ELF
+executable:
 
 ```text
 /private/tmp/picoclaw-gateway-riscv64  240231327d8119beb1353dbb37c61a49a76f0236f015eac502de5485acab7607
@@ -256,9 +261,9 @@ also makes proactive proposal decisions fail closed: negated, conflicting, or
 field-outcome replies resolve proposal context and cannot be persisted as an
 acceptance.
 
-This checksum was verified after installation on both boards. Rebuilds may
-legitimately have a different checksum;
-verify the embedded version string and rerun the tests before installation.
+This pre-PR checksum was verified after installation on both boards (2026-08-01).
+Rebuilds may legitimately have a different checksum; verify the embedded
+version string and rerun the tests before installation.
 
 Build nano-os-agent from this repository when the web Task Runner is required:
 
@@ -364,7 +369,9 @@ names and never returns the key values. The keyless path retries the same
 bounded query against DuckDuckGo Lite when the HTML endpoint returns a
 challenge page or no parseable results.
 
-Current deployed checksums:
+Pre-PR deployed checksums (recorded 2026-08-01 before this PR's audit fixes;
+rebuilds will differ for the changed `nano-os-agent` and
+`proactive_field_agent/run.py`):
 
 ```text
 /root/nano-os-agent/nano-os-agent  c7ddc09b6d0e4dd7636a0726718b4a9ea4e37358cfea8e6e7ff06e3ed10a8415

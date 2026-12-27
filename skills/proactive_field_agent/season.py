@@ -38,6 +38,15 @@ def _day(value):
     return dt.date.today()
 
 
+def _window_day(value):
+    if not value:
+        return None
+    try:
+        return _day(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def board_season(repo_path, profiles, day=None, lead_days=0):
     """Season status of the board: active while any of its fields is.
 
@@ -56,11 +65,15 @@ def board_season(repo_path, profiles, day=None, lead_days=0):
             window = gate.active_season_window(today, None, {"metadata": metadata})
         except Exception:
             return {"active": True, "known": False, "day": today.isoformat()}
-        if window.get("start") and window.get("end"):
-            windows.append((window["start"], window["end"]))
+        if not isinstance(window, dict):
+            continue
+        start = _window_day(window.get("start"))
+        end = _window_day(window.get("end"))
+        if start and end:
+            windows.append((start, end))
             if profile.get("field_id"):
                 by_field[str(profile["field_id"])] = {
-                    "start": window["start"].isoformat(), "end": window["end"].isoformat(),
+                    "start": start.isoformat(), "end": end.isoformat(),
                 }
     if not windows:
         return {"active": True, "known": False, "day": today.isoformat()}

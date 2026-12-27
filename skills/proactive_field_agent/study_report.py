@@ -10,6 +10,7 @@ called unexplained, never guessed at.
 """
 
 import datetime as dt
+import math
 
 MONTHS = {
     "ca": ("gener", "febrer", "març", "abril", "maig", "juny", "juliol", "agost",
@@ -336,6 +337,8 @@ def number(value, digits=0):
         value = float(value)
     except (TypeError, ValueError):
         return "?"
+    if not math.isfinite(value):
+        return "?"
     if digits == 0 or value == int(value):
         return str(int(round(value)))
     return f"{value:.{digits}f}"
@@ -464,20 +467,38 @@ def of_disease(language, study):
     return name
 
 
+def _share(value):
+    try:
+        number_value = float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return number_value if math.isfinite(number_value) else 0.0
+
+
 def percent(share):
-    return number(max(0.0, min(100.0, 100.0 * float(share or 0.0))))
+    return number(max(0.0, min(100.0, 100.0 * _share(share))))
 
 
 def share_text(language, share):
     """"about 60% of the difference", or "practically all of it" from 95% up."""
     texts = TEXTS[lang_key(language)]
-    if float(share or 0.0) >= 0.95:
+    if _share(share) >= 0.95:
         return texts["share_all"]
     return texts["share_part"].format(share=percent(share))
 
 
 def value_range(values, digits, unit):
-    low, high = number(min(values), digits), number(max(values), digits)
+    numbers = []
+    for value in values or []:
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(parsed):
+            numbers.append(parsed)
+    if not numbers:
+        return "?"
+    low, high = number(min(numbers), digits), number(max(numbers), digits)
     return f"{low}{unit}" if low == high else f"{low}-{high}{unit}"
 
 
@@ -510,7 +531,7 @@ def cause_text(language, comparison, study, drivers, names, second_days):
     here, there = texts[f"here_{kind}"], texts[f"there_{kind}"]
     first, second = names
     leading = drivers[0] if drivers else None
-    if not leading or float(leading.get("explained_share") or 0.0) < 0.5:
+    if not leading or _share(leading.get("explained_share")) < 0.5:
         return None
     sides = leading.get("sides") or {}
     x = (sides.get(first) or {}).get("condition_days")
@@ -537,7 +558,7 @@ def secondary_cause(language, drivers):
     """A second replayed condition that closes at least a quarter of the gap."""
     key = lang_key(language)
     for extra in (drivers or [])[1:2]:
-        if extra.get("method") == "replay" and float(extra.get("explained_share") or 0.0) >= 0.25:
+        if extra.get("method") == "replay" and _share(extra.get("explained_share")) >= 0.25:
             noun = DRIVER_NOUNS[key].get(extra.get("name"))
             if noun:
                 return TEXTS[key]["also_replay"].format(
@@ -566,8 +587,15 @@ def period_causes(language, comparison, study, metrics, names):
     texts = TEXTS[key]
     lines = []
     replayed = False
+    def gap(period):
+        try:
+            value = float(period.get("gap_days") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        return abs(value) if math.isfinite(value) else 0.0
+
     material = [period for period in metrics.get("periods") or [] if period.get("material")]
-    material.sort(key=lambda period: -abs(float(period.get("gap_days") or 0.0)))
+    material.sort(key=gap, reverse=True)
     for period in material[:MAX_CAUSE_PERIODS]:
         day = parse_day(f"{period.get('period')}-01")
         sides = period.get("sides") or {}
@@ -737,7 +765,7 @@ def period_context(language, metrics):
     earlier = [
         f"{season.get('season')}: {number(season.get('value'))}"
         for season in (metrics.get("earlier_seasons") or [])[:4]
-        if season.get("days") and float(season.get("coverage") or 0) >= 0.8
+        if season.get("days") and _share(season.get("coverage")) >= 0.8
     ]
     if earlier:
         context.append(texts["vs_earlier"].format(items=", ".join(earlier)))
@@ -795,7 +823,7 @@ def extreme_lines(language, by_study):
         phrase = EXTREMES[key].get((study, direction)) if direction else None
         earlier = [
             season.get("value") for season in metrics.get("earlier_seasons") or []
-            if season.get("value") is not None and float(season.get("coverage") or 0) >= 0.8
+            if season.get("value") is not None and _share(season.get("coverage")) >= 0.8
         ]
         if not phrase or len(earlier) < MIN_RANGE_SEASONS:
             continue
@@ -836,7 +864,7 @@ def season_so_far(language, seasonal):
         start = start or current.get("start")
         earlier = [
             season.get("value") for season in metrics.get("earlier_seasons") or []
-            if season.get("value") is not None and float(season.get("coverage") or 0) >= 0.8
+            if season.get("value") is not None and _share(season.get("coverage")) >= 0.8
         ]
         digits = 1 if study == "mean_temperature" else 0
         unit = WEATHER_UNITS.get(study, "")

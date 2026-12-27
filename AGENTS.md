@@ -50,8 +50,9 @@ change is delivered; ongoing work belongs in a bounded executor task.
 ## Complete Instruction Loading
 
 Load every active skill into the discovery index; full skill bodies are read
-when the corresponding capability is used. Do not load `skills-old` as active
-capabilities. Keep each instruction file within 65,536 characters, the index
+when the corresponding capability is used. Load only active skill directories;
+do not load retired, disabled or backup skill folders. Keep each instruction
+file within 65,536 characters, the index
 within 65,536 characters and the complete runtime context within 131,072
 characters. Oversize input must fail explicitly, not drop trailing rules or
 skills. `PICOCLAW_CONTEXT_MAX_CHARS` can set a smaller positive budget; old
@@ -379,7 +380,7 @@ program.yaml  →  nano-os-agent (Go binary)  ←→  picoClaw (AI Assistant)
 - **program.yaml** — human-editable config. Goals, hypotheses, metrics, constraints. Never auto-modify.
 - **tasks/*.yaml** — experiment definitions. You generate these. Each runs a sequence of steps.
 - **skills/** — reusable capabilities with YAML frontmatter. Prefer compiled Go or native C/C++ helpers for mature long-running skills; use shell wrappers and Python mainly as adapters/prototypes.
-- **experiments.jsonl** — your lab notebook. Every task wraps metrics before/after → keep/discard verdict.
+- **experiments.jsonl** — your lab notebook. Every task wraps metrics before/after → keep/discard verdict. Its path resolves from `NORA_EVIDENCE_JOURNAL`, then `experiments.journal_path` in `program.yaml`, then the executor's state-directory default; the deployed board sets `/root/nano-os-agent/experiments.jsonl`.
 - **picoClaw Gateway** — the LLM brain. Call `http://127.0.0.1:18790/api/chat` when you need reasoning.
 
 ## Hardware Boundary Contract
@@ -420,6 +421,13 @@ Instead, wrap the operation as a task or skill so the executor records evidence.
 
 If picoClaw tries to use `run_shell` for these commands, nano-os-agent should
 reject the command and return the correct skill/tool route.
+
+The executor's MCP and federated HTTP listeners bind to loopback by default
+(`127.0.0.1:9600` and `127.0.0.1:9601`). Override them with `NORA_MCP_LISTEN`
+and `NORA_FEDERATED_LISTEN`. Binding a non-loopback address requires
+`NORA_API_TOKEN` (MCP request JSON `"token"`; federated HTTP
+`Authorization: Bearer <NORA_API_TOKEN>`) and the executor refuses to start
+without it. Loopback access requires no token.
 
 ## Constraints
 

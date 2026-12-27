@@ -1,7 +1,4 @@
 - id: vis_001
-  loops:
-    interval_sec: 60
-    max_iterations: 0
   name: Visual Truth Loop
   priority: 5
   status: pending
@@ -13,4 +10,8 @@
       parameters:
         skill_name: vision_state_sync
       timeout: 60
+      repeat:
+        interval_sec: 60
+        max_iterations: 0
+        continue_on_fail: true
   success_criteria: []

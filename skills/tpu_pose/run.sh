@@ -1,15 +1,16 @@
 #!/bin/sh
-BASE_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-SKILLS_DIR="$(dirname "$BASE_DIR")"
+# tpu_pose is not implemented: no pose keypoint decoder exists in this repository.
+exec python3 - <<'PY'
+import json
+import os
+import sys
 
-MODEL="${SKILL_MODEL_PATH:-/root/models/yolov8_pose_320.cvimodel}"
-IMAGE="${SKILL_IMAGE_PATH:-/tmp/capture.jpg}"
-THRESHOLD="${SKILL_THRESHOLD:-0.5}"
-
-if [ ! -x "$SKILLS_DIR/run_yolo/run.sh" ]; then
-    echo '{"status":"error","message":"run_yolo skill is not available"}'
-    exit 1
-fi
-
-printf '{"backend":"maix","model_family":"auto","model_path":"%s","image_path":"%s","threshold":%s}' \
-    "$MODEL" "$IMAGE" "$THRESHOLD" | "$SKILLS_DIR/run_yolo/run.sh"
+print(json.dumps({
+    "status": "error",
+    "error": "not_implemented",
+    "message": "tpu_pose is not implemented: run_yolo only returns object-detection boxes and cannot decode pose keypoints",
+    "model_path": os.environ.get("SKILL_MODEL_PATH", "/root/models/yolov8_pose_320.cvimodel"),
+    "image_path": os.environ.get("SKILL_IMAGE_PATH", "/tmp/capture.jpg"),
+}))
+sys.exit(1)
+PY

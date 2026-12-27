@@ -17,8 +17,10 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import statistics
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -30,36 +32,118 @@ MIN_SAMPLES = 12
 NEAR_CRITERION_FRACTION = 0.95
 LEVEL_SHIFT_MAD_MULTIPLE = 3.0
 GAP_INTERVAL_MULTIPLE = 3.0
+# When every timestamp is identical there is no interval to learn; this is the
+# fallback cadence used to tell a stopped source from a fresh batch.
+DEFAULT_INTERVAL_SECONDS = 3600.0
+# Reading a whole evidence window is bounded by bytes, and the result says
+# whether the bound was hit so callers never mistake truncation for absence.
+WINDOW_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _finite_int(value, default, minimum=None):
+    number = engine.as_int(value, default)
+    if number is None:
+        number = default
+    if minimum is not None:
+        number = max(minimum, number)
+    return number
+
+
+def _finite_float(value, default, minimum=None):
+    number = engine.as_float(value, default)
+    if number is None:
+        number = default
+    if minimum is not None:
+        number = max(minimum, number)
+    return number
 
 
 # ---------------------------------------------------------------------------
 # Reading evidence
 # ---------------------------------------------------------------------------
 
-def read_journal(path, max_lines=400, max_bytes=256 * 1024):
-    """Read the tail of a JSONL journal without loading the whole file."""
-    try:
-        with open(path, "rb") as handle:
-            handle.seek(0, os.SEEK_END)
-            size = handle.tell()
-            handle.seek(max(0, size - max_bytes))
-            data = handle.read(max_bytes)
-    except OSError:
-        return []
-    if size > max_bytes:
-        data = data.split(b"\n", 1)[-1]
+def _decode_journal_lines(data, max_lines=None):
     records = []
-    for line in data.decode("utf-8", "replace").splitlines()[-int(max_lines):]:
+    lines = data.decode("utf-8", "replace").splitlines()
+    if max_lines is not None:
+        limit = engine.as_int(max_lines, 0)
+        if limit is None or limit <= 0:
+            return []
+        lines = lines[-limit:]
+    for line in lines:
         line = line.strip()
         if not line:
             continue
         try:
-            item = json.loads(line)
+            item = engine.json_loads(line)
         except ValueError:
             continue
         if isinstance(item, dict):
             records.append(item)
     return records
+
+
+def read_journal(path, max_lines=400, max_bytes=256 * 1024):
+    """Read the tail of a JSONL journal without loading the whole file."""
+    lines_limit = engine.as_int(max_lines, 400)
+    if lines_limit is not None and lines_limit <= 0:
+        return []
+    byte_limit = _finite_int(max_bytes, 256 * 1024, 0)
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - byte_limit))
+            data = handle.read(byte_limit)
+    except OSError:
+        return []
+    if size > byte_limit:
+        data = data.split(b"\n", 1)[-1]
+    return chronological(_decode_journal_lines(data, lines_limit))
+
+
+def read_journal_window(path, not_before=None, not_after=None, max_bytes=WINDOW_MAX_BYTES,
+                        time_key=None):
+    """Read a bounded window of a JSONL journal.
+
+    Returns ``(records, truncated)``. ``truncated`` is true only when the byte
+    bound stopped the read before the window start; if the earliest decoded
+    record reaches or precedes ``not_before``, the whole window is covered even
+    though the file itself was larger than the byte bound.
+    """
+    byte_limit = _finite_int(max_bytes, WINDOW_MAX_BYTES, 0)
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - byte_limit))
+            data = handle.read(byte_limit)
+    except OSError:
+        return [], False
+    truncated = size > byte_limit
+    if truncated:
+        data = data.split(b"\n", 1)[-1]
+    records = _decode_journal_lines(data)
+    start = engine.parse_moment(not_before) if not_before is not None else None
+    end = engine.parse_moment(not_after) if not_after is not None else None
+    if truncated and start is not None:
+        decoded = [
+            moment for moment in (record_moment(record, time_key) for record in records)
+            if moment is not None
+        ]
+        if decoded and min(decoded) <= start:
+            truncated = False
+    filtered = []
+    for record in records:
+        moment = record_moment(record, time_key)
+        if moment is None:
+            continue
+        if start is not None and moment < start:
+            continue
+        if end is not None and moment > end:
+            continue
+        filtered.append(record)
+    return chronological(filtered, time_key), truncated
 
 
 def pluck(record, key):
@@ -88,9 +172,34 @@ def record_moment(record, time_key=None):
     return None
 
 
+def chronological(records, time_key=None):
+    """Stable chronological order; records without a timestamp keep file order at the end."""
+    decorated = []
+    for index, record in enumerate(records):
+        moment = record_moment(record, time_key)
+        decorated.append((moment, index, record))
+    timed = sorted(
+        (item for item in decorated if item[0] is not None),
+        key=lambda item: (item[0], item[1]),
+    )
+    untimed = [item for item in decorated if item[0] is None]
+    return [item[2] for item in timed + untimed]
+
+
+def _wall_moment(value):
+    moment = engine.parse_moment(value)
+    return moment.replace(tzinfo=None) if moment is not None else None
+
+
 def read_sqlite(path, table, columns, time_column=None, limit=2000, where=None,
-                where_values=(), not_after=None):
-    """Read selected columns from a local table, with identifier validation."""
+                where_values=(), not_after=None, not_before=None):
+    """Read selected columns from a local table, with identifier validation.
+
+    Time bounds are padded by one day in SQL and then checked on the wall
+    clock, so a timestamp stored with a local offset can name a date inside
+    the window while its UTC instant falls just outside it. The limit is
+    applied after that check, never to rows the padding added.
+    """
     names = [name for name in ([time_column] if time_column else []) + list(columns) if name]
     for name in [table] + names:
         if not IDENTIFIER.match(str(name)):
@@ -112,24 +221,69 @@ def read_sqlite(path, table, columns, time_column=None, limit=2000, where=None,
         if where:
             clauses = [item.strip() for item in re.split(r"\s+AND\s+", where, flags=re.I)]
             if not clauses or any(
-                not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\s*=\s*\?", item)
+                not re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_]*\s*=\s*"
+                    r"(?:\?|'[^']*'|-?\d+(?:\.\d+)?)",
+                    item,
+                )
                 for item in clauses
             ):
                 raise ValueError(f"unsafe filter: {where}")
             predicates.append(where)
+        if not_before is not None:
+            if not time_column or time_column not in available:
+                return []
+            moment = engine.parse_moment(not_before)
+            lower = (moment - dt.timedelta(days=1)).isoformat() if moment else str(not_before)
+            predicates.append(f"julianday({time_column}) >= julianday(?)")
+            bindings.append(lower)
         if not_after is not None:
             if not time_column or time_column not in available:
                 return []
+            moment = engine.parse_moment(not_after)
+            upper = (moment + dt.timedelta(days=1)).isoformat() if moment else str(not_after)
             predicates.append(f"julianday({time_column}) <= julianday(?)")
-            bindings.append(str(not_after))
+            bindings.append(upper)
         if predicates:
             query += " WHERE " + " AND ".join(predicates)
-        if time_column and time_column in available:
+        has_time_bounds = not_before is not None or not_after is not None
+        lower_wall = _wall_moment(not_before) if not_before is not None else None
+        upper_wall = _wall_moment(not_after) if not_after is not None else None
+        safe_limit = None
+        if limit is not None:
+            safe_limit = engine.as_int(limit, 2000)
+            if safe_limit is None:
+                safe_limit = 2000
+            safe_limit = max(0, safe_limit)
+        if safe_limit == 0:
+            rows = []
+        elif time_column and time_column in available:
             query += f" ORDER BY {time_column} DESC"
-        query += " LIMIT ?"
-        rows = connection.execute(query, bindings + [max(0, int(limit))]).fetchall()
-        if time_column and time_column in available:
+            if not has_time_bounds and safe_limit is not None:
+                query += " LIMIT ?"
+                bindings.append(safe_limit)
+            cursor = connection.execute(query, bindings)
+            if has_time_bounds:
+                rows = []
+                for row in cursor:
+                    wall = _wall_moment(row[time_column])
+                    if wall is None:
+                        continue
+                    if lower_wall is not None and wall < lower_wall:
+                        continue
+                    if upper_wall is not None and wall > upper_wall:
+                        continue
+                    rows.append(row)
+                    if safe_limit is not None and len(rows) >= safe_limit:
+                        break
+            else:
+                rows = cursor.fetchall()
             rows.reverse()
+        else:
+            if safe_limit is not None:
+                query += " LIMIT ?"
+                bindings.append(safe_limit)
+            rows = connection.execute(query, bindings).fetchall()
     finally:
         connection.close()
     return [dict(row) for row in rows]
@@ -164,18 +318,19 @@ def run_skill(name, params=None, timeout=60):
     runner = resolve_skill(name)
     if runner is None:
         raise ValueError(f"skill not installed: {name}")
+    timeout_value = _finite_float(timeout, 60.0, 0.001)
     proc = subprocess.run(
         [str(runner)],
         input=json.dumps(params or {}).encode("utf-8"),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        timeout=float(timeout), check=False,
+        timeout=timeout_value, check=False,
     )
     if proc.returncode != 0:
         raise ValueError(
             f"skill {name} failed: {proc.stderr.decode('utf-8', 'replace')[:200]}"
         )
     try:
-        return json.loads(proc.stdout.decode("utf-8", "replace") or "{}")
+        return engine.json_loads(proc.stdout.decode("utf-8", "replace") or "{}")
     except ValueError as exc:
         raise ValueError(f"skill {name} returned no JSON: {exc}")
 
@@ -187,10 +342,11 @@ def read_json_files(pattern, limit=40):
     recompute.
     """
     records = []
+    cap = _finite_int(limit, 40, 0)
     for path in sorted(Path().glob(pattern) if not os.path.isabs(pattern)
-                       else Path(os.sep).glob(pattern.lstrip(os.sep)))[:int(limit)]:
+                       else Path(os.sep).glob(pattern.lstrip(os.sep)))[:cap]:
         try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
+            loaded = engine.json_loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
         if isinstance(loaded, dict):
@@ -212,14 +368,21 @@ def load_records(source, limits=None):
     limits = limits or {}
     source = source or {}
     deadline = limits.get("deadline_monotonic")
+    deadline_value = None if deadline is None else engine.as_float(deadline)
 
     def remaining_timeout(requested):
         if deadline is None:
-            return float(requested)
-        remaining = float(deadline) - time.monotonic()
+            value = engine.as_float(requested, 60.0)
+            return max(0.001, value if value is not None else 60.0)
+        if deadline_value is None:
+            raise TimeoutError("research evidence budget exhausted")
+        remaining = deadline_value - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("research evidence budget exhausted")
-        return min(float(requested), remaining)
+        value = engine.as_float(requested, 60.0)
+        if value is None:
+            value = 60.0
+        return max(0.001, min(value, remaining))
 
     remaining_timeout(60)
     refresh = source.get("refresh")
@@ -231,10 +394,13 @@ def load_records(source, limits=None):
             remaining_timeout(60)
             refresh_error = f"{type(exc).__name__}: {exc}"[:300]
     kind = str(source.get("kind") or "journal")
+    record_limit = source.get("limit") if "limit" in source else limits.get("limit")
+    if record_limit is not None:
+        record_limit = engine.as_int(record_limit, None)
     if kind == "skill":
         payload = run_skill(
             source.get("name"), source.get("params") or {},
-            timeout=remaining_timeout(source.get("timeout") or 60),
+            timeout=remaining_timeout(source.get("timeout") if source.get("timeout") is not None else 60),
         )
         if isinstance(payload, dict) and payload.get("status") in {"error", "failed"}:
             raise ValueError(f"evidence skill failed: {payload.get('error') or payload['status']}")
@@ -243,37 +409,134 @@ def load_records(source, limits=None):
             records = [records]
         records = [item for item in (records or []) if isinstance(item, dict)]
     elif kind == "glob":
-        records = read_json_files(source.get("pattern") or "", int(source.get("limit") or 40))
+        cap = record_limit if record_limit is not None else 40
+        records = read_json_files(source.get("pattern") or "", cap)
     elif kind == "journal":
-        records = read_journal(
-            source.get("path"),
-            max_lines=int(source.get("max_lines") or limits.get("max_lines") or 400),
-        )
+        if source.get("not_before") is not None or source.get("not_after") is not None:
+            records, _ = read_journal_window(
+                source.get("path"),
+                not_before=source.get("not_before"),
+                not_after=source.get("not_after"),
+                max_bytes=_finite_int(
+                    source.get("max_bytes"), WINDOW_MAX_BYTES, 0,
+                ),
+                time_key=source.get("time_column") or source.get("time_key"),
+            )
+        else:
+            records = read_journal(
+                source.get("path"),
+                max_lines=_finite_int(
+                    source.get("max_lines") or limits.get("max_lines"),
+                    400, 0,
+                ),
+                max_bytes=_finite_int(source.get("max_bytes"), 256 * 1024, 0),
+            )
     elif kind == "sqlite":
+        if "limit" in source and source.get("limit") is None:
+            sqlite_limit = None
+        else:
+            sqlite_limit = _finite_int(
+                source.get("limit") if source.get("limit") is not None else 2000,
+                2000, 0,
+            )
         records = read_sqlite(
             source.get("path"), source.get("table"), source.get("columns") or [],
-            time_column=source.get("time_column"), limit=int(source.get("limit") or 2000),
+            time_column=source.get("time_column"), limit=sqlite_limit,
             where=source.get("where"), where_values=source.get("where_values") or (),
-            not_after=source.get("not_after"),
+            not_after=source.get("not_after"), not_before=source.get("not_before"),
         )
     elif kind == "inline":
         records = list(source.get("records") or [])
     else:
         raise ValueError(f"unsupported source kind: {kind}")
+    if kind != "sqlite" and (
+        source.get("not_before") is not None or source.get("not_after") is not None
+    ) and kind != "journal":
+        start = engine.parse_moment(source.get("not_before")) \
+            if source.get("not_before") is not None else None
+        end = engine.parse_moment(source.get("not_after")) \
+            if source.get("not_after") is not None else None
+        time_key = source.get("time_column") or source.get("time_key")
+        records = [
+            record for record in records
+            if (moment := record_moment(record, time_key)) is not None
+            and (start is None or moment >= start)
+            and (end is None or moment <= end)
+        ]
+    records = chronological(records, source.get("time_column") or source.get("time_key"))
+    if kind in {"skill", "inline"} and record_limit is not None:
+        records = records[:max(0, record_limit)]
     if refresh_error:
         records = [dict(item, _research_refresh_error=refresh_error) for item in records]
     return records
 
 
+def load_window_records(ctx, source, first_day, last_day, time_key=None):
+    """Read records inside a calendar-day window; returns (records, truncated)."""
+    source = dict(source or {})
+    context = ctx or {}
+    first_day = first_day if isinstance(first_day, dt.date) else dt.date.fromisoformat(str(first_day)[:10])
+    last_day = last_day if isinstance(last_day, dt.date) else dt.date.fromisoformat(str(last_day)[:10])
+    start = dt.datetime.combine(first_day, dt.time.min, tzinfo=dt.timezone.utc).isoformat()
+    end = dt.datetime.combine(
+        last_day + dt.timedelta(days=1), dt.time.min, tzinfo=dt.timezone.utc
+    ).isoformat()
+    refresh = source.get("refresh")
+    if isinstance(refresh, dict):
+        try:
+            load_records(refresh, context.get("limits"))
+        except Exception:
+            pass
+    kind = str(source.get("kind") or "journal")
+    truncated = False
+    column_time = time_key or source.get("time_column")
+    if kind == "sqlite":
+        records = read_sqlite(
+            source.get("path"), source.get("table"), source.get("columns") or [],
+            time_column=column_time, limit=None,
+            where=source.get("where"), where_values=source.get("where_values") or (),
+            not_before=start, not_after=end,
+        )
+    elif kind == "journal":
+        records, truncated = read_journal_window(
+            source.get("path"), not_before=start, not_after=end,
+            max_bytes=_finite_int(source.get("max_bytes"), WINDOW_MAX_BYTES, 0),
+            time_key=column_time,
+        )
+    elif kind == "inline":
+        records = list(source.get("records") or [])
+        start_moment, end_moment = engine.parse_moment(start), engine.parse_moment(end)
+        records = [
+            record for record in records
+            if (moment := record_moment(record, column_time)) is not None
+            and start_moment <= moment < end_moment
+        ]
+    else:
+        windowed = dict(source, not_before=start, not_after=end)
+        records = load_records(windowed, context.get("limits"))
+    records = [
+        record for record in records
+        if (moment := record_moment(record, column_time)) is not None
+        and moment.date() >= first_day and moment.date() <= last_day
+    ]
+    return records, truncated
+
+
 def numeric_series(records, key, time_key=None):
-    """Return [(moment_or_None, value)] for one numeric key, in record order."""
+    """Return [(moment_or_None, value)] for one numeric key, oldest first."""
     series = []
     for record in records:
         value = engine.as_float(pluck(record, key))
         if value is None:
             continue
         series.append((record_moment(record, time_key), value))
-    return series
+    timed = sorted(
+        ((moment, index, value) for index, (moment, value) in enumerate(series)
+         if moment is not None),
+        key=lambda item: (item[0], item[1]),
+    )
+    untimed = [value for moment, value in series if moment is None]
+    return [(moment, value) for moment, _, value in timed] + [(None, value) for value in untimed]
 
 
 def source_label(source):
@@ -338,6 +601,8 @@ def wall_test(values):
     samples than the one below it. A counter that happens to reach its highest
     value now and then has no such pile, and is not a finding.
     """
+    finite = [engine.as_float(value) for value in values]
+    values = [float(value) for value in finite if value is not None]
     if not values:
         return None
     top, bottom = max(values), min(values)
@@ -402,7 +667,7 @@ def threshold_materiality(ctx):
     if threshold is None or not lower_key or not upper_key:
         raise ValueError("threshold_materiality needs lower_key, upper_key and threshold")
     time_key = params.get("time_key")
-    tolerance = int(params.get("coverage_tolerance") or 2)
+    tolerance = max(0, _finite_int(params.get("coverage_tolerance"), 2))
     resolved_key = params.get("resolved_key")
 
     rows = []
@@ -417,6 +682,12 @@ def threshold_materiality(ctx):
             "upper": upper,
             "resolved": bool(pluck(record, resolved_key)) if resolved_key else False,
         })
+    timed = sorted(
+        ((row, index) for index, row in enumerate(rows) if row["moment"] is not None),
+        key=lambda item: (item[0]["moment"], item[1]),
+    )
+    untimed = [row for row in rows if row["moment"] is None]
+    rows = [row for row, _ in timed] + untimed
     series = [(row["moment"], row["lower"]) for row in rows]
     limitations = [
         "The upper bound is a worst-case construction, not a measurement.",
@@ -668,7 +939,8 @@ def source_disagreement(ctx):
         "first_beyond": exceeding[0] if exceeding else None,
     }
     share = len(exceeding) / len(shared)
-    if share < float(params.get("disagreement_share_limit") or 0.2):
+    share_limit = _finite_float(params.get("disagreement_share_limit"), 0.2, 0.0)
+    if share < share_limit:
         finding.update({
             "verdict": engine.VERDICT_NOT_MATERIAL, "confidence": 0.7,
             "headline": {"share": round(share, 2)},
@@ -704,7 +976,7 @@ def outcome_calibration(ctx):
     outcome_key = params.get("outcome_key") or "outcome"
     positive = {str(value).lower() for value in (params.get("positive_labels") or [])}
     negative = {str(value).lower() for value in (params.get("negative_labels") or [])}
-    response_days = float(params.get("response_days") or 7)
+    response_days = _finite_float(params.get("response_days"), 7.0, 0.0)
 
     alert_moments = sorted(
         moment for moment in (record_moment(record, time_key) for record in alerts) if moment
@@ -755,7 +1027,7 @@ def outcome_calibration(ctx):
         "negative": matched["negative"],
         "response_days": response_days,
     }
-    minimum = int(params.get("min_labels") or 4)
+    minimum = max(1, _finite_int(params.get("min_labels"), 4))
     if answered < minimum:
         finding.update({
             "verdict": engine.VERDICT_INSUFFICIENT, "confidence": 0.2,
@@ -820,11 +1092,20 @@ def data_gap(ctx):
     typical = median(intervals) if intervals else 0.0
     now = ctx.get("now") or engine.utcnow()
     silence = (now - moments[-1]).total_seconds()
-    expected = engine.as_float(params.get("expected_interval_seconds"), typical) or typical
+    configured = engine.as_float(params.get("expected_interval_seconds"))
+    if configured is not None and configured > 0:
+        expected = configured
+    elif typical > 0:
+        expected = typical
+    else:
+        # Identical timestamps carry no cadence; use a conservative default so
+        # an old batch is still noticed as stale rather than called healthy.
+        expected = DEFAULT_INTERVAL_SECONDS
     finding["metrics"] = {
         "records": len(moments),
         "typical_interval_seconds": round(typical, 1),
         "expected_interval_seconds": round(expected, 1),
+        "interval_inferred": typical > 0,
         "seconds_since_last_record": round(silence, 1),
         "last_record_at": moments[-1].isoformat(),
     }
@@ -914,6 +1195,8 @@ def haversine_km(first, second):
         lat2, lon2 = float(second[0]), float(second[1])
     except (TypeError, ValueError, IndexError):
         return None
+    if not all(math.isfinite(value) for value in (lat1, lon1, lat2, lon2)):
+        return None
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     delta_phi = math.radians(lat2 - lat1)
     delta_lambda = math.radians(lon2 - lon1)
@@ -936,9 +1219,9 @@ def neighbour_reports(ctx):
     source = params.get("events") or {}
     origin = params.get("origin")
     records = load_records(source, ctx.get("limits"))
-    window_days = float(params.get("window_days") or 14)
-    local_radius = float(params.get("local_radius_km") or 5.0)
-    regional_radius = float(params.get("regional_radius_km") or 15.0)
+    window_days = _finite_float(params.get("window_days"), 14.0, 0.0)
+    local_radius = _finite_float(params.get("local_radius_km"), 5.0, 0.0)
+    regional_radius = _finite_float(params.get("regional_radius_km"), 15.0, 0.0)
     accepted = {
         str(value).lower() for value in (params.get("accepted_labels") or [])
     }
@@ -1181,7 +1464,12 @@ def daily_window_series(records, key, time_key=None, hours=None, statistic="mean
     "last night" means to the person reading the result.
     """
     buckets = {}
-    start_hour, end_hour = (hours or (0, 23))
+    try:
+        start_hour, end_hour = (int(hours[0]), int(hours[1])) if hours else (0, 23)
+    except (TypeError, ValueError, IndexError):
+        start_hour, end_hour = 0, 23
+    start_hour = max(0, min(24, start_hour))
+    end_hour = max(0, min(24, end_hour))
     wraps = start_hour > end_hour
     for record in records:
         moment = record_moment(record, time_key)
@@ -1256,12 +1544,13 @@ def observed_records(ctx, spec):
     if now.tzinfo is None:
         now = now.replace(tzinfo=dt.timezone.utc)
     time_key = spec.get("time_key") or source.get("time_column")
+    if time_key:
+        source["time_column"] = time_key
     if source.get("kind") == "sqlite":
         source["columns"] = list(dict.fromkeys(
             list(source.get("columns") or []) + list(PROVENANCE_COLUMNS)
         ))
         if time_key:
-            source["time_column"] = time_key
             existing = engine.parse_moment(source.get("not_after"))
             source["not_after"] = min(now, existing).isoformat() if existing else now.isoformat()
     records = []
@@ -1366,12 +1655,25 @@ def lagged_association(ctx):
     params = ctx.get("params") or {}
     driver_spec = params.get("driver") or {}
     response_spec = params.get("response") or {}
-    lags = list(dict.fromkeys(int(value) for value in (params.get("lags") or DEFAULT_LAGS)))
-    if len(lags) > 32 or any(lag < 0 or lag > 365 for lag in lags):
+    raw_lags = params.get("lags") or DEFAULT_LAGS
+    if not isinstance(raw_lags, (list, tuple)):
+        raise ValueError("association lags must be a list of nonnegative integers")
+    lags = []
+    for value in raw_lags:
+        lag = engine.as_int(value, None)
+        if lag is None or lag < 0 or lag > 365:
+            raise ValueError(
+                "association needs at most 32 nonnegative lags, each at most 365 days"
+            )
+        if lag not in lags:
+            lags.append(lag)
+    if len(lags) > 32:
         raise ValueError("association needs at most 32 nonnegative lags, each at most 365 days")
-    minimum = int(params.get("min_pairs") or MIN_ASSOCIATION_PAIRS)
-    alpha = float(params.get("alpha") or ASSOCIATION_ALPHA)
-    min_rho = float(params.get("min_abs_rho") or MIN_ABS_RHO)
+    minimum = max(1, _finite_int(params.get("min_pairs"), MIN_ASSOCIATION_PAIRS))
+    alpha = _finite_float(params.get("alpha"), ASSOCIATION_ALPHA)
+    if alpha <= 0:
+        alpha = ASSOCIATION_ALPHA
+    min_rho = _finite_float(params.get("min_abs_rho"), MIN_ABS_RHO, 0.0)
 
     limitations = [
         "Precedence is not causation: a leading series may share a cause with the response, or proxy for it.",
@@ -1539,6 +1841,10 @@ def percentile(values, fraction):
     ordered = sorted(values)
     if not ordered:
         return None
+    fraction = engine.as_float(fraction, 0.5)
+    if fraction is None:
+        fraction = 0.5
+    fraction = max(0.0, min(1.0, fraction))
     position = max(0, min(len(ordered) - 1, int(round(fraction * (len(ordered) - 1)))))
     return ordered[position]
 
@@ -1557,15 +1863,18 @@ def relationship_forecast(ctx):
     """
     params = ctx.get("params") or {}
     driver_spec = params.get("driver") or {}
-    lag = int(params.get("lag_days") or 0)
+    lag = engine.as_int(params.get("lag_days"), 0) or 0
     evidence = params.get("relationship") or {}
     # A driver crosses its own 80th percentile on one day in five, so at that
     # level a warning fires most weeks and means nothing. Unusually high for
     # this site is what justifies interrupting somebody.
-    high_fraction = float(params.get("high_percentile") or 0.95)
-    lookback = int(params.get("lookback_days") or 3)
+    high_fraction = engine.as_float(params.get("high_percentile"), 0.95)
+    if high_fraction is None:
+        high_fraction = 0.95
+    high_fraction = max(0.0, min(1.0, high_fraction))
+    lookback = max(0, _finite_int(params.get("lookback_days"), 3))
     # A warning that arrives on the day it predicts is not a warning.
-    min_lead_days = int(params.get("min_lead_days") or 1)
+    min_lead_days = _finite_int(params.get("min_lead_days"), 1)
     now = ctx.get("now") or engine.utcnow()
     today = now.date()
 
@@ -1597,16 +1906,21 @@ def relationship_forecast(ctx):
     # relationship is still worth understanding, and understanding is a
     # legitimate place to stop: the board keeps relating the two facts and
     # says nothing about the future.
-    strength = abs(engine.as_float(evidence.get("rho"), 0.0) or 0.0)
-    samples = int(evidence.get("samples") or 0)
-    min_strength = float(params.get("min_forecast_rho") or MIN_FORECAST_RHO)
-    min_samples = int(params.get("min_forecast_samples") or MIN_FORECAST_SAMPLES)
+    reported_rho = engine.as_float(evidence.get("rho"))
+    strength = abs(reported_rho or 0.0)
+    samples = max(0, engine.as_int(evidence.get("samples"), 0) or 0)
+    min_strength = _finite_float(
+        params.get("min_forecast_rho"), MIN_FORECAST_RHO, 0.0,
+    )
+    min_samples = max(0, _finite_int(
+        params.get("min_forecast_samples"), MIN_FORECAST_SAMPLES,
+    ))
     if strength < min_strength or samples < min_samples:
         finding.update({
             "verdict": engine.VERDICT_NOT_MATERIAL,
             "confidence": 0.5,
             "metrics": {
-                "relationship_rho": evidence.get("rho"),
+                "relationship_rho": reported_rho,
                 "relationship_samples": samples,
                 "minimum_rho": min_strength,
                 "minimum_samples": min_samples,
@@ -1634,9 +1948,9 @@ def relationship_forecast(ctx):
         "high_percentile": high_fraction,
         "recent_days_checked": len(recent),
         "recent_crossings": crossings,
-        "relationship_rho": evidence.get("rho"),
-        "relationship_samples": evidence.get("samples"),
-        "confirmed_by_finding": evidence.get("finding_id"),
+        "relationship_rho": reported_rho,
+        "relationship_samples": samples,
+        "confirmed_by_finding": engine.as_int(evidence.get("finding_id"), None),
     }
     if not crossings:
         finding.update({
@@ -1670,7 +1984,7 @@ def relationship_forecast(ctx):
     })
     finding.update({
         "verdict": engine.VERDICT_MATERIAL,
-        "confidence": min(0.75, abs(float(evidence.get("rho") or 0.5))),
+        "confidence": min(0.75, abs(reported_rho)) if reported_rho is not None else 0.5,
         # One message per predicted day: the same crossing never re-reports.
         "headline": {"predicted_day": predicted_day},
         "open_question": params.get("open_question") or (
@@ -1706,7 +2020,7 @@ def baseline_deviation(ctx):
     records = load_records(source, ctx.get("limits"))
     # A record often dates its period rather than naming it: period_slice takes
     # the leading characters, so an ISO end date becomes its year.
-    period_slice = params.get("period_slice")
+    period_slice = engine.as_int(params.get("period_slice"), None)
     observations = {}
     period_records = {}
     for record in records:
@@ -1714,7 +2028,7 @@ def baseline_deviation(ctx):
         value = engine.as_float(pluck(record, key))
         if period is None or value is None or not math.isfinite(value):
             continue
-        label = str(period)[:int(period_slice)] if period_slice else str(period)
+        label = str(period)[:period_slice] if period_slice and period_slice > 0 else str(period)
         observations[label] = value
         period_records[label] = record
     current_period = str(params.get("current_period") or max(observations, default=""))
@@ -1722,7 +2036,7 @@ def baseline_deviation(ctx):
     start_key = params.get("match_period_start_key")
     end_key = params.get("match_period_end_key") or period_key
     require_coverage = bool(params.get("require_coverage"))
-    minimum_coverage = float(params.get("min_coverage_pct", 80))
+    minimum_coverage = _finite_float(params.get("min_coverage_pct"), 80.0)
     coverage_keys = params.get("coverage_keys") or ([params["coverage_key"]]
                                                  if params.get("coverage_key") else [])
 
@@ -1762,7 +2076,7 @@ def baseline_deviation(ctx):
             excluded[period] = reason
             observations.pop(period, None)
     periods = sorted(observations)
-    minimum = int(params.get("min_baseline") or 3)
+    minimum = max(1, _finite_int(params.get("min_baseline"), 3))
     limitations = [
         "A period unlike its predecessors is a description, not a cause.",
         "Comparability depends on the periods covering the same part of the season.",
@@ -1792,12 +2106,12 @@ def baseline_deviation(ctx):
     spread = mad(baseline)
     if spread > 0:
         deviations = abs(current - centre) / spread
-        threshold = float(params.get("deviation_threshold") or 3.0)
+        threshold = _finite_float(params.get("deviation_threshold"), 3.0)
         unusual = deviations > threshold
     else:
         scale = max(abs(centre), 1e-9)
         deviations = abs(current - centre) / scale
-        threshold = float(params.get("relative_threshold") or 0.25)
+        threshold = _finite_float(params.get("relative_threshold"), 0.25)
         unusual = deviations > threshold
     finding["metrics"] = {
         "metric": key,
@@ -1997,6 +2311,9 @@ def numeric_keys(records, limit=8):
 
 
 def journal_paths(directories, limit=12):
+    limit = max(0, _finite_int(limit, 12, 0))
+    if limit == 0:
+        return []
     paths = []
     for directory in directories or []:
         base = Path(directory)
@@ -2020,8 +2337,13 @@ def scan_journals(connection, context, limits=None):
     """
     limits = dict(engine.DEFAULT_BUDGET, **(limits or {}))
     raised = []
-    for path in journal_paths(context.get("journal_dirs"), int(limits["max_files"])):
-        records = read_journal(path, max_lines=int(limits["max_lines"]))
+    for path in journal_paths(
+        context.get("journal_dirs"),
+        _finite_int(limits.get("max_files"), 12, 0),
+    ):
+        records = read_journal(
+            path, max_lines=_finite_int(limits.get("max_lines"), 400, 0),
+        )
         if len(records) < 3:
             continue
         subject = path.stem
@@ -2036,10 +2358,11 @@ def scan_journals(connection, context, limits=None):
                 if (later - earlier).total_seconds() > 0
             ]
             typical = median(intervals) if intervals else 0.0
+            expected = typical if typical > 0 else DEFAULT_INTERVAL_SECONDS
             now = context.get("now") or engine.utcnow()
             # A fast instrument may pause for some seconds between two cycles.
-            quiet_after = max(60.0, typical * GAP_INTERVAL_MULTIPLE)
-            if typical > 0 and (now - moments[-1]).total_seconds() > quiet_after:
+            quiet_after = max(60.0, expected * GAP_INTERVAL_MULTIPLE)
+            if (now - moments[-1]).total_seconds() > quiet_after:
                 raised.append(engine.open_question(
                     connection, subject,
                     f"{path.name} stopped reporting at its usual interval",
@@ -2109,8 +2432,13 @@ def scan_feedback(connection, context, limits=None):
 def journal_series(context, limits):
     """Numeric channels in monitor journals, usable as drivers or responses."""
     series = []
-    for path in journal_paths(context.get("journal_dirs"), int(limits.get("max_files") or 12)):
-        records = read_journal(path, max_lines=int(limits.get("max_lines") or 400))
+    for path in journal_paths(
+        context.get("journal_dirs"),
+        _finite_int(limits.get("max_files") or 12, 12, 0),
+    ):
+        records = read_journal(
+            path, max_lines=_finite_int(limits.get("max_lines") or 400, 400, 0),
+        )
         days = {moment.date() for moment in map(record_moment, records) if moment}
         if len(days) < MIN_ASSOCIATION_PAIRS:
             # Shorter records are compared step by step (see experiments.py).
@@ -2134,6 +2462,7 @@ def _sqlite_sample(connection, table, limit):
     """Return a bounded table sample after validating its schema identifier."""
     if not IDENTIFIER.fullmatch(str(table or "")):
         return []
+    limit = _finite_int(limit, 400, 1)
     try:
         try:
             bounds = connection.execute(
@@ -2141,18 +2470,18 @@ def _sqlite_sample(connection, table, limit):
             ).fetchone()
         except sqlite3.Error:
             return [dict(row) for row in connection.execute(
-                f"SELECT * FROM {table} LIMIT ?", (int(limit),),
+                f"SELECT * FROM {table} LIMIT ?", (limit,),
             ).fetchall()]
         lower, upper, count = bounds[0], bounds[1], int(bounds[2] or 0)
-        if count <= int(limit) or lower is None or upper is None:
+        if count <= limit or lower is None or upper is None:
             rows = connection.execute(
-                f"SELECT * FROM {table} LIMIT ?", (int(limit),),
+                f"SELECT * FROM {table} LIMIT ?", (limit,),
             ).fetchall()
         else:
             # Indexed rowid slices preserve channels written in long blocks
             # without scanning through every preceding row as OFFSET does.
-            slices = min(5, int(limit))
-            per_slice = max(1, int(limit) // slices)
+            slices = min(5, limit)
+            per_slice = max(1, limit // slices)
             rows = []
             for index in range(slices):
                 start = round(lower + index * (upper - lower) / max(1, slices - 1))
@@ -2241,6 +2570,69 @@ def _category_values(rows, column, minimum):
     ]
 
 
+def _read_catalog_cache(path):
+    """Read a cache file without following symlinks."""
+    if path.parent.is_symlink():
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+            descriptor = None
+            loaded = engine.json_loads(handle.read(16 * 1024 * 1024))
+        return loaded if isinstance(loaded, dict) else None
+    except (OSError, ValueError):
+        return None
+    finally:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+
+def _write_catalog_cache(path, payload):
+    """Write a cache file atomically with a private, non-following create."""
+    try:
+        parent = path.parent
+        if parent.is_symlink():
+            return
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if path.is_symlink():
+            return
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".tmp", dir=str(parent),
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                descriptor = None
+                handle.write(json.dumps(payload, ensure_ascii=False))
+            os.chmod(temporary, 0o600)
+            if path.is_symlink():
+                return
+            os.replace(temporary, path)
+            temporary = None
+        finally:
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+    except (OSError, ValueError):
+        pass
+
+
 def discover_sqlite_series(catalog_source, limits=None):
     """Infer time-varying numeric series from an arbitrary SQLite schema.
 
@@ -2252,42 +2644,65 @@ def discover_sqlite_series(catalog_source, limits=None):
     where the schema cannot identify acquisition time or evidence origin.
     """
     limits = limits or {}
-    path = Path(str((catalog_source or {}).get("path") or ""))
+    catalog_source = catalog_source or {}
+    path = Path(str(catalog_source.get("path") or ""))
     if not path.is_file():
         return []
-    sample_limit = int(catalog_source.get("sample_rows") or limits.get("max_lines") or 400)
+    sample_limit = _finite_int(
+        catalog_source.get("sample_rows") or limits.get("max_lines"), 400, 0,
+    )
     sample_limit = max(MIN_ASSOCIATION_PAIRS, min(sample_limit, 1000))
-    max_tables = int(catalog_source.get("max_tables") or 32)
-    max_series = int(catalog_source.get("max_series") or 96)
-    read_limit = int(catalog_source.get("read_limit") or 4000)
+    max_tables = _finite_int(catalog_source.get("max_tables") or 32, 32, 1)
+    max_series = _finite_int(catalog_source.get("max_series") or 96, 96, 1)
+    read_limit = _finite_int(catalog_source.get("read_limit") or 4000, 4000, 1)
+    max_categories = _finite_int(
+        catalog_source.get("max_categories") or 32, 32, 1,
+    )
+    max_partitions = _finite_int(
+        catalog_source.get("max_partitions_per_table") or 32, 32, 1,
+    )
     try:
-        stat = path.stat()
+        file_stat = path.stat()
         cache_key = engine.digest({
             "catalog_version": 2,
-            "path": str(path), "size": stat.st_size,
-            "mtime_ns": stat.st_mtime_ns, "sample_limit": sample_limit,
+            "path": str(path), "size": file_stat.st_size,
+            "mtime_ns": file_stat.st_mtime_ns, "sample_limit": sample_limit,
             "max_tables": max_tables, "max_series": max_series,
             "read_limit": read_limit,
             "table_metadata": catalog_source.get("table_metadata") or {},
-            "max_categories": int(catalog_source.get("max_categories") or 32),
-            "max_partitions_per_table": int(
-                catalog_source.get("max_partitions_per_table") or 32
-            ),
+            "max_categories": max_categories,
+            "max_partitions_per_table": max_partitions,
             "include_tables": sorted(catalog_source.get("include_tables") or []),
             "exclude_tables": sorted(catalog_source.get("exclude_tables") or []),
         })
     except OSError:
         return []
-    cache_path = Path(str(catalog_source.get("cache_path") or (
-        f"/tmp/nora_research_catalog_{engine.digest(str(path))[:16]}.json"
-    )))
-    if catalog_source.get("cache", True):
-        try:
-            cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            if cached.get("key") == cache_key and isinstance(cached.get("series"), list):
-                return cached["series"]
-        except (OSError, ValueError, AttributeError):
-            pass
+    explicit_cache = catalog_source.get("cache_path")
+    cache_root = (
+        catalog_source.get("cache_root")
+        or catalog_source.get("state_dir")
+        or limits.get("cache_root")
+        or limits.get("state_dir")
+    )
+    if explicit_cache not in (None, ""):
+        cache_path = Path(str(explicit_cache))
+    elif cache_root not in (None, ""):
+        cache_path = Path(str(cache_root)) / "catalog-cache" / (
+            f"{engine.digest(str(path))[:16]}.json"
+        )
+    else:
+        # No caller/state-provided cache root: disable the cache rather than
+        # writing a predictable file into shared /tmp.
+        cache_path = None
+    use_cache = bool(catalog_source.get("cache", True)) and cache_path is not None
+    if use_cache:
+        cached = _read_catalog_cache(cache_path)
+        if (
+            isinstance(cached, dict)
+            and cached.get("key") == cache_key
+            and isinstance(cached.get("series"), list)
+        ):
+            return cached["series"]
     connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     connection.row_factory = sqlite3.Row
     discovered = []
@@ -2346,7 +2761,6 @@ def discover_sqlite_series(catalog_source, limits=None):
                 # Repeated low-cardinality values are candidate entity axes.
                 # This rule is based only on cardinality and replication; it
                 # knows nothing about fields, diseases, sensors or model names.
-                max_categories = int(catalog_source.get("max_categories") or 32)
                 if (
                     profile["temporal_ratio"] < 0.8
                     and profile["distinct"] >= 1
@@ -2383,7 +2797,6 @@ def discover_sqlite_series(catalog_source, limits=None):
                         for value in values
                     )
                     grouped.setdefault(marker, [values, 0])[1] += 1
-                max_partitions = int(catalog_source.get("max_partitions_per_table") or 32)
                 grouped_partitions = [
                     tuple(zip(dimensions, item[0]))
                     for _, item in sorted(
@@ -2495,20 +2908,22 @@ def discover_sqlite_series(catalog_source, limits=None):
         item.pop("_score", None)
         item.pop("_table", None)
         item.pop("_metric", None)
-    if catalog_source.get("cache", True):
-        try:
-            temporary = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
-            temporary.write_text(
-                json.dumps({"key": cache_key, "series": selected}, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            temporary.replace(cache_path)
-        except OSError:
-            pass
+    if use_cache:
+        _write_catalog_cache(cache_path, {"key": cache_key, "series": selected})
     return selected
 
 
 def catalog_series(context, limits):
+    context = context or {}
+    limits = dict(limits or {})
+    state_dir = (
+        context.get("state_dir")
+        or (context.get("params_in") or {}).get("state_dir")
+        or (context.get("limits") or {}).get("state_dir")
+        or limits.get("state_dir")
+    )
+    if state_dir not in (None, "") and not limits.get("state_dir"):
+        limits["state_dir"] = str(state_dir)
     series = []
     seen = set()
     for source in context.get("catalog_sources") or []:
@@ -2655,20 +3070,46 @@ def scan_series_pairs(connection, context, limits=None):
     result is remembered.
     """
     limits = dict(engine.DEFAULT_BUDGET, **(limits or {}))
+    deadline = limits.get("deadline_monotonic")
+    deadline_value = None if deadline is None else engine.as_float(deadline)
+    max_checks = _finite_int(
+        context.get("max_pair_checks") or limits.get("max_pair_checks") or 2000,
+        2000, 0,
+    )
+
+    def expired():
+        if deadline is None:
+            return False
+        if deadline_value is None:
+            return True
+        return time.monotonic() >= deadline_value
+
+    if expired():
+        return []
     retire_legacy_pair_questions(connection, context)
+    if expired():
+        return []
     declared = declared_provenance(context)
     catalogue = list(context.get("series") or [])
     catalogue.extend(catalog_series(context, limits))
+    if expired():
+        return []
     catalogue.extend(journal_series(context, limits))
     catalogue = [item for item in catalogue
                  if effective_provenance(item.get("source") or {}, declared) in OBSERVATION_KINDS]
     drivers = [item for item in catalogue if item.get("role") in {"driver", "both"}]
     responses = [item for item in catalogue if item.get("role") in {"response", "both"}]
-    budget = int(context.get("max_new_pairs") or 2)
+    budget = _finite_int(
+        context.get("max_new_pairs") or limits.get("max_new_pairs") or 2, 2, 0,
+    )
+    known = {row["fingerprint"] for row in connection.execute(
+        "SELECT fingerprint FROM questions"
+    )}
     raised = []
+    checked = 0
     for response in responses:
         for driver in drivers:
-            if len(raised) >= budget:
+            if len(raised) >= budget or expired():
                 return raised
             if not pair_eligible(driver, response, declared):
                 continue
@@ -2683,16 +3124,26 @@ def scan_series_pairs(connection, context, limits=None):
                               "window_label", "discover_time_windows") if key in response},
                 "lags": list(driver.get("lags") or response.get("lags") or DEFAULT_LAGS),
             }
-            question = engine.open_question(
-                connection,
-                response.get("subject") or context.get("subject") or "board",
+            subject = response.get("subject") or context.get("subject") or "board"
+            fingerprint = engine.question_fingerprint(
+                subject, "lagged_association", params,
+            )
+            if fingerprint in known:
+                continue
+            if checked >= max_checks:
+                return raised
+            checked += 1
+            claim = (
                 f"{driver.get('label') or driver['name']} precedes "
-                f"{response.get('label') or response['name']}",
-                "lagged_association", params,
+                f"{response.get('label') or response['name']}"
+            )
+            question = engine.open_question(
+                connection, subject, claim, "lagged_association", params,
                 source=engine.SOURCE_SIGNAL,
                 origin=f"pair:{driver['name']}->{response['name']}",
                 priority=40,
             )
+            known.add(fingerprint)
             if question.get("created"):
                 raised.append(question)
     return raised

@@ -28,6 +28,10 @@ capture every 15 minutes
 
 ## Useful Skills
 
+> **Proposed interfaces.** Skill names listed here are application interfaces;
+> only those present under `skills/` ship in this repository. Build and
+> validate the rest before using them in tasks.
+
 - `canopy_motion_index`: motion score from frame deltas.
 - `wind_from_grass`: estimates wind direction or intensity from movement.
 - `water_stress_color`: tracks dulling/yellowing.

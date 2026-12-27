@@ -16,6 +16,7 @@ parameters:
     type: string
     default: "error|fail|warn|cvi|sensor"
 returns:
+  - status
   - total_matches
   - errors
   - warnings
@@ -25,3 +26,7 @@ returns:
 # Dmesg Watcher
 Tail kernel ring buffer for errors, warnings, and cvitek-specific messages.
 Useful for diagnosing hardware initialization failures and driver issues.
+
+`lines` must be a non-negative integer and `filter` a valid regular
+expression. Output is JSON-encoded; if `dmesg` or the filter fails, the skill
+emits a `status: "error"` object and exits nonzero.

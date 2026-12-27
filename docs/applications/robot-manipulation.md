@@ -96,6 +96,10 @@ This is important because the LLM should design the mission, not push motors bli
 
 ## Useful Skills
 
+> **Proposed interfaces.** Skill names listed here are application interfaces;
+> only those present under `skills/` ship in this repository. Build and
+> validate the rest before using them in tasks.
+
 - `visual_servo_target`: target center and correction vector.
 - `actuate_pwm_position`: servo/PWM pose command.
 - `verify_action_effect`: before/after image comparison.

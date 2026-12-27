@@ -65,6 +65,10 @@ capture frame every 30-120 s
 
 ## Useful Skills
 
+> **Proposed interfaces.** Skill names listed here are application interfaces;
+> only those present under `skills/` ship in this repository. Build and
+> validate the rest before using them in tasks.
+
 - `microscope_capture`: fixed camera capture with exposure metadata.
 - `focus_quality_score`: Laplacian/contrast-based focus check.
 - `illumination_normalize`: flat-field and brightness correction.

@@ -13,6 +13,7 @@ import json
 import os
 import re
 import select
+import stat
 import sys
 import time
 from pathlib import Path
@@ -28,11 +29,27 @@ def channel_name(text):
 
 # --- Values the Linux kernel already presents as text files ---------------
 
+def _rooted_path(root, path):
+    raw = str(path or "")
+    if not raw or "\x00" in raw:
+        raise ValueError("invalid reader path")
+    rel = raw.lstrip("/")
+    parts = Path(rel).parts
+    if any(part in ("..", "") for part in parts):
+        raise ValueError(f"unsafe reader path: {path}")
+    root_path = Path(root).resolve()
+    target = root_path / rel
+    resolved = target.resolve()
+    if resolved != root_path and root_path not in resolved.parents:
+        raise ValueError(f"reader path escapes the root: {path}")
+    return resolved
+
+
 def read_files(spec, root="/"):
     """Each channel is one file with one number: value = (raw + offset) * scale."""
     values = {}
     for channel in spec["channels"]:
-        text = (Path(root) / channel["path"].lstrip("/")).read_text().strip()
+        text = _rooted_path(root, channel["path"]).read_text().strip()
         if channel.get("pattern"):
             found = re.search(channel["pattern"], text)
             if not found:
@@ -70,7 +87,10 @@ def parse_line(line, form):
 def serial_lines(path, baud, count=1, timeout=6.0):
     """Whole lines from a serial port, opened for reading only."""
     import termios
-    handle = os.open(path, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    flags = os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    handle = os.open(path, flags)
     try:
         speed = getattr(termios, f"B{int(baud)}")
         mode = termios.tcgetattr(handle)
@@ -147,7 +167,10 @@ CHIPS = {
 
 def i2c_exchange(path, address, command, wait, length):
     import fcntl
-    handle = os.open(path, os.O_RDWR)
+    flags = os.O_RDWR
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    handle = os.open(path, flags)
     try:
         fcntl.ioctl(handle, I2C_SLAVE, address)
         if command:
@@ -168,7 +191,12 @@ def read_i2c(spec, root="/"):
 
 def table_rows(path):
     """Rows of a CSV or JSONL file as dictionaries."""
-    text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    handle = os.open(str(path), flags)
+    with os.fdopen(handle, "r", encoding="utf-8-sig", errors="replace") as source:
+        text = source.read()
     if str(path).endswith(".jsonl"):
         rows = []
         for line in text.splitlines():
@@ -197,14 +225,25 @@ def table_values(row, time_column):
 
 
 def newest_file(pattern):
-    paths = sorted(glob.glob(pattern), key=os.path.getmtime)
+    paths = []
+    for path in glob.glob(pattern):
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and not os.path.islink(path):
+            paths.append(path)
     if not paths:
         raise ValueError(f"no file matches {pattern}")
+    paths.sort(key=os.path.getmtime)
     return paths[-1]
 
 
 def read_table(spec, root="/"):
-    rows = table_rows(newest_file(spec["path"]))
+    pattern = str(spec.get("path") or "")
+    if not pattern or "\x00" in pattern or ".." in Path(pattern).parts:
+        raise ValueError("unsafe table path")
+    rows = table_rows(newest_file(pattern))
     if not rows:
         raise ValueError("the table has no rows yet")
     return table_values(rows[-1], spec.get("time_column"))

@@ -374,9 +374,10 @@ One cycle is bounded by questions, seconds, files and lines:
 {"mode":"cycle","max_questions":3,"max_seconds":20,"max_files":12,"max_lines":400}
 ```
 
-`tasks/029_autonomous_research_cycle.yaml` runs one every fifteen minutes and
-journals the result. The defaults are sized so the research never competes with
-sampling on a 256 MB board.
+`tasks/029_autonomous_research_cycle.yaml` (once changed from
+`status: template` to `pending`) runs one every fifteen minutes and journals
+the result. The defaults are sized so the research never competes with sampling
+on a 256 MB board.
 
 ## Asking a person
 
@@ -384,8 +385,19 @@ A finding that reaches a human arrives with its numbers, with options ordered
 by cost, and with "nothing for now" as a legitimate answer. The engine records
 the reply:
 
+First list the stored findings and use the `id` and `options` of the finding
+you mean; finding ids depend on which studies have already run:
+
 ```bash
-printf '%s' '{"mode":"record_decision","state_dir":"/tmp/nora-demo/state","finding_id":1,"decision":"accepted","option_id":"check_source","watch":true,"note":"probe is capped at 100"}' | ./skills/research_agent/run.sh
+printf '%s' '{"mode":"findings","state_dir":"/tmp/nora-demo/state","limit":5}' \
+  | ./skills/research_agent/run.sh
+```
+
+In the fresh quickstart, finding `2` is `light_probe` / `ceiling_saturation`
+with options `check_source` and `deeper_analysis`, so a decision on it is:
+
+```bash
+printf '%s' '{"mode":"record_decision","state_dir":"/tmp/nora-demo/state","finding_id":2,"decision":"accepted","option_id":"check_source","watch":true,"note":"probe is capped at 100"}' | ./skills/research_agent/run.sh
 ```
 
 An acceptance may arm a **watch**: a future action a human confirmed once. When

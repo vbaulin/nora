@@ -29,6 +29,10 @@ learn baseline for several days
 
 ## Useful Skills
 
+> **Proposed interfaces.** Skill names listed here are application interfaces;
+> only those present under `skills/` ship in this repository. Build and
+> validate the rest before using them in tasks.
+
 - `machine_state_classifier`: off/idle/running/error.
 - `indicator_led_reader`: LED status decoding.
 - `analog_gauge_reader`: needle angle estimation.

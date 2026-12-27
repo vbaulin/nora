@@ -30,6 +30,10 @@ periodic low-cost system snapshot
 
 ## Useful Skills
 
+> **Proposed interfaces.** Skill names listed here are application interfaces;
+> only those present under `skills/` ship in this repository. Build and
+> validate the rest before using them in tasks.
+
 - `audio_event_detect`: RMS/peak/spectral trigger.
 - `scene_change_after_sound`: visual confirmation.
 - `sensor_fusion_snapshot`: memory, thermal, video, I2C, dmesg.

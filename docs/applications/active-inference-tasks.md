@@ -1,6 +1,8 @@
 # Active Inference Tasks
 
-Yes, the board can run active-inference-style tasks. The practical version is a local loop:
+The board can run active-inference-style tasks as a design pattern. The skill
+interfaces named below are proposed and are not shipped in this repository yet.
+The practical version is a local loop:
 
 ```text
 observe -> update belief -> score possible actions -> act -> observe again
@@ -93,7 +95,11 @@ loop:
   stop when confidence is high or budget is exhausted
 ```
 
-## Useful Skills
+## Useful Skills (Proposed)
+
+> **Not shipped.** None of these six skills exist in `skills/` in this
+> repository. They are interfaces to implement and validate before using the
+> task shape below.
 
 - `belief_state_update`: updates a small JSON belief from observation metrics.
 - `policy_score`: scores candidate actions by expected information gain, goal progress, and cost.
@@ -104,7 +110,10 @@ loop:
 
 ## Task Shape
 
-```yaml
+Illustrative shape only (not executable until the proposed
+`active_inference_loop` skill exists):
+
+```text
 - id: active_center_target
   name: "Center target with active inference"
   priority: 8
@@ -113,7 +122,7 @@ loop:
     - id: active_loop
       action: call_skill
       parameters:
-        skill_name: active_inference_loop
+        # call the active-inference loop skill you implement and validate
         belief_path: /tmp/beliefs/target_centering.json
         action_set: /root/policies/pan_tilt_actions.json
         preferred_state:

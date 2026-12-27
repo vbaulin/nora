@@ -198,7 +198,7 @@ Run the focused tests with:
 
 ```bash
 python3 -m unittest discover -s tests -p 'test_proactive_field_agent.py'
-python3 -m unittest discover -s tests -p 'test_vineyard_guard_cron.py'
+python3 -m unittest discover -s tests -p 'test_proactive_investigations.py'
 ```
 
 The tests cover stale-data blocking, proposal deduplication, non-executing

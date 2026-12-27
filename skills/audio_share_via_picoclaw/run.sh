@@ -1,3 +1,4 @@
 #!/bin/sh
-# Audio sharing skill - when local audio fails, use picoclaw
-echo "{\"status\": \"ready\", \"message\": \"Audio sharing via picoclaw prepared\", \"note\": \"Local audio access failed, will use picoclaw for capture and sharing\"}"
+# audio_share_via_picoclaw is a placeholder; it does not capture or share audio.
+echo '{"status":"unsupported","message":"audio_share_via_picoclaw is a placeholder and does not capture or share audio","note":"picoClaw must coordinate host-side audio capture and sharing"}'
+exit 1

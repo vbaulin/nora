@@ -17,3 +17,6 @@ returns:
 # CPU Benchmark
 Simple integer arithmetic benchmark for RISC-V C906 core.
 Measure baseline compute performance and detect frequency throttling.
+
+`SKILL_ITERATIONS` must be a non-negative integer; invalid values return a
+JSON error and exit nonzero.

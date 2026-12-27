@@ -1,63 +1,85 @@
 #!/bin/sh
 # camera_init/run.sh — Initialize CSI camera sensor
 # Environment inputs: SKILL_METHOD (auto|sensor_test|manual)
-# PLACEHOLDER: Update paths when actual binaries are deployed
 
-METHOD="${SKILL_METHOD:-auto}"
-SENSOR_BOUND=false
-VIDEO_DEV="none"
-METHOD_USED="none"
+# Prepend the board SDK libraries so sensor_test also works standalone.
+SDK_LIBS="/root/libs_patch/tpu_sdk_libs:/root/libs_patch/lib:/root/libs_patch/middleware_v2:/root/libs_patch/middleware_v2_3rd:/root/libs_patch:/root/libs_patch/opencv:/lib:/lib64"
+LD_LIBRARY_PATH="$SDK_LIBS${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH
 
-check_sensor() {
-    if grep -q 'DevID' /proc/cvitek/vi 2>/dev/null; then
-        SENSOR_BOUND=true
-        return 0
-    fi
-    return 1
-}
+exec python3 - <<'PY'
+import json
+import os
+import subprocess
+import sys
+import time
 
-check_video() {
-    if [ -e /dev/video0 ]; then
-        VIDEO_DEV="/dev/video0"
-    fi
-}
+METHOD = os.environ.get("SKILL_METHOD", "auto")
 
-# Already bound?
-if check_sensor; then
-    check_video
-    METHOD_USED="already_bound"
-    echo '{"sensor_bound": true, "video_device": "'"$VIDEO_DEV"'", "method_used": "already_bound", "status": "ok"}'
-    exit 0
-fi
 
-# Method 1: sensor_test binary
-if [ "$METHOD" = "auto" ] || [ "$METHOD" = "sensor_test" ]; then
-    SENSOR_BIN=""
-    for p in /root/sensor_test /usr/bin/sensor_test /opt/bin/sensor_test; do
-        if [ -x "$p" ]; then
-            SENSOR_BIN="$p"
+def emit(payload, code):
+    print(json.dumps(payload))
+    sys.exit(code)
+
+
+def sensor_bound():
+    try:
+        with open("/proc/cvitek/vi", errors="ignore") as handle:
+            return "DevID" in handle.read()
+    except OSError:
+        return False
+
+
+def video_device():
+    return "/dev/video0" if os.path.exists("/dev/video0") else "none"
+
+
+def success(method_used):
+    emit({
+        "sensor_bound": True,
+        "video_device": video_device(),
+        "method_used": method_used,
+        "status": "ok",
+    }, 0)
+
+
+if METHOD not in ("auto", "sensor_test", "manual"):
+    emit({
+        "sensor_bound": False,
+        "video_device": video_device(),
+        "method_used": METHOD,
+        "status": "error",
+        "error": "method must be auto, sensor_test or manual",
+    }, 1)
+
+if sensor_bound():
+    success("already_bound")
+
+if METHOD in ("auto", "sensor_test"):
+    for path in ("/root/sensor_test", "/usr/bin/sensor_test", "/opt/bin/sensor_test"):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            try:
+                subprocess.run([path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            except Exception:
+                pass
+            time.sleep(1)
+            if sensor_bound():
+                success("sensor_test")
             break
-        fi
-    done
-    if [ -n "$SENSOR_BIN" ]; then
-        $SENSOR_BIN 2>&1 || true
-        sleep 1
-        if check_sensor; then
-            check_video
-            echo '{"sensor_bound": true, "video_device": "'"$VIDEO_DEV"'", "method_used": "sensor_test", "status": "ok"}'
-            exit 0
-        fi
-    fi
-fi
 
-# Method 2: Check if driver just needs time
-sleep 2
-if check_sensor; then
-    check_video
-    echo '{"sensor_bound": true, "video_device": "'"$VIDEO_DEV"'", "method_used": "delayed_check", "status": "ok"}'
-    exit 0
-fi
+time.sleep(2)
+if sensor_bound():
+    success("delayed_check")
 
-# Failed
-check_video
-echo '{"sensor_bound": false, "video_device": "'"$VIDEO_DEV"'", "method_used": "'"$METHOD"'", "status": "error", "error": "sensor_test binary not found or sensor init failed"}'
+emit({
+    "sensor_bound": False,
+    "video_device": video_device(),
+    "method_used": METHOD,
+    "status": "error",
+    "error": (
+        "sensor is not bound; manual method only re-checks the sensor and does not run sensor_test"
+        if METHOD == "manual"
+        else "sensor_test binary not found or sensor init failed"
+    ),
+}, 1)
+PY

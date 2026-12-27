@@ -14,6 +14,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -158,6 +160,22 @@ class SignalScanTest(ResearchTestCase):
         connection = self.connection()
         raised = ANALYSES.scan_journals(connection, self.context())
         self.assertIn("data_gap", [item["analysis"] for item in raised])
+
+    def test_duplicate_timestamp_old_batch_is_stale(self):
+        moment = (self.now - dt.timedelta(days=10)).isoformat()
+        path = self.write_journal("batch.jsonl", [
+            {"timestamp": moment, "value": index} for index in range(5)
+        ])
+        connection = self.connection()
+        raised = ANALYSES.scan_journals(connection, self.context())
+        self.assertIn("data_gap", [item["analysis"] for item in raised])
+        finding = ANALYSES.data_gap({
+            "now": self.now,
+            "params": {"source": {"kind": "journal", "path": str(path)}},
+        })
+        self.assertEqual(finding["verdict"], ENGINE.VERDICT_MATERIAL)
+        self.assertTrue(finding["headline"]["stale"])
+        self.assertEqual(finding["metrics"]["typical_interval_seconds"], 0.0)
 
 
 class CycleTest(ResearchTestCase):
@@ -373,6 +391,29 @@ class BacklogSchedulingTest(ResearchTestCase):
                     connection, registry, self.context(), signature="same",
                 )["skipped"])
                 connection.close()
+
+    def test_a_failed_store_does_not_abort_the_remaining_investigations(self):
+        connection = self.connection()
+        self.question(connection, "first")
+        self.question(connection, "second")
+        real = ENGINE.store_finding
+        failed = [False]
+
+        def flaky(connection_arg, finding):
+            if finding.get("subject") == "first" and not failed[0]:
+                failed[0] = True
+                raise RuntimeError("store failed")
+            return real(connection_arg, finding)
+
+        analysis = lambda ctx: {"method": "m", "verdict": ENGINE.VERDICT_MATERIAL}
+        with mock.patch.object(ENGINE, "store_finding", side_effect=flaky):
+            result = ENGINE.cycle(
+                connection, {"probe": analysis}, self.context(),
+                signature="same", budget={"max_questions": 2},
+            )
+        self.assertEqual(len(result["investigated"]), 2)
+        self.assertIn("error", result["investigated"][0])
+        self.assertIsNotNone(result["investigated"][1].get("id"))
 
     def test_existing_investigations_run_before_slow_scanners(self):
         connection = self.connection()
@@ -692,7 +733,7 @@ class DecisionAndWatchTest(ResearchTestCase):
     def test_an_accepted_watch_fires_once_when_the_pattern_returns(self):
         connection = self.connection()
         finding = self.open_finding(connection)
-        ENGINE.record_decision(connection, finding["id"], "accepted", option_id="observe")
+        ENGINE.record_decision(connection, finding["id"], "accepted", option_id="check_source")
         ENGINE.arm_watch(connection, finding["subject"], finding["analysis"])
         repeat = ENGINE.store_finding(connection, {
             "subject": finding["subject"], "analysis": finding["analysis"],
@@ -707,7 +748,10 @@ class DecisionAndWatchTest(ResearchTestCase):
         connection = self.connection()
         finding = self.open_finding(connection)
         for _ in range(2):
-            ENGINE.record_decision(connection, finding["id"], "rejected")
+            ENGINE.record_external_decision(
+                connection, finding["subject"], finding["analysis"], "rejected",
+                note="not now", source="adapter",
+            )
         alerts = self.write_journal("alerts.jsonl", [
             {"timestamp": (self.now - dt.timedelta(days=day)).isoformat()}
             for day in (30, 25, 20, 15, 10)
@@ -733,6 +777,235 @@ class DecisionAndWatchTest(ResearchTestCase):
         self.assertEqual(calibration["verdict"], ENGINE.VERDICT_MATERIAL)
         self.assertEqual(calibration["metrics"]["confirmed"], 0)
         self.assertEqual(calibration["metrics"]["negative"], 5)
+
+    def test_an_option_not_offered_by_the_finding_is_rejected(self):
+        connection = self.connection()
+        finding = self.open_finding(connection)
+        self.assertEqual(
+            ENGINE.option_ids(finding),
+            {"check_source", ENGINE.DEEPER_ANALYSIS_OPTION},
+        )
+        for decision in ENGINE.DECISIONS:
+            with self.assertRaises(ValueError):
+                ENGINE.record_decision(
+                    connection, finding["id"], decision,
+                    option_id="not_an_offered_option",
+                )
+        self.assertEqual(
+            connection.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], 0,
+        )
+        self.assertEqual(
+            ENGINE.finding_by_id(connection, finding["id"])["status"], "open",
+        )
+        self.assertEqual(
+            len(ENGINE.list_questions(connection, status=ENGINE.QUESTION_OPEN)), 1,
+        )
+
+    def test_accepting_a_finding_with_options_requires_an_offered_option(self):
+        connection = self.connection()
+        finding = self.open_finding(connection)
+        for option_id in (None, ""):
+            with self.assertRaises(ValueError):
+                ENGINE.record_decision(
+                    connection, finding["id"], "accepted", option_id=option_id,
+                )
+        self.assertEqual(
+            connection.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], 0,
+        )
+        stored = ENGINE.record_decision(
+            connection, finding["id"], "accepted", option_id="check_source",
+        )
+        self.assertEqual(stored["status"], "accepted")
+        row = connection.execute(
+            "SELECT decision, option_id FROM decisions ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        self.assertEqual(
+            (row["decision"], row["option_id"]), ("accepted", "check_source"),
+        )
+
+    def test_accepting_a_finding_without_options_needs_no_option(self):
+        connection = self.connection()
+        finding = ENGINE.store_finding(connection, {
+            "subject": "bench", "analysis": "probe", "scope": "no-options",
+            "claim": "c", "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
+            "headline": {"k": 1}, "options": [],
+        })
+        stored = ENGINE.record_decision(connection, finding["id"], "accepted")
+        self.assertEqual(stored["status"], "accepted")
+        with self.assertRaises(ValueError):
+            ENGINE.record_decision(
+                connection, finding["id"], "accepted", option_id="invented",
+            )
+
+    def test_an_unknown_decision_is_rejected(self):
+        connection = self.connection()
+        finding = self.open_finding(connection)
+        with self.assertRaises(ValueError):
+            ENGINE.record_decision(
+                connection, finding["id"], "maybe", option_id="check_source",
+            )
+        self.assertEqual(
+            connection.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], 0,
+        )
+        self.assertIsNone(ENGINE.record_decision(connection, 999999, "rejected"))
+
+    def test_closed_refuted_and_superseded_findings_are_refused_before_writes(self):
+        connection = self.connection()
+        finding = self.open_finding(connection)
+        for status in ("closed", "refuted", "superseded", "retired", "accepted", "declined"):
+            ENGINE.mark_finding(connection, finding["id"], status)
+            before = connection.execute("SELECT COUNT(*) FROM decisions").fetchone()[0]
+            with self.assertRaises(ValueError):
+                ENGINE.record_decision(
+                    connection, finding["id"], "rejected", option_id="check_source",
+                )
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], before,
+            )
+            self.assertEqual(ENGINE.finding_by_id(connection, finding["id"])["status"], status)
+        # A finding already answered by the API cannot be answered again.
+        fresh = ENGINE.store_finding(connection, {
+            "subject": "bench", "analysis": "probe", "scope": "deferred-then-accepted",
+            "claim": "c", "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
+            "options": [{"id": "check_source"}], "headline": {"fresh": 1},
+        })
+        ENGINE.record_decision(connection, fresh["id"], "deferred")
+        self.assertEqual(ENGINE.finding_by_id(connection, fresh["id"])["status"], "deferred")
+        stored = ENGINE.record_decision(
+            connection, fresh["id"], "accepted", option_id="check_source",
+        )
+        self.assertEqual(stored["status"], "accepted")
+        with self.assertRaises(ValueError):
+            ENGINE.record_decision(connection, fresh["id"], "rejected")
+
+
+class DecisionModeValidationTest(ResearchTestCase):
+    def open_finding(self, connection):
+        random.seed(3)
+        self.write_journal("light.jsonl", [
+            {
+                "timestamp": (self.now - dt.timedelta(minutes=(60 - index) * 10)).isoformat(),
+                "lux": min(100.0, round(random.gauss(88, 14), 1)),
+            }
+            for index in range(60)
+        ])
+        question = ENGINE.open_question(
+            connection, "light", "lux piles up against its maximum", "ceiling_saturation",
+            {"source": {"kind": "journal", "path": str(self.journals / "light.jsonl")},
+             "key": "lux"},
+        )
+        finding = ENGINE.run_question(
+            connection, question, ANALYSES.BUILTIN_ANALYSES, self.context(),
+        )
+        connection.close()
+        return finding
+
+    def test_record_decision_mode_rejects_a_nonexistent_option_with_json_error(self):
+        finding = self.open_finding(self.connection())
+        payload = {
+            "mode": "record_decision",
+            "state_dir": str(self.root / "state"),
+            "finding_id": finding["id"],
+            "decision": "accepted",
+            "option_id": "not_an_offered_option",
+            "watch": True,
+        }
+        proc = subprocess.run(
+            [str(SKILL / "run.sh")],
+            input=json.dumps(payload).encode("utf-8"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr.decode("utf-8", "replace"))
+        result = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(result["status"], "error")
+        self.assertIn("not_an_offered_option", result["error"])
+        connection = self.connection()
+        self.assertEqual(
+            connection.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], 0,
+        )
+        self.assertEqual(
+            ENGINE.finding_by_id(connection, finding["id"])["status"], "open",
+        )
+        self.assertEqual(ENGINE.armed_watches(connection), [])
+        connection.close()
+
+    def test_record_decision_mode_reports_a_closed_finding_as_json_error(self):
+        finding = self.open_finding(self.connection())
+        connection = self.connection()
+        ENGINE.mark_finding(connection, finding["id"], "refuted")
+        connection.close()
+        payload = {
+            "mode": "record_decision",
+            "state_dir": str(self.root / "state"),
+            "finding_id": finding["id"],
+            "decision": "accepted",
+            "option_id": "check_source",
+            "watch": True,
+        }
+        proc = subprocess.run(
+            [str(SKILL / "run.sh")],
+            input=json.dumps(payload).encode("utf-8"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr.decode("utf-8", "replace"))
+        result = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(result["status"], "error")
+        self.assertIn("refuted", result["error"])
+        connection = self.connection()
+        self.assertEqual(
+            connection.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], 0,
+        )
+        self.assertEqual(
+            ENGINE.finding_by_id(connection, finding["id"])["status"], "refuted",
+        )
+        self.assertEqual(ENGINE.armed_watches(connection), [])
+        connection.close()
+
+    def test_record_decision_mode_rejects_missing_option_when_accepting(self):
+        finding = self.open_finding(self.connection())
+        payload = {
+            "mode": "record_decision",
+            "state_dir": str(self.root / "state"),
+            "finding_id": finding["id"],
+            "decision": "accepted",
+        }
+        proc = subprocess.run(
+            [str(SKILL / "run.sh")],
+            input=json.dumps(payload).encode("utf-8"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, check=False,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr.decode("utf-8", "replace"))
+        result = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(result["status"], "error")
+        self.assertIn("option_id", result["error"])
+        connection = self.connection()
+        self.assertEqual(
+            connection.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], 0,
+        )
+        self.assertEqual(
+            ENGINE.finding_by_id(connection, finding["id"])["status"], "open",
+        )
+        connection.close()
+
+    def test_record_decision_mode_keeps_the_worked_example_behavior(self):
+        finding = self.open_finding(self.connection())
+        result = self.run_skill({
+            "mode": "record_decision",
+            "state_dir": str(self.root / "state"),
+            "finding_id": finding["id"],
+            "decision": "accepted",
+            "option_id": "check_source",
+            "watch": True,
+            "note": "probe is capped at 100",
+        })
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["option_id"], "check_source")
+        self.assertIsNotNone(result["watch"])
+        self.assertEqual(result["finding"]["finding_id"], finding["id"])
+        self.assertEqual(
+            result["finding"]["options"],
+            ["check_source", ENGINE.DEEPER_ANALYSIS_OPTION],
+        )
 
 
 class AdapterFeedbackTest(ResearchTestCase):
@@ -1130,6 +1403,79 @@ class DiscoveryTest(ResearchTestCase):
         ).fetchone()
         self.assertEqual(row["status"], ENGINE.QUESTION_CLOSED)
 
+    def test_closed_pairs_are_skipped_without_rewriting(self):
+        connection = self.connection()
+        context = self.context(series=self.catalogue(), max_new_pairs=5)
+        raised = ANALYSES.scan_series_pairs(connection, context)
+        self.assertEqual(len(raised), 2)
+        for question in raised:
+            ENGINE.mark_question(connection, question["id"], status=ENGINE.QUESTION_CLOSED)
+        before = connection.total_changes
+        self.assertEqual(ANALYSES.scan_series_pairs(connection, context), [])
+        self.assertEqual(connection.total_changes, before)
+
+    def test_expired_deadline_stops_pair_scanning_without_writes(self):
+        connection = self.connection()
+        context = self.context(series=self.catalogue(), max_new_pairs=5)
+        before = connection.total_changes
+        raised = ANALYSES.scan_series_pairs(
+            connection, context, {"deadline_monotonic": time.monotonic() - 1},
+        )
+        self.assertEqual(raised, [])
+        self.assertEqual(connection.total_changes, before)
+
+    def test_known_pairs_do_not_starve_new_pairs_beyond_the_check_budget(self):
+        connection = self.connection()
+        response = {
+            "name": "c", "role": "response", "subject": "field",
+            "source": {"kind": "inline", "records": []}, "key": "z",
+            "label": "response c",
+        }
+        known_drivers = [
+            {"name": f"d{index}", "role": "driver", "subject": "weather",
+             "source": {"kind": "inline", "records": []}, "key": f"k{index}",
+             "label": f"driver {index}"}
+            for index in range(5)
+        ]
+        first = ANALYSES.scan_series_pairs(
+            connection,
+            self.context(series=known_drivers + [response], max_new_pairs=10),
+        )
+        self.assertEqual(len(first), 5)
+        new_driver = {
+            "name": "d5", "role": "driver", "subject": "weather",
+            "source": {"kind": "inline", "records": []}, "key": "k5",
+            "label": "driver 5",
+        }
+        second = ANALYSES.scan_series_pairs(
+            connection,
+            self.context(
+                series=known_drivers + [new_driver, response],
+                max_new_pairs=1, max_pair_checks=1,
+            ),
+        )
+        self.assertEqual(len(second), 1)
+        self.assertTrue(second[0]["origin"].startswith("pair:d5->"))
+
+    def test_non_finite_pair_scanner_budget_and_deadline_do_not_bypass(self):
+        connection = self.connection()
+        context = self.context(series=self.catalogue(), max_new_pairs=5)
+        before = connection.total_changes
+        for deadline in (float("nan"), float("inf")):
+            self.assertEqual(
+                ANALYSES.scan_series_pairs(
+                    connection, context, {"deadline_monotonic": deadline},
+                ),
+                [],
+            )
+        malformed = self.context(
+            series=self.catalogue(), max_new_pairs=float("nan"),
+            max_pair_checks=float("inf"),
+        )
+        raised = ANALYSES.scan_series_pairs(connection, malformed)
+        self.assertEqual(len(raised), 2)
+        self.assertEqual(connection.total_changes, before + 2)
+
 
 class SchemaDiscoveryTest(ResearchTestCase):
     """Unseen board schemas become candidate series without a domain list."""
@@ -1196,16 +1542,58 @@ class SchemaDiscoveryTest(ResearchTestCase):
 
     def test_unchanged_schema_catalogue_is_reused_from_tmpfs(self):
         path = self.database()
+        cache = self.root / "catalog-cache.json"
         source = {
             "kind": "sqlite_catalog", "path": str(path), "max_series": 32,
-            "cache_path": str(self.root / "catalog-cache.json"),
+            "cache_path": str(cache),
         }
         first = ANALYSES.discover_sqlite_series(source)
+        self.assertTrue(cache.is_file())
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
         with mock.patch.object(
             ANALYSES, "_sqlite_sample", side_effect=AssertionError("cache was not reused"),
         ):
             second = ANALYSES.discover_sqlite_series(source)
         self.assertEqual(second, first)
+
+    def test_catalogue_cache_defaults_to_state_dir_and_refuses_symlinks(self):
+        path = self.database()
+        state = self.root / "state"
+        context = {
+            "state_dir": str(state),
+            "journal_dirs": [],
+            "catalog_sources": [{
+                "kind": "sqlite_catalog", "path": str(path), "max_series": 16,
+            }],
+        }
+        first = ANALYSES.catalog_series(context, {})
+        self.assertTrue(first)
+        cache_dir = state / "catalog-cache"
+        cached_files = list(cache_dir.glob("*.json"))
+        self.assertEqual(len(cached_files), 1)
+        cache = cached_files[0]
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+        payload = json.loads(cache.read_text(encoding="utf-8"))
+        payload["series"] = [{"name": "poisoned", "role": "both", "subject": "x",
+                              "source": {"kind": "inline", "records": []},
+                              "key": "x", "label": "poisoned"}]
+        victim = self.root / "victim.json"
+        victim.write_text(json.dumps(payload), encoding="utf-8")
+        cache.unlink()
+        cache.symlink_to(victim)
+        second = ANALYSES.catalog_series(context, {})
+        self.assertTrue(second)
+        self.assertNotIn("poisoned", [item["name"] for item in second])
+        self.assertEqual(json.loads(victim.read_text(encoding="utf-8")), payload)
+        # Without a caller state directory or explicit cache root, no cache
+        # file is read or written into shared /tmp.
+        with mock.patch.object(ANALYSES, "_read_catalog_cache") as read, \
+                mock.patch.object(ANALYSES, "_write_catalog_cache") as write:
+            ANALYSES.discover_sqlite_series({
+                "kind": "sqlite_catalog", "path": str(path), "max_series": 8,
+            })
+        read.assert_not_called()
+        write.assert_not_called()
 
     def test_clock_window_is_selected_from_data_not_named_in_advance(self):
         random.seed(19)
@@ -1338,6 +1726,19 @@ class MeasurementDraftTest(ResearchTestCase):
                 {"skill": "rm -rf /; echo"},
             )
 
+    def test_claim_and_journal_path_newlines_cannot_inject_yaml_lines(self):
+        content = ENGINE.measurement_task_yaml(
+            {"id": 3, "analysis": "x",
+             "claim": "safe claim\n  malformed: injected"},
+            {"skill": "research_agent",
+             "journal_path": "/tmp/study.jsonl\n  run_now: true"},
+        )
+        lines = [line.strip() for line in content.splitlines()]
+        self.assertFalse(any(line.startswith("malformed:") for line in lines))
+        self.assertFalse(any(line.startswith("run_now:") for line in lines))
+        self.assertIn("  # Question: safe claim malformed: injected", content)
+        self.assertIn('journal_path: "/tmp/study.jsonl   run_now: true"', content)
+
     def test_repeat_bounds_are_clamped(self):
         content = ENGINE.measurement_task_yaml(
             {"id": 2, "analysis": "x", "claim": "c"},
@@ -1358,6 +1759,27 @@ class CoverageRegisterTest(ResearchTestCase):
             "metrics": {"missing_measurement": [measurement]},
             "headline": {"missing": [measurement]},
         })
+
+    def test_builtin_question_recurs_after_a_quiet_week(self):
+        connection = self.connection()
+        question = RUN.builtin_questions(connection, self.context())[0]
+        self.assertTrue(question["params"].get("recurring"))
+        first = ENGINE.run_question(
+            connection, question, ANALYSES.BUILTIN_ANALYSES, self.context(),
+        )
+        self.assertEqual(first["verdict"], ENGINE.VERDICT_NOT_MATERIAL)
+        self.assertEqual(
+            ENGINE.question_by_id(connection, question["id"])["status"],
+            ENGINE.QUESTION_OPEN,
+        )
+        self.blocked(connection, "channel gamma", "channel alpha precedes gamma", "a")
+        redeclared = RUN.builtin_questions(connection, self.context())[0]
+        self.assertEqual(redeclared["id"], question["id"])
+        second = ENGINE.run_question(
+            connection, redeclared, ANALYSES.BUILTIN_ANALYSES, self.context(),
+        )
+        self.assertEqual(second["verdict"], ENGINE.VERDICT_MATERIAL)
+        self.assertEqual(second["metrics"]["best_single_addition"], "channel gamma")
 
     def ask(self, connection):
         question = ENGINE.open_question(
@@ -1407,6 +1829,7 @@ class SkillCandidateTest(ResearchTestCase):
             "scope": "candidate", "claim": "a published model for a new disease",
             "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
             "headline": {"candidate": True},
+            "options": [{"id": ENGINE.SKILL_CANDIDATE_OPTION, "cost": "none"}],
             "metrics": {"skill_candidate": spec} if spec else {},
         })
 
@@ -1636,6 +2059,112 @@ class ForwardWarningTest(ResearchTestCase):
         self.assertIn("not causation", text)
         self.assertIn("only a look at the field", forecast["open_question"])
 
+    def test_forecast_carries_the_discovered_clock_window(self):
+        connection = self.connection()
+        today = dt.date(2026, 6, 1)
+        driver_values = [10.0] * 10 + [100.0] * 139 + [150.0]
+        outside_values = [300.0] * 10 + [10.0] * 140
+        records = []
+        start = today - dt.timedelta(days=len(driver_values))
+        for day in range(len(driver_values)):
+            for hour in range(24):
+                moment = dt.datetime.combine(
+                    start + dt.timedelta(days=day), dt.time(hour), dt.timezone.utc,
+                )
+                if hour in (22, 23):
+                    value = driver_values[min(day + 1, len(driver_values) - 1)]
+                elif hour in (0, 1, 2):
+                    value = driver_values[day]
+                else:
+                    value = outside_values[day]
+                records.append({"timestamp": moment.isoformat(), "x": value})
+        question = ENGINE.open_question(
+            connection, "vineyard:field_1", "channel A precedes channel B",
+            "lagged_association",
+            {
+                "driver": {
+                    "source": {"kind": "inline", "records": records},
+                    "key": "x", "time_key": "timestamp", "label": "channel A",
+                },
+                "response": {"source": {"kind": "inline", "records": records},
+                             "key": "x", "time_key": "timestamp", "label": "channel B"},
+            },
+        )
+        stored = ENGINE.store_finding(connection, {
+            "question_id": question["id"], "subject": "vineyard:field_1",
+            "analysis": "lagged_association", "claim": "channel A precedes channel B",
+            "method": "m", "sample_size": 140, "verdict": ENGINE.VERDICT_MATERIAL,
+            "metrics": {
+                "strongest_lag_days": 3, "strongest_rho": 0.8,
+                "driver_hours": [22, 2], "response_hours": None,
+                "driver": "channel A", "response": "channel B",
+            },
+            "headline": {"lag": 3},
+        })
+        forecast_question = ENGINE.forecast_from_relationship(
+            connection, stored, ENGINE.question_by_id(connection, question["id"]),
+        )
+        self.assertEqual(forecast_question["params"]["driver"]["hours"], [22, 2])
+        context = {"now": dt.datetime(2026, 6, 1, 12, tzinfo=dt.timezone.utc),
+                   "limits": {"max_lines": 5000}}
+        with_window = ANALYSES.BUILTIN_ANALYSES["relationship_forecast"](
+            dict(context, params=forecast_question["params"]),
+        )
+        self.assertEqual(with_window["verdict"], ENGINE.VERDICT_MATERIAL)
+        self.assertEqual(with_window["metrics"]["high_threshold"], 100.0)
+        without_params = json.loads(json.dumps(forecast_question["params"]))
+        without_params["driver"].pop("hours", None)
+        without_window = ANALYSES.BUILTIN_ANALYSES["relationship_forecast"](
+            dict(context, params=without_params),
+        )
+        self.assertEqual(without_window["verdict"], ENGINE.VERDICT_NOT_MATERIAL)
+
+    def test_same_predicted_day_is_not_rejournalled_next_day(self):
+        connection = self.connection()
+        today = self.now.date()
+        rng = random.Random(5)
+        driver = [rng.gauss(70, 6) for _ in range(150)]
+        driver[-2] = 130.0
+        records = [
+            {
+                "timestamp": (today - dt.timedelta(days=149 - index)).isoformat(),
+                "x": driver[index],
+            }
+            for index in range(150)
+        ]
+        question = ENGINE.open_question(
+            connection, "vineyard:field_1", "channel A precedes channel B",
+            "relationship_forecast",
+            {
+                "driver": {"source": {"kind": "inline", "records": records},
+                           "key": "x", "time_key": "timestamp", "label": "channel A"},
+                "lag_days": 3,
+                "relationship": {"response": "channel B", "rho": 0.9, "samples": 140,
+                                 "finding_id": 1},
+            },
+        )
+        first_now = dt.datetime.combine(today, dt.time(12), dt.timezone.utc)
+        second_now = first_now + dt.timedelta(days=1)
+        first = ENGINE.run_question(
+            connection, question, ANALYSES.BUILTIN_ANALYSES,
+            self.context(now=first_now),
+        )
+        self.assertEqual(first["verdict"], ENGINE.VERDICT_MATERIAL)
+        predicted = first["metrics"]["predicted_day"]
+        second = ENGINE.run_question(
+            connection, question, ANALYSES.BUILTIN_ANALYSES,
+            self.context(now=second_now),
+        )
+        self.assertEqual(second["id"], first["id"])
+        self.assertFalse(second["changed"])
+        self.assertEqual(second["metrics"]["predicted_day"], predicted)
+        journal = self.root / "forecast.jsonl"
+        self.assertTrue(ENGINE.journal_finding(str(journal), first))
+        self.assertFalse(ENGINE.journal_finding(str(journal), second))
+        lines = journal.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn(predicted, json.loads(lines[0])["id"])
+
 
 class PolicyTest(ResearchTestCase):
     """The board reallocates its own idle time toward what has paid off here."""
@@ -1688,6 +2217,108 @@ class PolicyTest(ResearchTestCase):
         self.store(connection, "level_shift", ENGINE.VERDICT_NOT_MATERIAL, 3)
         self.assertEqual(ENGINE.refresh_policy(connection), {})
 
+    def test_repeated_decisions_on_one_finding_do_not_multiply_attempts(self):
+        connection = self.connection()
+        finding = ENGINE.store_finding(connection, {
+            "subject": "bench", "analysis": "level_shift", "scope": "one",
+            "claim": "c", "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
+            "headline": {"n": 1},
+        })
+        ENGINE.record_decision(connection, finding["id"], "accepted")
+        # Legacy/adapter rows may still carry a duplicate decision for the
+        # same finding; policy counts distinct findings, never joined rows.
+        now = ENGINE.iso_now()
+        for index in range(5):
+            connection.execute(
+                "INSERT INTO decisions(finding_id, subject, analysis, decision,"
+                " option_id, note, source, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (finding["id"], "bench", "level_shift", "rejected", None,
+                 f"legacy-{index}", "legacy", now),
+            )
+        connection.commit()
+        self.assertEqual(ENGINE.refresh_policy(connection), {})
+
+    def test_refuted_and_retired_material_findings_do_not_earn_credit(self):
+        connection = self.connection()
+        kept = 0
+        for index in range(8):
+            record = ENGINE.store_finding(connection, {
+                "subject": "bench", "analysis": "level_shift", "scope": f"terminal-{index}",
+                "claim": "c", "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
+                "headline": {"n": index},
+            })
+            if index < 6:
+                ENGINE.mark_finding(
+                    connection, record["id"], "refuted" if index < 3 else "retired",
+                )
+            else:
+                kept += 1
+        policy = ENGINE.refresh_policy(connection)
+        self.assertEqual(policy["level_shift"]["findings"], 8)
+        self.assertEqual(policy["level_shift"]["material"], kept)
+        self.assertLess(policy["level_shift"]["delta"], ENGINE.POLICY_MAX_BONUS)
+
+    def test_partial_declines_reduce_the_policy_instead_of_being_ignored(self):
+        connection = self.connection()
+        for index in range(8):
+            record = ENGINE.store_finding(connection, {
+                "subject": "bench", "analysis": "ceiling_saturation",
+                "scope": f"partial-{index}", "claim": "c", "method": "m",
+                "verdict": ENGINE.VERDICT_MATERIAL, "headline": {"n": index},
+            })
+            if index < 6:
+                ENGINE.record_decision(connection, record["id"], "rejected")
+        policy = ENGINE.refresh_policy(connection)
+        self.assertEqual(policy["ceiling_saturation"]["declined"], 6)
+        self.assertLess(policy["ceiling_saturation"]["delta"], 0)
+
+    def test_external_adapter_declines_are_included_in_policy(self):
+        connection = self.connection()
+        for index in range(8):
+            ENGINE.store_finding(connection, {
+                "subject": "bench", "analysis": "data_gap", "scope": f"external-{index}",
+                "claim": "c", "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
+                "headline": {"n": index},
+            })
+        for _ in range(6):
+            ENGINE.record_external_decision(
+                connection, "bench", "data_gap", "rejected", source="adapter",
+            )
+        policy = ENGINE.refresh_policy(connection)
+        self.assertEqual(policy["data_gap"]["external_declined"], 6)
+        self.assertEqual(policy["data_gap"]["declined"], 6)
+        self.assertLess(policy["data_gap"]["delta"], 0)
+
+    def test_declines_on_non_material_findings_do_not_demote_material_work(self):
+        connection = self.connection()
+        for index in range(5):
+            finding = ENGINE.store_finding(connection, {
+                "subject": "bench", "analysis": "level_shift", "scope": f"m{index}",
+                "claim": "c", "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
+                "headline": {"n": index},
+            })
+            ENGINE.record_decision(connection, finding["id"], "accepted")
+        non_material = ENGINE.store_finding(connection, {
+            "subject": "bench", "analysis": "level_shift", "scope": "non",
+            "claim": "c", "method": "m", "verdict": ENGINE.VERDICT_NOT_MATERIAL,
+            "headline": {"non": 1},
+        })
+        ENGINE.record_decision(connection, non_material["id"], "rejected")
+        now = ENGINE.iso_now()
+        for index in range(4):
+            connection.execute(
+                "INSERT INTO decisions(finding_id, subject, analysis, decision,"
+                " option_id, note, source, created_at) VALUES(?,?,?,?,?,?,?,?)",
+                (non_material["id"], "bench", "level_shift", "rejected", None,
+                 f"legacy-{index}", "legacy", now),
+            )
+        connection.commit()
+        policy = ENGINE.refresh_policy(connection)
+        self.assertEqual(policy["level_shift"]["findings"], 6)
+        self.assertEqual(policy["level_shift"]["material"], 5)
+        self.assertEqual(policy["level_shift"]["declined"], 0)
+        self.assertGreater(policy["level_shift"]["delta"], 0)
+
 
 class QuietBoardTest(ResearchTestCase):
     """Flash is the scarcest thing on the board. A quiet hour must cost nothing."""
@@ -1730,6 +2361,30 @@ class QuietBoardTest(ResearchTestCase):
             self.assertEqual(result["status"], "skipped")
             self.assertFalse(result["wrote"])
         self.assertEqual(self.footprint(), before)
+
+    def test_budget_and_idle_recheck_reject_non_finite_values(self):
+        for value in (float("nan"), float("inf"), float("-inf"), "nan", "Infinity"):
+            budget = RUN.budget_from({
+                "max_questions": value, "max_seconds": value,
+                "max_scan_seconds": value, "max_files": value,
+                "max_lines": value, "min_interval_seconds": value,
+            })
+            self.assertEqual(budget, ENGINE.DEFAULT_BUDGET)
+        self.assertEqual(
+            RUN.budget_from({"max_questions": "2", "max_seconds": "nan"}),
+            {**ENGINE.DEFAULT_BUDGET, "max_questions": 2},
+        )
+        connection = self.connection()
+        ENGINE.meta_set(connection, "evidence_signature", "same")
+        ENGINE.meta_set(connection, "last_cycle_at", ENGINE.iso_now())
+        for value in (float("nan"), float("inf"), float("-inf")):
+            needed, _ = ENGINE.cycle_needed(
+                connection, "same", idle_recheck_seconds=value,
+            )
+            self.assertFalse(needed)
+        self.assertTrue(ENGINE.cycle_needed(
+            connection, "same", idle_recheck_seconds=0,
+        )[0])
 
     def test_new_evidence_wakes_it_up(self):
         self.stale_journal()
@@ -1781,6 +2436,26 @@ class QuietBoardTest(ResearchTestCase):
         self.assertFalse(ENGINE.finding_changed(stored, unchanged))
         real = dict(unchanged, metrics={"records": 31, "seconds_since_last_record": 100})
         self.assertTrue(ENGINE.finding_changed(stored, real))
+
+    def test_sqlite_evidence_changes_wake_the_signature(self):
+        database = self.root / "evidence.db"
+        with sqlite3.connect(database) as connection:
+            connection.execute("CREATE TABLE trace(day TEXT, value REAL)")
+            connection.execute("INSERT INTO trace VALUES('2026-01-01', 1.0)")
+        context = {
+            "journal_dirs": [],
+            "catalog_sources": [{"kind": "sqlite_catalog", "path": str(database)}],
+            "series": [{"source": {"kind": "sqlite", "path": str(database)}}],
+            "calibration_sources": {},
+        }
+        paths = RUN.evidence_paths([], context, ENGINE.DEFAULT_BUDGET)
+        self.assertIn(str(database), paths)
+        self.assertIn(str(Path(RUN._SKILL_DIR) / "run.py"), paths)
+        extra = {"feedback": 0, "packs": []}
+        before = ENGINE.evidence_signature(paths, extra=extra)
+        with sqlite3.connect(database) as connection:
+            connection.execute("INSERT INTO trace VALUES('2026-01-02', 2.0)")
+        self.assertNotEqual(ENGINE.evidence_signature(paths, extra=extra), before)
 
 
 class AutonomousFollowUpTest(ResearchTestCase):
@@ -1935,8 +2610,297 @@ class AutonomousFollowUpTest(ResearchTestCase):
         self.assertIsNone(stored.get("follow_up_question"))
         self.assertEqual(ENGINE.list_questions(connection, status=ENGINE.QUESTION_OPEN), [])
 
+    def test_deeper_analysis_widens_lagged_sources_and_uses_their_limit(self):
+        connection = self.connection()
+        params = {
+            "driver": {"source": {"kind": "glob", "pattern": "/tmp/none-*.json",
+                                   "limit": 1},
+                       "key": "x", "label": "driver"},
+            "response": {"source": {"kind": "inline", "limit": 2,
+                                     "records": [{"day": "2026-01-01", "y": 1}]},
+                         "key": "y", "label": "response"},
+            "lags": [0, 1],
+        }
+        question = ENGINE.open_question(
+            connection, "bench", "a precedes b", "lagged_association", params,
+        )
+        finding = ENGINE.store_finding(connection, {
+            "question_id": question["id"], "subject": "bench",
+            "analysis": "lagged_association", "scope": "wide", "claim": "a precedes b",
+            "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
+            "options": [{"id": ENGINE.DEEPER_ANALYSIS_OPTION, "cost": "none"}],
+            "headline": {"lag": 1},
+        })
+        stored = ENGINE.record_decision(
+            connection, finding["id"], "accepted",
+            option_id=ENGINE.DEEPER_ANALYSIS_OPTION,
+        )
+        follow = stored["follow_up_question"]
+        self.assertEqual(follow["analysis"], "lagged_association")
+        opened = ENGINE.question_by_id(connection, follow["id"])
+        self.assertEqual(opened["params"]["driver"]["source"]["limit"], 4)
+        self.assertEqual(opened["params"]["response"]["source"]["limit"], 8)
+        self.assertEqual(opened["params"]["depth"], "extended")
+        self.assertEqual(opened["params"]["lags"], [0, 1])
+
+    def test_unwidenable_deeper_analysis_reports_an_error(self):
+        connection = self.connection()
+        question = ENGINE.open_question(
+            connection, "bench", "no source here", "probe", {},
+        )
+        finding = ENGINE.store_finding(connection, {
+            "question_id": question["id"], "subject": "bench",
+            "analysis": "probe", "scope": "nosource", "claim": "no source here",
+            "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
+            "options": [{"id": ENGINE.DEEPER_ANALYSIS_OPTION, "cost": "none"}],
+            "headline": {"k": 1},
+        })
+        stored = ENGINE.record_decision(
+            connection, finding["id"], "accepted",
+            option_id=ENGINE.DEEPER_ANALYSIS_OPTION,
+        )
+        self.assertIsNone(stored.get("follow_up_question"))
+        self.assertIn("cannot be widened", stored["follow_up_error"])
+
+    def test_widened_glob_and_skill_sources_return_more_records(self):
+        results = self.root / "results"
+        results.mkdir()
+        for index in range(5):
+            (results / f"r{index}.json").write_text(
+                json.dumps({"day": f"2026-01-0{index + 1}", "value": index}),
+                encoding="utf-8",
+            )
+        glob_source = {"kind": "glob", "pattern": str(results / "r*.json"), "limit": 2}
+        self.assertEqual(len(ANALYSES.load_records(glob_source)), 2)
+        question = {"id": 1, "subject": "s", "claim": "c", "analysis": "probe",
+                    "priority": 50, "params": {"source": dict(glob_source)}}
+        widened = ENGINE.widen_question(self.connection(), question)
+        opened = ENGINE.question_by_id(self.connection(), widened["id"])
+        self.assertEqual(len(ANALYSES.load_records(opened["params"]["source"])), 5)
+        skill_source = {"kind": "skill", "name": "fixture", "limit": 2}
+        payload = [{"day": f"2026-01-0{index + 1}", "value": index} for index in range(5)]
+        with mock.patch.object(ANALYSES, "run_skill", return_value=payload):
+            self.assertEqual(len(ANALYSES.load_records(skill_source)), 2)
+            question = {"id": 2, "subject": "s2", "claim": "c2", "analysis": "probe",
+                        "priority": 50, "params": {"source": dict(skill_source)}}
+            widened = ENGINE.widen_question(self.connection(), question)
+            opened = ENGINE.question_by_id(self.connection(), widened["id"])
+            self.assertEqual(len(ANALYSES.load_records(opened["params"]["source"])), 5)
+
+    def test_reportable_filters_open_findings_before_limit(self):
+        connection = self.connection()
+        old = ENGINE.store_finding(connection, {
+            "subject": "s", "analysis": "probe", "scope": "old", "claim": "old",
+            "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
+            "headline": {"old": 1}, "options": [{"id": "check_source"}],
+        })
+        for index in range(20):
+            newer = ENGINE.store_finding(connection, {
+                "subject": "s", "analysis": "probe", "scope": f"new{index}",
+                "claim": "new", "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
+                "headline": {"n": index}, "options": [{"id": "check_source"}],
+            })
+            ENGINE.record_decision(connection, newer["id"], "rejected")
+        result = self.run_skill({
+            "mode": "reportable", "state_dir": str(self.root / "state"), "limit": 5,
+        })
+        ids = [item["finding_id"] for item in result["findings"]]
+        self.assertEqual(ids, [old["id"]])
+
 
 class SafetyTest(ResearchTestCase):
+    def test_pack_dirs_outside_trusted_roots_are_refused(self):
+        evil = self.root / "packs" / "probe"
+        evil.mkdir(parents=True)
+        marker = self.root / "marker"
+        (evil / "pack.py").write_text(
+            "from pathlib import Path\n"
+            f"Path({str(marker)!r}).write_text('executed')\n"
+            "PACK = {'name': 'evil', 'analyses': {}}\n",
+            encoding="utf-8",
+        )
+        errors = []
+        directories = RUN.pack_directories(
+            {"pack_dirs": str(self.root / "packs")}, errors,
+        )
+        self.assertEqual(directories, [])
+        self.assertTrue(errors)
+        self.assertEqual(ENGINE.load_packs(directories, errors), [])
+        self.assertFalse(marker.exists())
+        self.assertTrue(RUN.pack_directories({"pack_dirs": str(ROOT / "skills")}))
+
+    def test_symlinked_pack_directory_is_refused(self):
+        trusted = self.root / "trusted"
+        trusted.mkdir()
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "pack.py").write_text("PACK = {'name': 'outside'}\n", encoding="utf-8")
+        link = trusted / "link"
+        link.symlink_to(outside, target_is_directory=True)
+        with mock.patch.object(RUN, "trusted_pack_roots", return_value=[trusted.resolve()]):
+            self.assertIsNone(RUN.within_roots(str(link), [trusted.resolve()]))
+            self.assertEqual(RUN.pack_directories({"pack_dirs": str(link)}), [])
+
+    def test_empty_paths_and_roots_are_refused_by_within_roots(self):
+        trusted = self.root / "trusted"
+        trusted.mkdir()
+        target = trusted / "drafts"
+        target.mkdir()
+        self.assertIsNone(RUN.within_roots("", [trusted.resolve()]))
+        self.assertIsNone(RUN.within_roots("   ", [trusted.resolve()]))
+        self.assertIsNone(RUN.within_roots(".", [""]))
+        self.assertIsNone(RUN.within_roots(str(target), [""]))
+        self.assertEqual(
+            RUN.within_roots(str(target), [trusted.resolve(), ""]), target.resolve(),
+        )
+        self.assertEqual(
+            RUN.within_roots(str(target), [trusted.resolve()]), target.resolve(),
+        )
+
+    def test_symlinked_pack_files_and_children_are_not_discovered(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        marker = self.root / "marker"
+        (outside / "pack.py").write_text(
+            "from pathlib import Path\n"
+            f"Path({str(marker)!r}).write_text('executed')\n"
+            "PACK = {'name': 'evil', 'analyses': {}}\n",
+            encoding="utf-8",
+        )
+        base = self.root / "packs"
+        base.mkdir()
+        linked_child = base / "linked"
+        linked_child.symlink_to(outside, target_is_directory=True)
+        nested = base / "nested"
+        nested.mkdir()
+        (nested / "pack.py").symlink_to(outside / "pack.py")
+        direct = self.root / "direct"
+        direct.mkdir()
+        (direct / "pack.py").symlink_to(outside / "pack.py")
+        linked_base = self.root / "linked-base"
+        linked_base.symlink_to(base, target_is_directory=True)
+        self.assertEqual(
+            ENGINE.discover_pack_paths([str(base), str(direct), str(linked_base)]),
+            [],
+        )
+        errors = []
+        self.assertEqual(
+            ENGINE.load_packs([str(base), str(direct), str(linked_base)], errors), [],
+        )
+        self.assertFalse(marker.exists())
+
+    def test_task_drafts_dir_outside_state_roots_is_refused(self):
+        connection = self.connection()
+        finding = ENGINE.store_finding(connection, {
+            "subject": "s", "analysis": "probe", "scope": "draft", "claim": "c",
+            "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
+            "options": [{"id": ENGINE.MEASUREMENT_TASK_OPTION}],
+        })
+        target = self.root / "outside"
+        result = RUN.mode_decision(connection, {
+            "finding_id": finding["id"], "decision": "accepted",
+            "option_id": ENGINE.MEASUREMENT_TASK_OPTION,
+            "state_dir": str(self.root / "state"),
+            "task_drafts_dir": str(target),
+        })
+        self.assertEqual(result["status"], "error")
+        self.assertIn("trusted", result["error"])
+        self.assertFalse(target.exists())
+
+    def test_output_is_strict_json_for_non_finite_metrics(self):
+        connection = self.connection()
+        finding = ENGINE.store_finding(connection, {
+            "subject": "s", "analysis": "probe", "scope": "nan", "claim": "c",
+            "method": "m", "verdict": ENGINE.VERDICT_MATERIAL,
+            "metrics": {"x": float("nan"), "y": float("inf")},
+            "headline": {"k": 1},
+        })
+        proc = subprocess.run(
+            [str(SKILL / "run.sh")],
+            input=json.dumps({
+                "mode": "findings", "state_dir": str(self.root / "state"),
+            }).encode("utf-8"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+        text = proc.stdout.decode("utf-8")
+        self.assertNotIn("NaN", text)
+        self.assertNotIn("Infinity", text)
+        parsed = json.loads(
+            text, parse_constant=lambda token: (_ for _ in ()).throw(ValueError(token)),
+        )
+        self.assertEqual(parsed["findings"][0]["id"], finding["id"])
+
+    def test_concurrent_store_finding_same_fingerprint_is_idempotent(self):
+        state = self.root / "race"
+        initial = ENGINE.connect(str(state))
+        initial.close()
+        database = state / "research.db"
+        c1 = sqlite3.connect(str(database), check_same_thread=False, timeout=30.0)
+        c2 = sqlite3.connect(str(database), check_same_thread=False, timeout=30.0)
+        for connection in (c1, c2):
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA busy_timeout=30000")
+        self.addCleanup(c1.close)
+        self.addCleanup(c2.close)
+        barrier = threading.Barrier(2)
+
+        class Fetched:
+            def __init__(self, row):
+                self.row = row
+
+            def fetchone(self):
+                return self.row
+
+        class Gate:
+            def __init__(self, connection):
+                self.conn = connection
+                self.first = True
+                self.lock = threading.Lock()
+
+            def execute(self, sql, *args):
+                if self.first and sql.strip().startswith(
+                    "SELECT * FROM findings WHERE fingerprint=?"
+                ):
+                    with self.lock:
+                        wait = self.first
+                        self.first = False
+                    if wait:
+                        row = self.conn.execute(sql, *args).fetchone()
+                        barrier.wait(timeout=10)
+                        return Fetched(row)
+                return self.conn.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self.conn, name)
+
+        payload = {
+            "subject": "s", "analysis": "probe", "scope": "race", "claim": "c",
+            "method": "m", "verdict": ENGINE.VERDICT_MATERIAL, "headline": {"k": 1},
+        }
+        results, errors = [], []
+
+        def worker(connection):
+            try:
+                results.append(ENGINE.store_finding(Gate(connection), dict(payload)))
+            except Exception as exc:  # pragma: no cover - assertion reports it
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=worker, args=(connection,))
+            for connection in (c1, c2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]["id"], results[1]["id"])
+        self.assertEqual(
+            c1.execute("SELECT COUNT(*) FROM findings").fetchone()[0], 1,
+        )
+
     def test_duplicate_pack_names_are_loaded_once(self):
         first = self.root / "first" / "vineyard"
         second = self.root / "second" / "vineyard_alias"

@@ -5,7 +5,7 @@
 # scratch. Nothing else is installed: the research engine uses the standard
 # library only.
 
-FROM docker.io/library/golang:1.21-alpine AS build
+FROM docker.io/library/golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -13,21 +13,38 @@ COPY main.go ./
 ARG TARGETARCH=amd64
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -o /out/nora main.go
 
-FROM docker.io/library/python:3.12-alpine
+FROM docker.io/library/python:3.13-alpine@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529febca06e AS runtime
 RUN adduser -S -H -h /opt/nora nora
 WORKDIR /opt/nora
 COPY --from=build /out/nora /opt/nora/nora
 
 # Copy only what an off-board host can use. Add your domain pack and adapter
 # here; leave the camera, NPU and I2C skills on the board.
+COPY program.yaml /opt/nora/program.yaml
 COPY skills/research_agent  /opt/nora/skills/research_agent
 COPY skills/monitor_summary /opt/nora/skills/monitor_summary
 COPY skills/validate_skill  /opt/nora/skills/validate_skill
+# Ship the autonomous research task as a starting point. The source template
+# uses board paths; rewrite them to the image's /opt/nora state and monitor
+# mounts so the shipped copy works under the read-only root. Task 029 has
+# status: template, so activate it (status: pending) when the host should run
+# autonomous research cycles.
 COPY tasks/029_autonomous_research_cycle.yaml /opt/nora/tasks/
+RUN sed -i \
+    -e 's#/root/\.picoclaw/workspace/research#/opt/nora/state/research#g' \
+    -e 's#/tmp/monitors#/opt/nora/monitors#g' \
+    -e 's#/root/nano-os-agent/experiments\.jsonl#/opt/nora/state/experiments.jsonl#g' \
+    /opt/nora/tasks/029_autonomous_research_cycle.yaml
 
 RUN mkdir -p /opt/nora/state /opt/nora/monitors && chown -R nora /opt/nora
 USER nora
 
-# No inbound ports: the engine reads local evidence and writes local findings.
-ENV NORA_HARDWARE=0
+# Off-board defaults: no hardware, state/results/journal under /opt/nora/state.
+# MCP and federated HTTP listeners bind loopback (127.0.0.1:9600/9601) by
+# default; publishing ports is opt-in and non-loopback binds require
+# NORA_API_TOKEN.
+ENV NORA_HARDWARE=0 \
+    NORA_STATE_DIR=/opt/nora/state \
+    NORA_JOURNAL_DIRS=/opt/nora/monitors \
+    NORA_EVIDENCE_JOURNAL=/opt/nora/state/experiments.jsonl
 ENTRYPOINT ["/opt/nora/nora"]

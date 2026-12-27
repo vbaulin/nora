@@ -45,6 +45,10 @@ This supports antibiotic disk diffusion, media comparisons, contamination checks
 
 ## Useful Skills
 
+> **Proposed interfaces.** Skill names listed here are application interfaces;
+> only those present under `skills/` ship in this repository. Build and
+> validate the rest before using them in tasks.
+
 - `plate_register`: finds plate circle and stable crop.
 - `agar_region_segment`: masks non-agar background.
 - `petri_colony_counter`: colony segmentation and count.

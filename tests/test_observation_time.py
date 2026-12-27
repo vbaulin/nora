@@ -103,6 +103,23 @@ def test_a_day_that_has_not_come_is_asked_about():
     assert result["source"] == "ambiguous" and result["candidates"][0]["future"] is True
     assert "aún no ha llegado" in MODULE.line(result, "es")
     assert said("2027-01-03")["source"] == "ambiguous"
+    # Saying the same future day more than once is still one day that has not come.
+    twice = said("el 20/05 o el 20 de mayo", now="2026-05-12T10:00:00+02:00")
+    assert twice["source"] == "ambiguous" and twice["needs_question"] is True
+
+
+def test_a_past_and_a_future_day_together_are_asked_about():
+    result = said("ayer o el 20/05", now="2026-05-12T10:00:00+02:00")
+    assert result["source"] == "ambiguous" and result["needs_question"] is True
+    assert result["day"] is None and result["observed_at"] is None
+    assert [(item["day"], item["future"]) for item in result["candidates"]] == [
+        ("2026-05-11", False),
+        ("2026-05-20", True),
+    ]
+    line = MODULE.line(result, "es")
+    assert "11/05/2026" in line and "20/05/2026" in line
+    assert "aún no ha llegado" not in line
+    assert said("ahir o el 20 de maig", now="2026-05-12T10:00:00+02:00")["source"] == "ambiguous"
 
 
 def test_a_clock_time_is_kept_only_when_it_is_plainly_one():
@@ -122,6 +139,20 @@ def test_the_day_follows_the_person_s_clock_not_utc():
     late = said("ahir", now="2026-05-13T22:30:00+00:00", timezone="Europe/Madrid")
     assert late["day"] == "2026-05-13" and late["message_at"].startswith("2026-05-14T00:30:00")
     assert said("avui", now="2026-05-13T22:30:00+00:00", timezone="Europe/Madrid")["day"] == "2026-05-14"
+
+
+def test_an_unknown_timezone_is_an_error():
+    with pytest.raises(ValueError, match="timezone"):
+        said("ahir", timezone="Not/AZone")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("SKILL_")}
+    env.update({"SKILL_TEXT": "ahir", "SKILL_NOW": NOW, "SKILL_TIMEZONE": "Not/AZone"})
+    out = subprocess.run(
+        [str(MODULE_PATH.with_name("run.sh"))], env=env, capture_output=True, text=True,
+    )
+    assert out.returncode == 1
+    result = json.loads(out.stdout)
+    assert result["status"] == "error"
+    assert "timezone" in result["message"].lower()
 
 
 def test_a_day_passed_by_the_caller_wins_and_says_so():
@@ -176,8 +207,24 @@ def test_the_skill_runs_from_its_environment_alone():
     assert result["result"]["line"] == "Día: lunes 05/10/2026 (ha dicho «hace tres días»)."
 
 
-def test_it_belongs_to_no_application():
-    """No field, disease, product or repository is named in the code."""
-    source = MODULE_PATH.read_text().lower()
-    for word in ("goidanich", "mildew", "mildiu", "vineyard_", "supabase", "repo_path", "sqlite"):
-        assert word not in source, word
+def test_vineyard_words_do_not_change_the_day():
+    result = said("ahir vaig veure mildiu al vinyet amb sqlite i supabase")
+    assert (result["source"], result["day"]) == ("stated", "2026-05-13")
+
+
+def test_it_runs_from_an_empty_directory_without_application_context(tmp_path):
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path),
+        "PYTHONUTF8": "1",
+        "SKILL_TEXT": "ahir vaig veure taques a la vinya",
+        "SKILL_NOW": NOW,
+    }
+    out = subprocess.run(
+        [str(MODULE_PATH.with_name("run.sh"))], cwd=tmp_path, env=env,
+        capture_output=True, text=True, check=True,
+    )
+    result = json.loads(out.stdout)
+    assert result["status"] == "success"
+    assert result["result"]["day"] == "2026-05-13"
+    assert list(tmp_path.iterdir()) == []

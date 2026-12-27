@@ -1,14 +1,153 @@
 #!/usr/bin/env python3
 import colorsys
 import json
+import os
+import stat
 import sys
 
 
-def load_params():
+LEGACY_MEDIA_FILES = (
+    "/tmp/capture.jpg",
+    "/tmp/test_photo.jpg",
+    "/tmp/test_capture.jpg",
+    "/tmp/sync_frame.jpg",
+    "/tmp/frame.jpg",
+    "/tmp/vision_sync.jpg",
+)
+LEGACY_MEDIA_DIRS = ("/tmp/observations",)
+SYSTEM_ALIASES = set()
+for _alias, _target in (("/tmp", "/private/tmp"), ("/var", "/private/var")):
     try:
-        return json.load(sys.stdin)
-    except Exception:
+        if (
+            os.path.islink(_alias)
+            and os.path.isdir(_target)
+            and not os.path.islink(_target)
+            and os.path.realpath(_alias) == _target
+            and os.readlink(_alias) in (_target, _target.lstrip("/"))
+        ):
+            SYSTEM_ALIASES.add(_alias)
+    except OSError:
+        pass
+
+
+def has_symlink_component(path):
+    current = "/"
+    for part in [p for p in os.path.normpath(path).split("/") if p and p != "."]:
+        current = os.path.join(current, part)
+        if current in SYSTEM_ALIASES:
+            continue
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode):
+            return True
+    return False
+
+
+def sanitize_root(candidate):
+    if not isinstance(candidate, str) or not candidate or any(ch in candidate for ch in ("\x00", "\n", "\r")):
+        return None
+    if not os.path.isabs(candidate) or ".." in candidate.split("/"):
+        return None
+    norm = os.path.normpath(candidate)
+    if norm == "/" or has_symlink_component(norm):
+        return None
+    try:
+        if os.path.lexists(norm) and not os.path.isdir(norm):
+            return None
+        return os.path.realpath(norm)
+    except OSError:
+        return None
+
+
+def fail(message, **extra):
+    payload = {"status": "error", "message": message}
+    payload.update(extra)
+    print(json.dumps(payload))
+    sys.exit(1)
+
+
+def split_env(name):
+    value = os.environ.get(name, "")
+    return [part.strip() for part in value.replace(",", os.pathsep).split(os.pathsep) if part.strip()]
+
+
+def resolve_roots(values):
+    resolved = []
+    for value in values:
+        real = sanitize_root(value)
+        if real and real not in resolved:
+            resolved.append(real)
+    return resolved
+
+
+def media_roots():
+    values = []
+    for env_name in ("NORA_TRUSTED_ROOTS", "NORA_MEDIA_DIRS", "NORA_MEDIA_DIR", "NORA_CAPTURE_DIR"):
+        values.extend(split_env(env_name))
+    state_dir = os.environ.get("NORA_STATE_DIR", "").strip()
+    if state_dir:
+        values.append(os.path.join(state_dir, "media"))
+    values.append("/tmp/nora")
+    values.extend(LEGACY_MEDIA_DIRS)
+    return resolve_roots(values)
+
+
+def safe_ascii_path(path):
+    if not isinstance(path, str) or not path or not path.isascii():
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        return False
+    if not os.path.isabs(path) or ".." in path.split("/"):
+        return False
+    return not os.path.basename(path).startswith("-")
+
+
+def confined_path(path, allowed, legacy_files=()):
+    if not safe_ascii_path(path) or path.endswith("/"):
+        return None
+    normalized = os.path.normpath(path)
+    if os.path.basename(normalized) in ("", ".", ".."):
+        return None
+    if has_symlink_component(normalized):
+        return None
+    try:
+        real = os.path.realpath(normalized)
+    except OSError:
+        return None
+    legacy = {os.path.normpath(item) for item in legacy_files}
+    if normalized in legacy:
+        if os.path.islink(normalized):
+            return None
+        try:
+            if os.path.isdir(normalized):
+                return None
+        except OSError:
+            return None
+        return normalized
+    for root in allowed:
+        try:
+            if os.path.commonpath([real, root]) == root and real != root:
+                return real
+        except ValueError:
+            continue
+    return None
+
+
+def load_params():
+    raw = sys.stdin.read()
+    if not raw.strip():
         return {}
+    try:
+        params = json.loads(raw)
+    except Exception as exc:
+        fail(f"invalid JSON input: {exc}")
+    if not isinstance(params, dict):
+        fail("input must be a JSON object")
+    return params
 
 
 def sample_with_pillow(path):
@@ -32,14 +171,28 @@ def sample_with_cv2(path):
 
 def main():
     params = load_params()
-    path = params.get("image_path") or params.get("path") or "/tmp/capture.jpg"
+    raw_path = params.get("image_path")
+    if raw_path is None:
+        raw_path = params.get("path")
+    if raw_path is None:
+        raw_path = "/tmp/capture.jpg"
+    if isinstance(raw_path, bool) or not isinstance(raw_path, str):
+        fail("image_path must be a non-empty ASCII path string", image_path=raw_path)
+    path = raw_path
+    if not safe_ascii_path(path):
+        fail("image_path must be an absolute ASCII path without '..'", image_path=path)
+    path_real = confined_path(path, media_roots(), LEGACY_MEDIA_FILES)
+    if path_real is None:
+        fail("image_path is outside allowed media roots", image_path=path)
+    if not os.path.isfile(path_real):
+        fail(f"image not found: {path}", image_path=path)
 
     try:
         try:
-            pixels = sample_with_pillow(path)
+            pixels = sample_with_pillow(path_real)
             backend = "pillow"
         except Exception:
-            pixels = sample_with_cv2(path)
+            pixels = sample_with_cv2(path_real)
             backend = "cv2"
 
         if not pixels:
@@ -73,6 +226,7 @@ def main():
         yellow_ratio = yellow / n
         brown_ratio = brown / n
         ripeness = purple_ratio / max(0.01, purple_ratio + green_ratio)
+        mean_saturation = total_s / n
 
         print(json.dumps({
             "status": "success",
@@ -84,7 +238,8 @@ def main():
                 "b": total_b / n,
             },
             "mean_hue": total_h / n,
-            "mean_saturation": total_s / n,
+            "mean_saturation": mean_saturation,
+            "saturation_index": mean_saturation,
             "mean_value": total_v / n,
             "green_ratio": green_ratio,
             "purple_ratio": purple_ratio,

@@ -3,7 +3,7 @@
 # ════════════════════════════════════════════════════════════════
 metadata:
   name: "licheerv-nano-agent"
-  version: "v6.8.10"
+  version: "v6.8.30"
   board: "LicheeRV Nano"
   soc: "SG2002"
   arch: "riscv64"
@@ -58,7 +58,7 @@ self_improvement:
   enabled: true
   evolve_skills: true
   evolve_tasks: true
-  evolve_program: true
+  evolve_program: false
   evolve_research: true
   strategy: "File-Driven (picoClaw writes tasks/ and skills/)"
 
@@ -68,6 +68,25 @@ strategy:
   recovery:
     - "If CMA allocation fails, fallback to ION heap (buff_num=2)"
     - "If NPU binary missing, fallback to Python-TFLite/CV2"
+
+# ════════════════════════════════════════════════════════════════════
+# EXPERIMENTS: Shared evidence journal (NORA_EVIDENCE_JOURNAL overrides)
+# ════════════════════════════════════════════════════════════════════
+experiments:
+  journal_path: "experiments.jsonl"
+  archive_interval: 10
+  max_journal_entries: 1000
+  max_archive_entries: 5000
+  keep_policy: "both"
+
+# ════════════════════════════════════════════════════════════════════
+# CONSTRAINTS: Hard limits enforced by the executor
+# ════════════════════════════════════════════════════════════════════
+constraints:
+  max_timeout_seconds: 300
+  max_memory_mb: 64
+  readonly: []
+  requires_approval: []
 
 loop:
   never_stop: true

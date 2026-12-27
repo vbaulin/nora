@@ -140,8 +140,9 @@ middle one the work that Nora does, and the right one what stays with you.
 
 ## Try It
 
-Python 3 on macOS or Linux is enough. The example simulates a bench with a
-lamp, a light meter and a reactor, and takes about a minute.
+Python 3.9 or later on macOS or Linux is enough for the simulated bench. The
+example simulates a bench with a lamp, a light meter and a reactor, and takes
+about a minute.
 
 ```bash
 git clone https://github.com/vbaulin/nora.git
@@ -149,12 +150,17 @@ cd nora
 python3 examples/virtual_bench.py
 ```
 
+Example output (random values vary between runs):
+
 ```text
 1. Nora experiments with the lamp and the light meter
    learned after 10 experiments, saved as the skill set_light
    asked for 500 lux: power 33.2, measured 505 lux
 2. The reactor is connected and runs
    learned to read it: heater_w, stirrer_rpm, temperature
+   question: heater_w in read_reactor and stirrer_rpm in read_reactor are related
+   question: heater_w in read_reactor and temperature in read_reactor are related
+   question: stirrer_rpm in read_reactor and temperature in read_reactor are related
 3. The notebook
 
 ## Confirmed on new observations
@@ -203,10 +209,15 @@ printf '%s' '{"mode":"cycle","state_dir":"/tmp/nora-demo/state","journal_dirs":"
 The light values repeatedly reach 100. The engine identifies a possible
 measurement ceiling:
 
+Example response (values and scanned relationships vary between runs):
+
 ```json
 {
   "status": "success",
-  "raised": ["lux piles up against 100 instead of passing it"],
+  "raised": [
+    "lux piles up against 100 instead of passing it",
+    "lux in light_probe and temp_c in light_probe are related"
+  ],
   "investigated": [{
     "subject": "light_probe",
     "analysis": "ceiling_saturation",
@@ -313,4 +324,5 @@ covers systemd, containers, and cloud VMs.
 
 The chapter map uses the relationship-first approach of
 [PocketFlow Tutorial Codebase Knowledge](https://github.com/The-Pocket/PocketFlow-Tutorial-Codebase-Knowledge).
-The commands and runtime claims are checked against the current repository.
+The guide describes the current repository; application-specific skills and
+setup scripts live in their own repositories.

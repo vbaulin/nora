@@ -123,8 +123,12 @@ Run and inspect it:
 
 ```bash
 /root/nano-os-agent/nano-os-agent --once /tmp/tutorial_system_snapshot.yaml
-tail -1 /root/nano-os-agent/experiments.jsonl 2>/dev/null || tail -1 /tmp/experiments.jsonl
+tail -1 /root/nano-os-agent/experiments.jsonl   # or your configured journal path
 ```
+
+The executor writes its journal to `NORA_EVIDENCE_JOURNAL` when set, otherwise
+to `experiments.journal_path` from `program.yaml`, otherwise under its state
+directory.
 
 The record shows the task, the steps that passed, the result, the duration, and
 the measurements before and after.
@@ -149,16 +153,22 @@ confirmed.
 ### Let the board research the monitor
 
 The journal your monitor writes is already a valid research input. Install the
-cycle task:
+cycle task and activate it:
 
 ```bash
 cp tasks/029_autonomous_research_cycle.yaml /root/nano-os-agent/tasks/
+sed -i 's/^  status: template$/  status: pending/' \
+  /root/nano-os-agent/tasks/029_autonomous_research_cycle.yaml
 ```
 
-It calls `research_agent mode=cycle` every fifteen minutes against
-`/tmp/monitors`, bounded to three questions and twenty seconds, and appends
-each finding to the same `experiments.jsonl` the executor uses. Findings are
-therefore visible through the existing routes:
+The file is shipped as `status: template`, which the executor does not
+schedule; the `sed` changes it to `pending`. The task calls
+`research_agent mode=cycle` every fifteen minutes (`interval_sec: 900`) against
+`/tmp/monitors`, bounded to three questions and twenty seconds. It keeps state
+in `/root/.picoclaw/workspace/research` and appends each finding to the shared
+evidence journal (`/root/nano-os-agent/experiments.jsonl` in the task; the
+executor uses the same `NORA_EVIDENCE_JOURNAL` / `experiments.journal_path`
+setting). Findings are therefore visible through the existing routes:
 
 ```bash
 printf '%s' '{"mode":"reportable"}' | /root/nano-os-agent/skills/research_agent/run.sh

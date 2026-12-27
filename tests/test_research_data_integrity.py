@@ -1,6 +1,7 @@
 """Synthetic evidence-integrity checks; no hardware or external services."""
 
 import datetime as dt
+import json
 import random
 import sqlite3
 import sys
@@ -12,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "research_agent"))
 import analyses as a
+import engine
 
 
 START = dt.date(2020, 1, 1)
@@ -153,6 +155,263 @@ class TemporalAssociationTest(unittest.TestCase):
     def test_large_lag_search_is_bounded(self):
         with self.assertRaises(ValueError):
             association(series([]), series([]), lags=list(range(1000)))
+
+
+class OrderingAndFiniteValueTest(unittest.TestCase):
+    def test_reverse_and_shuffled_jsonl_are_ordered_before_level_shift(self):
+        values = [1.0] * 15 + [10.0] * 15
+        records = [
+            {"day": (START + dt.timedelta(days=index)).isoformat(), "value": value}
+            for index, value in enumerate(values)
+        ]
+        orders = [list(reversed(records))]
+        shuffled = list(records)
+        random.Random(4).shuffle(shuffled)
+        orders.append(shuffled)
+        with tempfile.TemporaryDirectory() as directory:
+            for index, ordered in enumerate(orders):
+                path = Path(directory) / f"order_{index}.jsonl"
+                path.write_text(
+                    "\n".join(json.dumps(record) for record in ordered) + "\n",
+                    encoding="utf-8",
+                )
+                finding = a.level_shift({"now": NOW, "params": {
+                    "source": {"kind": "journal", "path": str(path)},
+                    "key": "value",
+                }})
+                self.assertEqual(finding["verdict"], "material_unresolved")
+                self.assertGreater(finding["metrics"]["shift"], 0)
+                self.assertEqual(finding["headline"]["direction"], "up")
+
+    def test_non_finite_inputs_are_rejected_and_output_is_strict_json(self):
+        for value in (float("nan"), float("inf"), float("-inf"), "nan", "inf"):
+            self.assertIsNone(engine.as_float(value))
+        self.assertEqual(engine.as_float("1.5"), 1.5)
+        wall = a.wall_test([10] * 20 + [100] * 25 + [50] * 5 + [float("inf"), float("nan")])
+        self.assertTrue(wall["is_wall"])
+        self.assertEqual(wall["top"], 100)
+        text = engine.json_text({
+            "a": float("nan"), "b": float("inf"), "c": [1, float("-inf")],
+        })
+        self.assertNotIn("NaN", text)
+        self.assertNotIn("Infinity", text)
+        parsed = json.loads(
+            text, parse_constant=lambda token: (_ for _ in ()).throw(ValueError(token)),
+        )
+        self.assertEqual(parsed, {"a": None, "b": None, "c": [1, None]})
+
+    def test_source_disagreement_with_nan_stays_finite(self):
+        records = lambda offset: [
+            {"day": (START + dt.timedelta(days=index)).isoformat(),
+             "value": float("nan") if offset and index == 0 else index + offset}
+            for index in range(20)
+        ]
+        primary = records(0)
+        primary[0]["value"] = float("nan")
+        finding = a.source_disagreement({
+            "now": NOW, "params": {
+                "primary": {"kind": "inline", "records": primary},
+                "reference": {"kind": "inline", "records": records(0)},
+                "key": "value", "time_key": "day", "tolerance": 0.5,
+            },
+        })
+        self.assertTrue(all(
+            not isinstance(value, float) or value == value
+            for value in finding["metrics"].values()
+        ))
+        text = engine.json_text(finding["metrics"])
+        self.assertNotIn("NaN", text)
+        self.assertNotIn("Infinity", text)
+        json.loads(text, parse_constant=lambda token: (_ for _ in ()).throw(ValueError(token)))
+
+    def test_journal_reader_rejects_non_finite_json_literals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "bad.jsonl"
+            path.write_text(
+                '{"day": "2020-01-01", "value": 1}\n'
+                '{"day": "2020-01-02", "value": NaN}\n'
+                '{"day": "2020-01-03", "value": Infinity}\n'
+                '{"day": "2020-01-04", "value": 2}\n',
+                encoding="utf-8",
+            )
+            records = a.read_journal(path)
+            self.assertEqual([record["value"] for record in records], [1, 2])
+
+    def test_journal_window_reports_truncation_and_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "window.jsonl"
+            lines = [
+                f'{{"timestamp": "2020-01-{index + 1:02d}T00:00:00+00:00", "value": {index}}}'
+                for index in range(20)
+            ]
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            full, truncated = a.read_journal_window(path)
+            self.assertFalse(truncated)
+            self.assertEqual(len(full), 20)
+            tail, truncated = a.read_journal_window(path, max_bytes=len(lines[0]) * 4 + 5)
+            self.assertTrue(truncated)
+            self.assertLess(len(tail), 20)
+            self.assertGreater(len(tail), 0)
+
+    def test_journal_reader_zero_max_lines_returns_empty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "window.jsonl"
+            path.write_text(
+                "\n".join(
+                    json.dumps({"timestamp": (START + dt.timedelta(days=index)).isoformat(),
+                                "value": index})
+                    for index in range(5)
+                ) + "\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(a.read_journal(path, max_lines=0), [])
+            self.assertEqual(a.read_journal(path, max_lines=-1), [])
+
+    def test_journal_window_truncated_only_when_tail_cannot_reach_not_before(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "long.jsonl"
+            path.write_text(
+                "\n".join(
+                    json.dumps({
+                        "timestamp": (START + dt.timedelta(days=index)).isoformat(),
+                        "value": index,
+                    })
+                    for index in range(400)
+                ) + "\n",
+                encoding="utf-8",
+            )
+            max_bytes = 4000
+            # The tail reaches back well before day 350, so the window is whole.
+            records, truncated = a.read_journal_window(
+                path, not_before=(START + dt.timedelta(days=350)).isoformat(),
+                max_bytes=max_bytes,
+            )
+            self.assertFalse(truncated)
+            self.assertGreater(len(records), 0)
+            # Day 300 is before the earliest row the tail can contain.
+            records, truncated = a.read_journal_window(
+                path, not_before=(START + dt.timedelta(days=300)).isoformat(),
+                max_bytes=max_bytes,
+            )
+            self.assertTrue(truncated)
+            self.assertGreater(len(records), 0)
+
+    def test_sqlite_window_pads_timezones_and_filters_calendar_days(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "offset.db"
+            connection = sqlite3.connect(path)
+            connection.execute("CREATE TABLE readings(day TEXT, value REAL)")
+            connection.executemany("INSERT INTO readings VALUES(?,?)", [
+                ("2026-09-01T00:30:00+02:00", 1.0),
+                ("2026-09-01T23:30:00-02:00", 2.0),
+                ("2026-09-02T00:30:00+02:00", 3.0),
+            ])
+            connection.commit()
+            connection.close()
+            records, truncated = a.load_window_records({}, {
+                "kind": "sqlite", "path": str(path), "table": "readings",
+                "columns": ["value"], "time_column": "day",
+            }, dt.date(2026, 9, 1), dt.date(2026, 9, 1))
+            self.assertFalse(truncated)
+            self.assertEqual([row["value"] for row in records], [1.0, 2.0])
+
+    def test_non_finite_numeric_parameters_fall_back_safely(self):
+        now = dt.datetime(2020, 1, 10, tzinfo=dt.timezone.utc)
+        records = [
+            {
+                "timestamp": (START + dt.timedelta(days=index)).isoformat(),
+                "value": 10.0 + index % 3,
+                "upper": 11.0 + index % 4,
+                "risk": index % 2,
+                "outcome": "clean",
+                "lat": 41.0 + index * 0.01,
+                "lon": 1.0,
+            }
+            for index in range(30)
+        ]
+        inline = {"kind": "inline", "records": records}
+        for bad in (float("nan"), float("inf"), "nan", "Infinity"):
+            findings = [
+                a.threshold_materiality({
+                    "now": now, "params": {
+                        "source": inline, "lower_key": "value", "upper_key": "upper",
+                        "threshold": 11, "coverage_tolerance": bad,
+                    },
+                }),
+                a.outcome_calibration({
+                    "now": now, "params": {
+                        "alerts": inline, "outcomes": inline, "outcome_key": "outcome",
+                        "positive_labels": ["bad"], "negative_labels": ["clean"],
+                        "response_days": bad, "min_labels": bad,
+                    },
+                }),
+                a.neighbour_reports({
+                    "now": now, "params": {
+                        "events": inline, "origin": [41.0, 1.0],
+                        "window_days": bad, "local_radius_km": bad,
+                        "regional_radius_km": bad, "local_value": 0,
+                        "alert_threshold": 5,
+                    },
+                }),
+                a.baseline_deviation({
+                    "now": now, "params": {
+                        "source": inline, "key": "value", "period_key": "timestamp",
+                        "period_slice": bad, "require_coverage": True,
+                        "min_coverage_pct": bad, "min_baseline": bad,
+                        "deviation_threshold": bad, "relative_threshold": bad,
+                        "coverage": {"sample_pct": 100},
+                    },
+                }),
+            ]
+            for finding in findings:
+                if finding is not None:
+                    text = engine.json_text(finding)
+                    json.loads(
+                        text,
+                        parse_constant=lambda token: (_ for _ in ()).throw(
+                            ValueError(token)
+                        ),
+                    )
+        with self.assertRaises(ValueError):
+            a.lagged_association({
+                "now": now, "params": {
+                    "driver": {"source": inline, "key": "value"},
+                    "response": {"source": inline, "key": "upper"},
+                    "lags": [float("nan")],
+                },
+            })
+        finding = a.lagged_association({
+            "now": now, "params": {
+                "driver": {"source": inline, "key": "value"},
+                "response": {"source": inline, "key": "upper"},
+                "min_pairs": float("nan"), "alpha": float("inf"),
+                "min_abs_rho": float("nan"),
+            },
+        })
+        self.assertIn(finding["verdict"], {
+            engine.VERDICT_INSUFFICIENT, engine.VERDICT_NOT_MATERIAL,
+            engine.VERDICT_MATERIAL, engine.VERDICT_RESOLVED,
+        })
+
+    def test_load_window_records_is_time_bounded_for_sqlite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "window.db"
+            connection = sqlite3.connect(path)
+            connection.execute("CREATE TABLE readings(day TEXT, value REAL)")
+            connection.executemany("INSERT INTO readings VALUES(?,?)", [
+                ((START + dt.timedelta(days=index)).isoformat(), index)
+                for index in range(1, 200)
+            ])
+            connection.commit()
+            connection.close()
+            records, truncated = a.load_window_records({}, {
+                "kind": "sqlite", "path": str(path), "table": "readings",
+                "columns": ["value"], "time_column": "day",
+            }, dt.date(2020, 1, 5), dt.date(2020, 1, 10))
+            self.assertFalse(truncated)
+            self.assertEqual(len(records), 6)
+            self.assertEqual(records[0]["value"], 4)
+            self.assertEqual(records[-1]["value"], 9)
 
 
 class CatalogueIntegrityTest(unittest.TestCase):

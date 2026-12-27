@@ -166,16 +166,24 @@ While the SG2002 NPU cannot handle traditional "Backpropagation" (deep training)
     *   The NPU generates a 512D "Feature Vector" (Embedding).
     *   The Agent stores this in `memory/features.json`.
 2.  **Synthesis Module (`local_learn`)**:
-    *   The CPU runs a K-Nearest Neighbors (KNN) or SVM trainer on the stored vectors.
-    *   This creates a lightweight `.pkl` "Memory" file.
+    *   The CPU trains a lightweight nearest-centroid classifier on the stored
+        vectors and writes a JSON "Memory" file with `type: nearest_centroid`,
+        `dimension`, sorted `labels`, per-label `centroids`, and sample `counts`.
+    *   The default path is `/tmp/nora/local_learn/models/local_learn_model.json`,
+        or `save_path` when supplied. `TMPDIR` is never trusted.
+    *   `save_path` must stay under a trusted root (`NORA_LOCAL_LEARN_DIR`,
+        `NORA_STATE_DIR`, `NORA_TRUSTED_ROOTS`, `/tmp/nora`, or
+        `/root/.picoclaw/workspace`). Writes are atomic with mode `0600`.
+    *   The skill returns `model_path`, `model_type`, `labels`, `dimension`, and
+        `sample_count` as JSON.
 3.  **Inference Module**:
-    *   The next time the camera sees an object, it extracts the feature and compares it to the "Memory" file.
+    *   The next time the camera sees an object, it extracts the feature and compares it to the labels and centroids in the JSON "Memory" file.
     *   Result: The Agent has "learned" to recognize a new object (e.g., a specific vine pest) locally.
 
 ### Organizing as Modules:
 *   **`/root/skills/`**: Source code and compiled binaries.
 *   **`/root/models/`**: Static `.cvimodel` files (The "Genetics").
-*   **`/root/memory/`**: Learned `.pkl` and `.json` data (The "Experience").
+*   **`/root/memory/`**: Learned JSON model files (such as `local_learn_model.json`) and feature data (The "Experience").
 
 ---
 *This setup ensures that while the Go Agent remains static and reliable, the overall capability of the autonomous system expands infinitely through code generation.*

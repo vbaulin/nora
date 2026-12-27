@@ -8,4 +8,8 @@ desc: PicoClaw
 desc[zh]: PicoClaw
 files:
   app.yaml: app.yaml
+  main.py: main.py
+  config.py: config.py
+  ui.py: ui.py
+  picoclaw.py: picoclaw.py
   img: img

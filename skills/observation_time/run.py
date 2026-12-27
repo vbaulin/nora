@@ -190,8 +190,8 @@ def _zone(timezone):
     try:
         import zoneinfo
         return zoneinfo.ZoneInfo(str(timezone))
-    except Exception:
-        return None
+    except Exception as exc:
+        raise ValueError(f"unknown timezone: {timezone}") from exc
 
 
 def reference_moment(now=None, timezone=None):
@@ -374,14 +374,14 @@ def resolve(text="", now=None, timezone=None, explicit=None):
             return result
 
     found = find_days(text, today)
-    past = [item for item in found if item["day"] <= today]
-    days = sorted({item["day"] for item in past})
+    days = sorted({item["day"] for item in found})
+    future_days = [item for item in found if item["day"] > today]
     result["matched"] = [item["phrase"] for item in found]
     result["candidates"] = [
         {"day": item["day"].isoformat(), "phrase": item["phrase"], "future": item["day"] > today}
         for item in found
     ]
-    if len(days) == 1:
+    if len(days) == 1 and not future_days:
         day = days[0]
         clock = find_clock(text)
         observed = day.isoformat()
@@ -397,7 +397,7 @@ def resolve(text="", now=None, timezone=None, explicit=None):
             "precision": precision,
             "is_message_day": day == today,
         })
-    elif len(days) > 1 or (found and not past):
+    elif days:
         result.update({
             "source": "ambiguous",
             "day": None,

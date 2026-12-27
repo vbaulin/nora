@@ -8,4 +8,5 @@ timeout: 10
 requires_hardware: true
 ---
 # Hardware Diagnostic Skill
-Reports the presence of Cvitek SDK libraries and SDR sensor firmware.
+Reports the presence of Cvitek SDK libraries and SDR sensor firmware as
+JSON-encoded `libraries` and `firmware` fields.

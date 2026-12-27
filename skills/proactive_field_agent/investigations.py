@@ -66,8 +66,32 @@ def iso_now():
     return utcnow().isoformat()
 
 
+def _reject_json_constant(token):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _ensure_finite(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("non-finite number")
+    if isinstance(value, dict):
+        for item in value.values():
+            _ensure_finite(item)
+    elif isinstance(value, list):
+        for item in value:
+            _ensure_finite(item)
+    return value
+
+
+def _loads(value, default):
+    try:
+        parsed = json.loads(value, parse_constant=_reject_json_constant)
+        return _ensure_finite(parsed)
+    except (TypeError, ValueError):
+        return default
+
+
 def json_text(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str, allow_nan=False)
 
 
 def digest(value):
@@ -76,16 +100,18 @@ def digest(value):
 
 def as_float(value, default=0.0):
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return default
+    return number if math.isfinite(number) else default
 
 
 def as_int(value, default=0):
     try:
-        return int(float(value))
+        number = float(value)
     except (TypeError, ValueError):
         return default
+    return int(number) if math.isfinite(number) else default
 
 
 def parse_day(value):
@@ -120,7 +146,10 @@ def open_field_db(repo_path):
     if not source.exists():
         return None
     try:
-        connection = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+        connection = sqlite3.connect(
+            f"file:{source}?mode=ro", uri=True, timeout=15.0,
+        )
+        connection.execute("PRAGMA busy_timeout=15000")
     except sqlite3.Error:
         return None
     connection.row_factory = sqlite3.Row
@@ -158,6 +187,7 @@ def ensure_tables(connection):
             sample_size INTEGER NOT NULL DEFAULT 0,
             verdict TEXT NOT NULL,
             confidence REAL NOT NULL DEFAULT 0.0,
+            headline_json TEXT NOT NULL DEFAULT '{}',
             findings_json TEXT NOT NULL,
             limitations_json TEXT NOT NULL,
             options_json TEXT NOT NULL,
@@ -173,22 +203,28 @@ def ensure_tables(connection):
             ON investigations(field_id, topic, created_at DESC);
         """
     )
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(investigations)")}
+    if "headline_json" not in columns:
+        connection.execute(
+            "ALTER TABLE investigations ADD COLUMN headline_json TEXT NOT NULL DEFAULT '{}'"
+        )
     connection.commit()
 
 
 def investigation_dict(row):
     item = dict(row)
-    for column, key in (
-        ("findings_json", "findings"),
-        ("limitations_json", "limitations"),
-        ("options_json", "options"),
-        ("evidence_json", "evidence"),
-        ("internal_actions_json", "internal_actions"),
+    raw_headline = item.pop("headline_json", None)
+    headline = _loads(raw_headline, {}) if raw_headline else {}
+    item["headline"] = headline if isinstance(headline, dict) else {}
+    for column, key, expected in (
+        ("findings_json", "findings", dict),
+        ("limitations_json", "limitations", list),
+        ("options_json", "options", list),
+        ("evidence_json", "evidence", list),
+        ("internal_actions_json", "internal_actions", list),
     ):
-        try:
-            item[key] = json.loads(item.pop(column))
-        except (KeyError, ValueError):
-            item[key] = []
+        parsed = _loads(item.pop(column, None), None)
+        item[key] = parsed if isinstance(parsed, expected) else expected()
     return item
 
 
@@ -207,6 +243,7 @@ def store_investigation(connection, finding):
     values = (
         finding.get("window_end"), int(finding.get("sample_size") or 0),
         float(finding.get("confidence") or 0.0),
+        json_text(finding.get("headline") or {}),
         json_text(finding.get("findings") or {}),
         json_text(finding.get("limitations") or []),
         json_text(finding.get("options") or []),
@@ -218,8 +255,8 @@ def store_investigation(connection, finding):
         connection.execute(
             """
             UPDATE investigations SET
-                window_end=?, sample_size=?, confidence=?, findings_json=?,
-                limitations_json=?, options_json=?, evidence_json=?,
+                window_end=?, sample_size=?, confidence=?, headline_json=?,
+                findings_json=?, limitations_json=?, options_json=?, evidence_json=?,
                 internal_actions_json=?, open_question=?, updated_at=?
             WHERE fingerprint=?
             """,
@@ -236,16 +273,17 @@ def store_investigation(connection, finding):
         """
         INSERT INTO investigations(
             field_id, topic, question, method, window_start, window_end,
-            sample_size, verdict, confidence, findings_json, limitations_json,
-            options_json, evidence_json, internal_actions_json, open_question,
-            status, fingerprint, created_at, updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            sample_size, verdict, confidence, headline_json, findings_json,
+            limitations_json, options_json, evidence_json, internal_actions_json,
+            open_question, status, fingerprint, created_at, updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
             finding.get("field_id"), finding["topic"], finding["question"],
             finding["method"], finding.get("window_start"), finding.get("window_end"),
             int(finding.get("sample_size") or 0), finding["verdict"],
             float(finding.get("confidence") or 0.0),
+            json_text(finding.get("headline") or {}),
             json_text(finding.get("findings") or {}),
             json_text(finding.get("limitations") or []),
             json_text(finding.get("options") or []),
@@ -441,11 +479,12 @@ def investigate_leaf_wetness(ctx):
     near_saturation_hours = sum(as_int(row.get("near_saturation_hours")) for row in rows)
     rh95_hours = sum(as_int(row.get("humidity_wet_hours")) for row in rows)
     rain_wet_hours = sum(as_int(row.get("rain_wet_hours")) for row in rows)
-    confirmed_days = sorted(
-        parse_day(row["day"]) for row in rows
+    confirmed_rows = [
+        row for row in rows
         if as_float(row.get("infection_index")) >= INFECTION_THRESHOLD
-    )
-    confirmed_days = [day for day in confirmed_days if day]
+        and parse_day(row["day"])
+    ]
+    confirmed_days = [parse_day(row["day"]) for row in confirmed_rows]
 
     uncertain = [
         row for row in rows
@@ -454,16 +493,26 @@ def investigate_leaf_wetness(ctx):
         and as_int(row.get("near_saturation_hours")) > 0
     ]
 
-    def covered_by_confirmed_signal(row):
+    def covering_confirmed_rows(row):
         day = parse_day(row["day"])
         if not day:
-            return False
-        return any(
-            abs((day - other).days) <= COVERAGE_TOLERANCE_DAYS
-            for other in confirmed_days
+            return []
+        return [
+            other for other in confirmed_rows
+            if abs((day - parse_day(other["day"])).days) <= COVERAGE_TOLERANCE_DAYS
+        ]
+
+    def rain_driven(confirmed_row):
+        return (
+            as_int(confirmed_row.get("rain_wet_hours")) > 0
+            or as_float(confirmed_row.get("rain")) > 0
         )
 
-    covered = [row for row in uncertain if covered_by_confirmed_signal(row)]
+    covered = [row for row in uncertain if covering_confirmed_rows(row)]
+    covered_by_rain = sum(
+        1 for row in covered
+        if any(rain_driven(other) for other in covering_confirmed_rows(row))
+    )
     open_days = [row for row in uncertain if row not in covered]
     max_potential = max((as_float(row.get("potential_infection_index")) for row in open_days), default=0.0)
     max_primary = max((as_float(row.get("infection_index")) for row in open_days), default=0.0)
@@ -474,6 +523,8 @@ def investigate_leaf_wetness(ctx):
         "measured_wetness_days": measured_days,
         "uncertain_days": len(uncertain),
         "uncertain_days_covered_by_confirmed_signal": len(covered),
+        "uncertain_days_covered_by_rain": covered_by_rain,
+        "uncertain_days_covered_by_humidity": len(covered) - covered_by_rain,
         "unresolved_days": len(open_days),
         "unresolved_day_list": [row["day"] for row in open_days][:10],
         "max_upper_bound_index": round(max_potential, 1),
@@ -597,20 +648,24 @@ def local_disease_state(observations, disease):
     return {}
 
 
-def local_alert_value(payload, disease):
+def local_alert_value(payload, disease, thresholds=None):
+    thresholds = thresholds if isinstance(thresholds, dict) else {}
     if disease == "downy_mildew":
         value = max(
             as_float(payload.get("goidanich_daily_risk")),
             as_float(payload.get("rossi_risk")),
         )
-        return value, value >= 50.0, "%"
+        threshold = as_float(thresholds.get("downy_mildew"), 50.0)
+        return value, value >= threshold, "%"
     if disease == "powdery_mildew":
         value = as_float(payload.get("powdery_uc_risk"))
-        return value, value >= 50.0 or bool(payload.get("powdery_pmi_treatment_due")), "%"
+        threshold = as_float(thresholds.get("powdery_mildew"), 50.0)
+        return value, value >= threshold or bool(payload.get("powdery_pmi_treatment_due")), "%"
     if disease == "black_rot":
         value = as_float(payload.get("black_rot_infection_index"))
         forecast = as_float(payload.get("forecast_max"))
-        return value, max(value, forecast) >= INFECTION_THRESHOLD, "dh"
+        threshold = as_float(thresholds.get("black_rot"), INFECTION_THRESHOLD)
+        return value, max(value, forecast) >= threshold, "dh"
     return 0.0, False, ""
 
 
@@ -641,10 +696,7 @@ def peer_events(field_db, coordinates, window_days=PEER_WINDOW_DAYS, now=None):
     for row in rows:
         if str(row["signal_type"] or "").lower() not in {"contagion", "disease"}:
             continue
-        try:
-            metadata = json.loads(row["metadata"]) if row["metadata"] else {}
-        except (TypeError, ValueError):
-            metadata = {}
+        metadata = _loads(row["metadata"], {}) if row["metadata"] else {}
         if not isinstance(metadata, dict):
             metadata = {}
         peer_id = str(row["peer_id"] or "")
@@ -668,22 +720,32 @@ def peer_events(field_db, coordinates, window_days=PEER_WINDOW_DAYS, now=None):
     return events
 
 
+INSPECTION_OPERATION_TYPES = (
+    CONFIRMED_SYMPTOM_TYPES | CLEAN_INSPECTION_TYPES | FALSE_ALARM_TYPES
+    | {"inspection", "scouting", "disease_observation"}
+)
+
+
 def recent_confirmed_inspection(connection, field_id, days=RECENT_INSPECTION_DAYS, now=None):
     moment = now or utcnow()
     since = (moment - dt.timedelta(days=int(days))).isoformat()
+    marks = ",".join("?" for _ in INSPECTION_OPERATION_TYPES)
     row = connection.execute(
-        "SELECT occurred_at, operation_type FROM operations "
-        "WHERE field_id=? AND occurred_at>=? ORDER BY occurred_at DESC LIMIT 1",
-        (field_id, since),
+        f"SELECT occurred_at, operation_type FROM operations "
+        f"WHERE field_id=? AND occurred_at>=? AND lower(operation_type) IN ({marks}) "
+        "ORDER BY occurred_at DESC LIMIT 1",
+        [field_id, since, *sorted(INSPECTION_OPERATION_TYPES)],
     ).fetchone()
     return dict(row) if row else None
 
 
 def last_confirmed_inspection(connection, field_id):
+    marks = ",".join("?" for _ in INSPECTION_OPERATION_TYPES)
     row = connection.execute(
-        "SELECT occurred_at, operation_type FROM operations "
-        "WHERE field_id=? ORDER BY occurred_at DESC LIMIT 1",
-        (field_id,),
+        f"SELECT occurred_at, operation_type FROM operations "
+        f"WHERE field_id=? AND lower(operation_type) IN ({marks}) "
+        "ORDER BY occurred_at DESC LIMIT 1",
+        [field_id, *sorted(INSPECTION_OPERATION_TYPES)],
     ).fetchone()
     return dict(row) if row else None
 
@@ -760,9 +822,11 @@ def investigate_peer_divergence(ctx):
         by_disease.setdefault(item["disease"] or "unknown", []).append(item)
     divergent = []
     agreeing = []
+    local_missing = []
+    thresholds = ctx.get("alert_thresholds")
     for disease, items in sorted(by_disease.items()):
         payload = local_disease_state(ctx.get("observations"), disease)
-        value, in_alert, unit = local_alert_value(payload, disease)
+        value, in_alert, unit = local_alert_value(payload, disease, thresholds)
         nearest = min(item["distance_km"] for item in items)
         summary = {
             "disease": disease,
@@ -776,6 +840,8 @@ def investigate_peer_divergence(ctx):
             "local_in_alert": in_alert,
             "local_model_available": bool(payload),
         }
+        if not payload:
+            local_missing.append(disease)
         if payload and not in_alert and nearest <= LOCAL_PEER_RADIUS_KM:
             divergent.append(summary)
         else:
@@ -787,18 +853,21 @@ def investigate_peer_divergence(ctx):
         "peer_events_in_window": len(near),
         "divergent": divergent,
         "consistent": agreeing,
+        "local_model_unavailable": local_missing,
         "recent_local_inspection": inspection,
         "last_local_inspection_day": str((last_inspection or {}).get("occurred_at") or "")[:10] or None,
         "local_radius_km": LOCAL_PEER_RADIUS_KM,
     }
     common = dict(base, **{"sample_size": len(near), "findings": findings})
     if not divergent or inspection:
+        reason = "local_model_unavailable" if local_missing and not divergent else None
         return dict(common, **{
             "verdict": VERDICT_NOT_MATERIAL,
-            "confidence": 0.6,
+            "confidence": 0.4 if reason else 0.6,
             "headline": {
                 "divergent": [item["disease"] for item in divergent],
                 "inspected": bool(inspection),
+                **({"reason": reason, "diseases": local_missing} if reason else {}),
             },
             "options": [],
             "internal_actions": [],
@@ -834,12 +903,28 @@ def investigate_alert_calibration(ctx):
     field_id = profile["field_id"]
     moment = ctx.get("now") or utcnow()
     since = (moment - dt.timedelta(days=CALIBRATION_WINDOW_DAYS)).isoformat()
-    alerts = connection.execute(
+    thresholds = ctx.get("alert_thresholds") if isinstance(ctx.get("alert_thresholds"), dict) else {}
+    raised_at = None
+    if thresholds.get("raised"):
+        raised_at = parse_moment(thresholds.get("updated_at"))
+    rows = connection.execute(
         "SELECT id, kind, notified_at FROM proposals "
         "WHERE field_id=? AND kind='field_check' AND notified_at IS NOT NULL "
-        "AND notified_at>=? ORDER BY notified_at",
+        "AND COALESCE(delivery_status,'')<>'covered' AND notified_at>=? "
+        "ORDER BY notified_at",
         (field_id, since),
     ).fetchall()
+    alerts = []
+    for row in rows:
+        sent = parse_moment(row["notified_at"])
+        if not sent:
+            continue
+        # An alert sent before the threshold was raised says nothing about
+        # whether the new threshold is still too low. Counting it again would
+        # re-propose the same decision forever.
+        if raised_at is not None and sent < raised_at:
+            continue
+        alerts.append(row)
     if not alerts:
         return None
     operations = connection.execute(
@@ -883,6 +968,7 @@ def investigate_alert_calibration(ctx):
         "false_alarms": tally["false_alarm"],
         "window_days": CALIBRATION_WINDOW_DAYS,
         "response_window_days": RECENT_INSPECTION_DAYS,
+        "alert_thresholds": thresholds,
     }
     base = {
         "topic": TOPIC_CALIBRATION,
@@ -911,15 +997,15 @@ def investigate_alert_calibration(ctx):
         })
     negatives = tally["clean"] + tally["false_alarm"]
     if tally["confirmed"] == 0 and negatives >= MIN_CALIBRATION_LABELS:
+        options = [{"id": "keep_alert_threshold", "cost": "none", "params": {}}]
+        if not thresholds.get("raised"):
+            options.insert(0, {"id": "raise_alert_threshold", "cost": "none", "params": {}})
         return dict(base, **{
             "verdict": VERDICT_MATERIAL,
             "confidence": min(0.9, round(0.5 + 0.05 * negatives, 2)),
             "headline": {"answered": answered, "confirmed": 0},
             "open_question": "whether this field's alert threshold is set too low for local conditions",
-            "options": [
-                {"id": "raise_alert_threshold", "cost": "none", "params": {}},
-                {"id": "keep_alert_threshold", "cost": "none", "params": {}},
-            ],
+            "options": options,
             "internal_actions": [],
         })
     return dict(base, **{
@@ -949,7 +1035,7 @@ def field_coordinates(profile):
 
 def run_investigations(connection, profile, repo_path, observations, now=None,
                        window_days=DEFAULT_WINDOW_DAYS, hardware_option_allowed=True,
-                       wetness_reference_peer=None):
+                       wetness_reference_peer=None, alert_thresholds=None):
     """Run every investigator for one field and store the findings."""
     ensure_tables(connection)
     field_db = open_field_db(repo_path)
@@ -964,6 +1050,7 @@ def run_investigations(connection, profile, repo_path, observations, now=None,
         "coordinates": field_coordinates(profile),
         "hardware_option_allowed": hardware_option_allowed,
         "wetness_reference_peer": wetness_reference_peer,
+        "alert_thresholds": alert_thresholds or {},
     }
     records = []
     try:
@@ -1094,16 +1181,22 @@ TEXTS = {
             "El que no puc resoldre amb les meves dades és {question}."
         ),
         "wetness_covered_clause": (
-            ", i en {covered} d'ells el senyal confirmat de pluja va creuar igualment el llindar, "
-            "de manera que no canviaven cap decisió"
+            ", i en {covered} d'ells un creuament confirmat del llindar del model va arribar igualment "
+            "({rain} per pluja, {humidity} per humitat), de manera que no canviaven cap decisió"
         ),
         "wetness_closed_title": "Humectació del dosser a {name}: tancat",
         "wetness_closed": (
             "{name}: tanco la comprovació d'humectació. He revisat {days} dies ({start} a {end}): "
-            "{uncertain} amb ambigüitat, i en tots ells el senyal confirmat de pluja va creuar el llindar "
-            "igualment en un marge de dos dies. Conclusió: aquesta temporada la incertesa d'humectació "
-            "no ha canviat cap decisió de tractament en aquest camp i no proposo cap sensor. "
-            "Reobriré la qüestió només si apareixen dies ambigus sense resoldre."
+            "{uncertain} ambigus, i {covered} resolts per un creuament confirmat del llindar del model "
+            "dins de dos dies ({rain} per pluja i {humidity} per humitat). Conclusió: aquesta temporada "
+            "la incertesa d'humectació no ha canviat cap decisió de tractament en aquest camp i no "
+            "proposo cap sensor. Reobriré la qüestió només si apareixen dies ambigus sense resoldre."
+        ),
+        "wetness_closed_none": (
+            "{name}: tanco la comprovació d'humectació. He revisat {days} dies ({start} a {end}) "
+            "sense dies ambigus. Conclusió: aquesta temporada la incertesa d'humectació no ha canviat "
+            "cap decisió de tractament en aquest camp i no proposo cap sensor. Reobriré la qüestió "
+            "només si apareixen dies ambigus sense resoldre."
         ),
         "wetness_measured_title": "Humectació del dosser a {name}: resolt",
         "wetness_measured": (
@@ -1160,15 +1253,22 @@ TEXTS = {
             "Lo que no puedo resolver con mis datos es {question}."
         ),
         "wetness_covered_clause": (
-            ", y en {covered} de ellos la señal confirmada de lluvia cruzó igualmente el umbral, "
-            "así que no cambiaban ninguna decisión"
+            ", y en {covered} de ellos un cruce confirmado del umbral del modelo llegó igualmente "
+            "({rain} por lluvia, {humidity} por humedad), así que no cambiaban ninguna decisión"
         ),
         "wetness_closed_title": "Humedad del dosel en {name}: cerrado",
         "wetness_closed": (
             "{name}: cierro la comprobación de humectación. He revisado {days} días ({start} a {end}): "
-            "{uncertain} con ambigüedad, y en todos ellos la señal confirmada de lluvia cruzó el umbral "
-            "igualmente en un margen de dos días. Conclusión: esta temporada la incertidumbre de humectación "
-            "no ha cambiado ninguna decisión de tratamiento en este campo y no propongo ningún sensor. "
+            "{uncertain} ambiguos, y {covered} resueltos por un cruce confirmado del umbral del modelo "
+            "en un margen de dos días ({rain} por lluvia y {humidity} por humedad). Conclusión: esta "
+            "temporada la incertidumbre de humectación no ha cambiado ninguna decisión de tratamiento "
+            "en este campo y no propongo ningún sensor. Reabriré la cuestión solo si aparecen días "
+            "ambiguos sin resolver."
+        ),
+        "wetness_closed_none": (
+            "{name}: cierro la comprobación de humectación. He revisado {days} días ({start} a {end}) "
+            "sin días ambiguos. Conclusión: esta temporada la incertidumbre de humectación no ha "
+            "cambiado ninguna decisión de tratamiento en este campo y no propongo ningún sensor. "
             "Reabriré la cuestión solo si aparecen días ambiguos sin resolver."
         ),
         "wetness_measured_title": "Humedad del dosel en {name}: resuelto",
@@ -1226,16 +1326,22 @@ TEXTS = {
             "What I cannot settle from my own data is {question}."
         ),
         "wetness_covered_clause": (
-            ", and on {covered} of them the confirmed rain signal crossed the threshold anyway, "
-            "so they changed no decision"
+            ", and on {covered} of them a confirmed model threshold crossing arrived anyway "
+            "({rain} from rain, {humidity} from humidity), so they changed no decision"
         ),
         "wetness_closed_title": "Canopy wetness at {name}: closed",
         "wetness_closed": (
             "{name}: I am closing the canopy-wetness check. I reviewed {days} days ({start} to {end}): "
-            "{uncertain} were ambiguous, and on every one of them the confirmed rain signal crossed the "
-            "threshold anyway within two days. Conclusion: this season the wetness uncertainty changed no "
-            "treatment decision in this field, and I am not proposing a sensor. "
-            "I will reopen the question only if unresolved ambiguous days appear."
+            "{uncertain} were ambiguous, and {covered} were covered by a confirmed model threshold "
+            "crossing within two days ({rain} from rain and {humidity} from humidity). Conclusion: this "
+            "season the wetness uncertainty changed no treatment decision in this field, and I am not "
+            "proposing a sensor. I will reopen the question only if unresolved ambiguous days appear."
+        ),
+        "wetness_closed_none": (
+            "{name}: I am closing the canopy-wetness check. I reviewed {days} days ({start} to {end}) "
+            "and found no ambiguous days. Conclusion: this season the wetness uncertainty changed no "
+            "treatment decision in this field, and I am not proposing a sensor. I will reopen the "
+            "question only if unresolved ambiguous days appear."
         ),
         "wetness_measured_title": "Canopy wetness at {name}: resolved",
         "wetness_measured": (
@@ -1305,16 +1411,19 @@ PEER_CLOSURE_REASONS = {
         "inspected": "Consta una inspecció confirmada posterior en aquest camp.",
         "distant": "El senyal confirmat més proper ja queda fora del radi regional que faig servir.",
         "agreed": "El model local i els taulers veïns ja coincideixen.",
+        "no_local_model": "No hi ha estat del model local per a aquesta malaltia, així que tanco l'avís veí sense concloure que coincideixin.",
     },
     "es": {
         "inspected": "Consta una inspección confirmada posterior en este campo.",
         "distant": "La señal confirmada más cercana ya queda fuera del radio regional que uso.",
         "agreed": "El modelo local y los tableros vecinos ya coinciden.",
+        "no_local_model": "No hay estado del modelo local para esta enfermedad, así que cierro el aviso vecino sin concluir que coincidan.",
     },
     "en": {
         "inspected": "A later confirmed inspection is recorded for this field.",
         "distant": "The nearest confirmed signal is now outside the regional radius I use.",
         "agreed": "The local model and the neighbouring boards now agree.",
+        "no_local_model": "No local model state is available for this disease, so I am closing the neighbouring-board alert without claiming agreement.",
     },
 }
 
@@ -1671,13 +1780,34 @@ def render_report(language, field_name, record):
         )
     elif topic == TOPIC_WETNESS and verdict == VERDICT_NOT_MATERIAL:
         title = texts["wetness_closed_title"].format(name=field_name)
-        body = texts["wetness_closed"].format(
-            name=field_name,
-            days=findings.get("days_analyzed", 0),
-            start=record.get("window_start") or "",
-            end=record.get("window_end") or "",
-            uncertain=findings.get("uncertain_days", 0),
-        )
+        if findings.get("uncertain_days", 0):
+            uncertain_count = findings.get("uncertain_days", 0)
+            covered_count = findings.get(
+                "uncertain_days_covered_by_confirmed_signal", uncertain_count,
+            )
+            rain_count = findings.get("uncertain_days_covered_by_rain")
+            if rain_count is None:
+                rain_count = covered_count
+            humidity_count = findings.get("uncertain_days_covered_by_humidity")
+            if humidity_count is None:
+                humidity_count = max(0, covered_count - rain_count)
+            body = texts["wetness_closed"].format(
+                name=field_name,
+                days=findings.get("days_analyzed", 0),
+                start=record.get("window_start") or "",
+                end=record.get("window_end") or "",
+                uncertain=uncertain_count,
+                covered=covered_count,
+                rain=rain_count,
+                humidity=humidity_count,
+            )
+        else:
+            body = texts["wetness_closed_none"].format(
+                name=field_name,
+                days=findings.get("days_analyzed", 0),
+                start=record.get("window_start") or "",
+                end=record.get("window_end") or "",
+            )
     elif topic == TOPIC_WETNESS and verdict == VERDICT_MATERIAL:
         systematic = ""
         if findings.get("station_never_reaches_wetness_threshold"):
@@ -1691,7 +1821,11 @@ def render_report(language, field_name, record):
         )
         covered_count = findings.get("uncertain_days_covered_by_confirmed_signal", 0)
         covered = (
-            texts["wetness_covered_clause"].format(covered=covered_count)
+            texts["wetness_covered_clause"].format(
+                covered=covered_count,
+                rain=findings.get("uncertain_days_covered_by_rain", 0),
+                humidity=findings.get("uncertain_days_covered_by_humidity", 0),
+            )
             if covered_count else ""
         )
         title = texts["wetness_material_title"].format(name=field_name)
@@ -1715,6 +1849,8 @@ def render_report(language, field_name, record):
             reason = "inspected"
         elif findings.get("reason") == "the nearest confirmed peer event is outside the regional radius":
             reason = "distant"
+        elif findings.get("local_model_unavailable"):
+            reason = "no_local_model"
         else:
             reason = "agreed"
         title = texts["peer_closed_title"].format(name=field_name)

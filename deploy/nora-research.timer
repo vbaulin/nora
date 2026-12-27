@@ -4,6 +4,8 @@ Description=Investigate new evidence and queued questions every fifteen minutes
 [Timer]
 OnBootSec=3min
 OnUnitInactiveSec=15min
+RandomizedDelaySec=2min
+Persistent=true
 Unit=nora-research.service
 
 [Install]

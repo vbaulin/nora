@@ -22,9 +22,11 @@ import datetime as dt
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import sqlite3
+import stat
 import sys
 import time
 from pathlib import Path
@@ -46,6 +48,10 @@ REPORTABLE_VERDICTS = (VERDICT_MATERIAL,)
 QUESTION_OPEN = "open"
 QUESTION_ANSWERED = "answered"
 QUESTION_CLOSED = "closed"
+
+# Answers a person can give to a finding. Accepting a finding that offers
+# options requires choosing one of them; the other answers may stand alone.
+DECISIONS = ("accepted", "rejected", "deferred", "corrected")
 
 SOURCE_SIGNAL = "signal"
 SOURCE_FEEDBACK = "feedback"
@@ -74,7 +80,12 @@ IDLE_RECHECK_SECONDS = 6 * 3600
 # Metrics that move with the clock alone. A finding whose only difference is one
 # of these has not changed its mind, and rewriting the row would be wear
 # without information.
-VOLATILE_METRIC_KEYS = frozenset({"seconds_since_last_record"})
+VOLATILE_METRIC_KEYS = frozenset({
+    "seconds_since_last_record",
+    # A forecast's timing bookkeeping moves with the clock, not with the
+    # prediction; the predicted day itself is the warning's identity.
+    "days_ahead", "recent_days_checked", "recent_crossings",
+})
 
 
 def utcnow():
@@ -85,8 +96,31 @@ def iso_now():
     return utcnow().isoformat()
 
 
+def json_safe(value):
+    """Convert non-finite floats so every output is strict JSON."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(key): json_safe(inner) for key, inner in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(item) for item in value]
+    return value
+
+
+def reject_json_constant(token):
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def json_loads(text, **options):
+    """Parse JSON without accepting NaN or Infinity."""
+    return json.loads(text, parse_constant=reject_json_constant, **options)
+
+
 def json_text(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+    return json.dumps(
+        json_safe(value), ensure_ascii=False, sort_keys=True, default=str,
+        allow_nan=False,
+    )
 
 
 def digest(value):
@@ -95,8 +129,20 @@ def digest(value):
 
 def as_float(value, default=None):
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def as_int(value, default=None):
+    """Finite integer conversion; non-finite or unparsable values use ``default``."""
+    number = as_float(value)
+    if number is None:
+        return default
+    try:
+        return int(number)
+    except (OverflowError, ValueError):
         return default
 
 
@@ -116,8 +162,9 @@ def parse_moment(value):
 def connect(state_dir):
     path = Path(state_dir)
     path.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(str(path / "research.db"))
+    connection = sqlite3.connect(str(path / "research.db"), timeout=30.0)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout=30000")
     connection.execute("PRAGMA synchronous=NORMAL")
     connection.executescript(
         """
@@ -234,35 +281,65 @@ def refresh_policy(connection):
     """
     rows = connection.execute(
         """
-        SELECT f.analysis AS analysis,
+        SELECT analysis,
                COUNT(*) AS findings,
-               SUM(CASE WHEN f.verdict=? THEN 1 ELSE 0 END) AS material,
-               SUM(CASE WHEN d.decision IN ('rejected','corrected') THEN 1 ELSE 0 END) AS declined
-        FROM findings f
-        LEFT JOIN decisions d ON d.finding_id = f.id
+               SUM(CASE WHEN verdict=? AND status NOT IN ('refuted','retired')
+                        THEN 1 ELSE 0 END) AS material
+        FROM findings
+        GROUP BY analysis
+        """,
+        (VERDICT_MATERIAL,),
+    ).fetchall()
+    declined_rows = connection.execute(
+        """
+        SELECT f.analysis AS analysis, COUNT(DISTINCT f.id) AS declined
+        FROM findings f JOIN decisions d ON d.finding_id = f.id
+        WHERE f.verdict=? AND f.status NOT IN ('refuted','retired')
+          AND d.decision IN ('rejected','corrected')
         GROUP BY f.analysis
         """,
         (VERDICT_MATERIAL,),
     ).fetchall()
+    external_rows = connection.execute(
+        """
+        SELECT analysis, COUNT(*) AS declined
+        FROM decisions
+        WHERE finding_id IS NULL AND analysis IS NOT NULL AND analysis!=''
+          AND decision IN ('rejected','corrected')
+        GROUP BY analysis
+        """
+    ).fetchall()
+    declined_by_analysis = {
+        row["analysis"]: int(row["declined"] or 0) for row in declined_rows
+    }
+    external_by_analysis = {
+        row["analysis"]: int(row["declined"] or 0) for row in external_rows
+    }
     policy = {}
     for row in rows:
         findings = int(row["findings"] or 0)
         if findings < POLICY_MIN_ATTEMPTS:
             continue
         material = int(row["material"] or 0)
-        declined = int(row["declined"] or 0)
+        linked = declined_by_analysis.get(row["analysis"], 0)
+        external = external_by_analysis.get(row["analysis"], 0)
+        declined = linked + external
         if material == 0:
             delta = POLICY_MAX_PENALTY
-        elif declined >= material:
-            # It finds things, and the human keeps saying they were not worth
-            # raising. That is evidence about the question, not about the human.
-            delta = POLICY_MAX_PENALTY // 2
         else:
-            share = material / findings
-            delta = int(round(POLICY_MAX_BONUS * min(1.0, share * 2)))
+            # A finding a person declined is not a payoff. Penalise the share
+            # of material findings declined, even when some were kept, so an
+            # analysis that mostly annoys is demoted instead of rewarded.
+            productive = min(1.0, (material / findings) * 2)
+            decline_share = min(1.0, declined / material)
+            delta = int(round(
+                POLICY_MAX_BONUS * productive * (1.0 - decline_share)
+                - abs(POLICY_MAX_PENALTY) * decline_share
+            ))
         policy[row["analysis"]] = {
             "delta": max(POLICY_MAX_PENALTY, min(POLICY_MAX_BONUS, delta)),
             "findings": findings, "material": material, "declined": declined,
+            "external_declined": external,
         }
     meta_set(connection, "analysis_policy", json_text(policy))
     return policy
@@ -327,7 +404,10 @@ def cycle_needed(connection, signature, idle_recheck_seconds=IDLE_RECHECK_SECOND
     last = parse_moment(meta_get(connection, "last_cycle_at"))
     if last is None:
         return True, "no previous cycle"
-    if (moment - last).total_seconds() >= float(idle_recheck_seconds):
+    recheck = as_float(idle_recheck_seconds, IDLE_RECHECK_SECONDS)
+    if recheck is None:
+        recheck = IDLE_RECHECK_SECONDS
+    if (moment - last).total_seconds() >= recheck:
         return True, "idle recheck: some conclusions depend on elapsed time"
     return False, "no new evidence since the last cycle"
 
@@ -380,20 +460,30 @@ def normalize_params(value):
     return value
 
 
+def question_fingerprint(subject, analysis, params=None):
+    return digest({
+        "subject": subject, "analysis": analysis,
+        "params": normalize_params(params or {}),
+    })
+
+
 def open_question(connection, subject, claim, analysis, params=None, source=SOURCE_PACK,
                   origin=None, priority=50):
     """Record one question. Re-raising the same question does not duplicate it."""
     now = iso_now()
     params = params or {}
-    fingerprint = digest({
-        "subject": subject, "analysis": analysis,
-        "params": normalize_params(params),
-    })
+    fingerprint = question_fingerprint(subject, analysis, params)
     # What this analysis has been worth on this board, so far.
-    priority = max(1, min(100, int(priority) + policy_delta(connection, analysis)))
+    priority = max(1, min(100, (as_int(priority, 50) or 50) + policy_delta(connection, analysis)))
     known = connection.execute(
         "SELECT * FROM questions WHERE fingerprint=?", (fingerprint,)
     ).fetchone()
+    if known is not None and known["status"] == QUESTION_CLOSED:
+        # A closed question is remembered, not rewritten every time a scanner
+        # sees the same shape again. Reopening is an explicit act.
+        item = question_dict(known)
+        item["created"] = False
+        return item
     if known is not None and (
         known["claim"] == claim
         and known["priority"] >= int(priority)
@@ -491,14 +581,17 @@ def due_questions(connection, limit=3, min_interval_seconds=0):
         "ORDER BY priority DESC, COALESCE(last_run_at,'') ASC, id ASC",
         (QUESTION_OPEN,),
     )
+    default_interval = as_float(min_interval_seconds, 0.0) or 0.0
     for row in rows:
         if exploratory is not None and row["id"] == exploratory["id"]:
             continue
         row = question_dict(row)
         interval = as_float(
             (row.get("params") or {}).get("min_interval_seconds"),
-            float(min_interval_seconds or 0),
+            default_interval,
         )
+        if interval is None:
+            interval = default_interval
         last = parse_moment(row.get("last_run_at"))
         if interval <= 0 or last is None or (now - last).total_seconds() >= interval:
             ready.append(row)
@@ -538,13 +631,28 @@ def finding_changed(existing, finding):
         stored_metrics = json.loads(existing["metrics_json"])
     except (TypeError, ValueError):
         stored_metrics = {}
+    try:
+        analysis = existing["analysis"]
+        verdict = existing["verdict"]
+    except (KeyError, IndexError, TypeError):
+        analysis = verdict = None
+    if (
+        analysis == "relationship_forecast"
+        and verdict == VERDICT_MATERIAL
+        and stored_metrics.get("predicted_day")
+        and stored_metrics.get("predicted_day")
+        == (finding.get("metrics") or {}).get("predicted_day")
+    ):
+        # One warning per predicted day: the passage of time does not make it
+        # a new finding.
+        return False
     if stable_metrics(stored_metrics) != stable_metrics(finding.get("metrics") or {}):
         return True
     if (existing["window_start"], existing["window_end"]) != (
         finding.get("window_start"), finding.get("window_end")
     ):
         return True
-    if int(existing["sample_size"] or 0) != int(finding.get("sample_size") or 0):
+    if as_int(existing["sample_size"], 0) != as_int(finding.get("sample_size"), 0):
         return True
     if (existing["open_question"] or None) != (finding.get("open_question") or None):
         return True
@@ -574,8 +682,8 @@ def store_finding(connection, finding):
         finding.get("question_id"), finding.get("subject") or "",
         finding.get("analysis") or "", finding.get("claim") or "",
         finding.get("method") or "", finding.get("window_start"),
-        finding.get("window_end"), int(finding.get("sample_size") or 0),
-        finding.get("verdict"), float(finding.get("confidence") or 0.0),
+        finding.get("window_end"), as_int(finding.get("sample_size"), 0) or 0,
+        finding.get("verdict"), as_float(finding.get("confidence"), 0.0) or 0.0,
         json_text(finding.get("metrics") or {}),
         json_text(finding.get("limitations") or []),
         json_text(finding.get("options") or []),
@@ -622,18 +730,24 @@ def store_finding(connection, finding):
         record["created"] = False
         record["changed"] = True
         return record
-    connection.execute(
-        """
-        INSERT INTO findings(
-            question_id, subject, analysis, claim, method, window_start,
-            window_end, sample_size, verdict, confidence, metrics_json,
-            limitations_json, options_json, evidence_json, open_question,
-            status, fingerprint, created_at, updated_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        """,
-        payload + ("open", fingerprint, now, now),
-    )
-    connection.commit()
+    try:
+        connection.execute(
+            """
+            INSERT INTO findings(
+                question_id, subject, analysis, claim, method, window_start,
+                window_end, sample_size, verdict, confidence, metrics_json,
+                limitations_json, options_json, evidence_json, open_question,
+                status, fingerprint, created_at, updated_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            payload + ("open", fingerprint, now, now),
+        )
+        connection.commit()
+    except sqlite3.IntegrityError:
+        # Another writer inserted the same fingerprint between our select and
+        # insert. Fall back to the existing-row path instead of aborting a cycle.
+        connection.rollback()
+        return store_finding(connection, finding)
     row = connection.execute(
         "SELECT * FROM findings WHERE fingerprint=?", (fingerprint,)
     ).fetchone()
@@ -746,6 +860,26 @@ def list_findings(connection, subject=None, verdict=None, limit=20):
     return [finding_dict(row) for row in connection.execute(query, values)]
 
 
+def reportable_findings(connection, subject=None, limit=20):
+    """Open material findings that need a person, filtered before the limit."""
+    clauses = ["verdict=?", "status='open'"]
+    values = [VERDICT_MATERIAL]
+    if subject:
+        clauses.append("subject=?")
+        values.append(subject)
+    results = []
+    query = "SELECT * FROM findings WHERE " + " AND ".join(clauses) + \
+        " ORDER BY updated_at DESC, id DESC"
+    for row in connection.execute(query, values):
+        item = finding_dict(row)
+        if autonomous_only_finding(item):
+            continue
+        results.append(item)
+        if len(results) >= int(limit):
+            break
+    return results
+
+
 def finding_by_id(connection, finding_id):
     row = connection.execute(
         "SELECT * FROM findings WHERE id=?", (int(finding_id),)
@@ -774,10 +908,19 @@ def yaml_scalar(value):
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return "null"
         return str(value)
     text = str(value)
-    if text == "" or any(character in text for character in ":#{}[],&*?|-<>=!%@`\"'\n"):
-        return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ") + '"'
+    if text == "" or text.strip() != text or any(
+        character in text
+        for character in ":#{}[],&*?|-<>=!%@`\"'\n\r\t\\"
+    ):
+        escaped = (
+            text.replace("\\", "\\\\").replace('"', '\\"')
+            .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+        )
+        return '"' + escaped + '"'
     return text
 
 
@@ -791,11 +934,19 @@ def measurement_task_yaml(finding, spec):
     skill = str(spec.get("skill") or "research_agent")
     if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", skill):
         raise ValueError(f"unsafe skill name: {skill}")
-    interval = max(MIN_TASK_INTERVAL_SECONDS, int(spec.get("interval_sec") or 604800))
-    iterations = max(1, min(MAX_TASK_ITERATIONS, int(spec.get("max_iterations") or 8)))
+    interval = max(
+        MIN_TASK_INTERVAL_SECONDS,
+        as_int(spec.get("interval_sec"), 604800) or 604800,
+    )
+    iterations = max(
+        1, min(MAX_TASK_ITERATIONS, as_int(spec.get("max_iterations"), 8) or 8),
+    )
     journal = str(spec.get("journal_path") or f"/tmp/monitors/{identifier}.jsonl")
+    journal = journal.replace("\r", " ").replace("\n", " ").strip()
     parameters = dict(spec.get("params") or {})
     parameters.setdefault("skill_name", skill)
+    claim = " ".join(str(finding.get("claim") or "").split())
+    timeout = max(1, as_int(spec.get("timeout"), 120) or 120)
     lines = [
         f"- id: {identifier}",
         f"  name: {yaml_scalar(spec.get('name') or finding.get('claim') or identifier)}",
@@ -804,26 +955,26 @@ def measurement_task_yaml(finding, spec):
         "  status: template",
         f"  # Drafted by research-agent from finding {finding.get('id')}"
         f" ({finding.get('analysis')}), after a human agreed it was worth measuring.",
-        f"  # Question: {str(finding.get('claim') or '')[:160]}",
+        f"  # Question: {claim[:160]}",
         "  steps:",
         "    - id: measure",
         "      action: call_skill",
         "      parameters:",
     ]
     for key, value in sorted(parameters.items()):
-        lines.append(f"        {key}: {yaml_scalar(value)}")
+        lines.append(f"        {yaml_scalar(key)}: {yaml_scalar(value)}")
     lines.extend([
         "      expect:",
         "        status: success",
-        f"      timeout: {int(spec.get('timeout') or 120)}",
+        f"      timeout: {timeout}",
         "      on_fail: continue",
         "      repeat:",
         f"        interval_sec: {interval}",
         f"        max_iterations: {iterations}",
-        f"        journal_path: {journal}",
+        f"        journal_path: {yaml_scalar(journal)}",
         "        continue_on_fail: true",
         "  success_criteria:",
-        f"    - test -f {journal}",
+        f"    - {yaml_scalar('test -f ' + journal)}",
         "",
     ])
     return "\n".join(lines)
@@ -870,7 +1021,9 @@ def forecast_from_relationship(connection, finding, question):
     lag = metrics.get("strongest_lag_days")
     if lag is None:
         return None
-    driver = params.get("driver") or {}
+    driver = dict(params.get("driver") or {})
+    if metrics.get("driver_hours"):
+        driver["hours"] = metrics["driver_hours"]
     response = metrics.get("response") or (params.get("response") or {}).get("label")
     return open_question(
         connection,
@@ -883,6 +1036,7 @@ def forecast_from_relationship(connection, finding, question):
             "lag_days": int(lag),
             "relationship": {
                 "response": response,
+                "response_hours": metrics.get("response_hours"),
                 "rho": metrics.get("strongest_rho"),
                 "samples": finding.get("sample_size"),
                 "finding_id": finding.get("id"),
@@ -961,6 +1115,45 @@ def skill_candidate_manifest(finding, spec, sources):
     return "\n".join(lines), name
 
 
+def _safe_draft_path(path):
+    target = Path(os.path.abspath(str(path)))
+    current = Path(target.anchor or "/")
+    for index, part in enumerate(target.parts[1:]):
+        current = current / part
+        if os.path.lexists(current):
+            info = os.lstat(current)
+            if stat.S_ISLNK(info.st_mode):
+                if index == 0 and current in {Path("/tmp"), Path("/var")}:
+                    continue
+                raise ValueError(f"draft path must not contain symlinks: {current}")
+            if current != target and not stat.S_ISDIR(info.st_mode):
+                raise ValueError(f"draft parent is not a directory: {current}")
+            if current == target and not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"draft file is not a regular file: {current}")
+        elif current == target:
+            break
+        else:
+            os.mkdir(current, 0o700)
+    return target
+
+
+def _write_draft_text(path, content):
+    target = _safe_draft_path(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(target), flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"draft file is not a regular file: {target}")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = None
+            handle.write(content)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return target
+
+
 def draft_skill_candidate(connection, finding, drafts_dir=None, spec=None):
     """Write an unvalidated candidate skill, sources attached.
 
@@ -989,8 +1182,7 @@ def draft_skill_candidate(connection, finding, drafts_dir=None, spec=None):
     try:
         content, name = skill_candidate_manifest(finding, spec, sources)
         target = directory / name
-        target.mkdir(parents=True, exist_ok=True)
-        (target / "SKILL.md").write_text(content, encoding="utf-8")
+        _write_draft_text(target / "SKILL.md", content)
     except (OSError, ValueError) as exc:
         return {"drafted": False, "reason": str(exc)}
     return {
@@ -1031,11 +1223,10 @@ def draft_measurement_task(connection, finding, drafts_dir=None, spec=None):
         return {"drafted": False, "reason": "no measurement is defined for this finding"}
     directory = Path(drafts_dir or DEFAULT_DRAFTS_DIR)
     try:
-        directory.mkdir(parents=True, exist_ok=True)
         content = measurement_task_yaml(finding, spec)
         name = re.sub(r"[^a-z0-9_]+", "_", f"study_{finding.get('analysis')}_{finding.get('id')}".lower())
         path = directory / f"{name}.yaml"
-        path.write_text(content, encoding="utf-8")
+        _write_draft_text(path, content)
     except (OSError, ValueError) as exc:
         return {"drafted": False, "reason": str(exc)}
     return {
@@ -1044,6 +1235,44 @@ def draft_measurement_task(connection, finding, drafts_dir=None, spec=None):
         "status": "template",
         "note": "Drafted only. Promote it to status: pending to let the executor run it.",
     }
+
+
+def source_holders(params):
+    """Every source declaration inside a question's params."""
+    params = params or {}
+    holders = []
+    for key in ("source", "primary", "reference", "alerts", "outcomes",
+                "events", "local_source"):
+        holder = params.get(key)
+        if isinstance(holder, dict):
+            holders.append(holder)
+    for key in ("driver", "response"):
+        spec = params.get(key)
+        if not isinstance(spec, dict):
+            continue
+        nested = spec.get("source")
+        if isinstance(nested, dict):
+            holders.append(nested)
+        elif "kind" in spec:
+            holders.append(spec)
+    return holders
+
+
+def widen_source(holder, factor=DEEPER_ANALYSIS_FACTOR):
+    """Multiply a source's own record cap by ``factor``."""
+    kind = str(holder.get("kind") or "journal")
+    if kind == "sqlite":
+        holder["limit"] = (as_int(holder.get("limit"), 2000) or 2000) * factor
+    elif kind == "glob":
+        holder["limit"] = (as_int(holder.get("limit"), 400) or 400) * factor
+    elif kind in {"skill", "inline"}:
+        holder["limit"] = (as_int(holder.get("limit"), 400) or 400) * factor
+        holder["max_lines"] = (as_int(holder.get("max_lines"), 400) or 400) * factor
+    else:
+        holder["max_lines"] = (as_int(holder.get("max_lines"), 400) or 400) * factor
+        holder["max_bytes"] = (
+            as_int(holder.get("max_bytes"), 256 * 1024) or 256 * 1024
+        ) * factor
 
 
 def widen_question(connection, question, factor=DEEPER_ANALYSIS_FACTOR):
@@ -1055,19 +1284,12 @@ def widen_question(connection, question, factor=DEEPER_ANALYSIS_FACTOR):
     conclusion and the wide one stay separately available.
     """
     params = json.loads(json.dumps(question.get("params") or {}))
-    source = params.get("source")
     widened = False
-    for holder in [source] + [
-        params.get(key) for key in ("primary", "reference", "alerts", "outcomes")
-    ]:
-        if not isinstance(holder, dict):
+    for holder in source_holders(params):
+        if not isinstance(holder, dict) or not holder:
             continue
-        if holder.get("kind") == "sqlite":
-            holder["limit"] = int(holder.get("limit") or 2000) * factor
-            widened = True
-        else:
-            holder["max_lines"] = int(holder.get("max_lines") or 400) * factor
-            widened = True
+        widen_source(holder, factor)
+        widened = True
     if not widened:
         return None
     params["depth"] = "extended"
@@ -1079,7 +1301,7 @@ def widen_question(connection, question, factor=DEEPER_ANALYSIS_FACTOR):
         params,
         source=SOURCE_OPERATOR,
         origin=f"deeper_analysis:{question['id']}",
-        priority=min(100, int(question.get("priority") or 50) + 10),
+        priority=min(100, (as_int(question.get("priority"), 50) or 50) + 10),
     )
 
 
@@ -1107,10 +1329,41 @@ def record_external_decision(connection, subject, analysis, decision, option_id=
 
 def record_decision(connection, finding_id, decision, option_id=None, note=None,
                     source="human", drafts_dir=None):
-    """Store what the human decided, and honour a refusal as an answer."""
+    """Store what the human decided, and honour a refusal as an answer.
+
+    A decision must be one of the known answers, and an option must be one the
+    finding actually offered: a typo or invented option id is refused rather
+    than recorded as a successful reply. Accepting a finding that offers a
+    choice requires naming the chosen option so acceptance cannot silently do
+    nothing.
+    """
     finding = finding_by_id(connection, finding_id)
     if not finding:
         return None
+    finding_status = str(finding.get("status") or "open").strip().lower()
+    if finding_status not in {"open", "deferred"}:
+        raise ValueError(
+            f"finding {finding['id']} is {finding_status} and is no longer open"
+        )
+    decision = str(decision or "").strip().lower()
+    if decision not in DECISIONS:
+        raise ValueError("decision must be one of: " + ", ".join(DECISIONS))
+    offered = option_ids(finding)
+    chosen = None if option_id is None else str(option_id).strip()
+    if chosen == "":
+        chosen = None
+    if chosen is not None and chosen not in offered:
+        offered_text = ", ".join(sorted(offered)) if offered else "none"
+        raise ValueError(
+            f"option_id {chosen!r} is not offered by finding {finding['id']} "
+            f"(offered options: {offered_text})"
+        )
+    if chosen is None and decision == "accepted" and offered:
+        raise ValueError(
+            "an accepted decision requires option_id to be one of the finding's "
+            "offered options: " + ", ".join(sorted(offered))
+        )
+    option_id = chosen
     now = iso_now()
     connection.execute(
         "INSERT INTO decisions(finding_id, subject, analysis, decision, option_id,"
@@ -1170,6 +1423,13 @@ def record_decision(connection, finding_id, decision, option_id=None, note=None,
             "claim": follow_up.get("claim"),
             "analysis": follow_up.get("analysis"),
         }
+    if (
+        record is not None
+        and decision == "accepted"
+        and option_id == DEEPER_ANALYSIS_OPTION
+        and not follow_up
+    ):
+        record["follow_up_error"] = "this finding's evidence cannot be widened"
     if record is not None and drafted:
         record["drafted_task"] = drafted
     return record
@@ -1196,10 +1456,7 @@ def can_autonomously_deepen(question, finding):
     params = question.get("params") or {}
     if params.get("depth") == "extended":
         return False
-    holders = [params.get(key) for key in (
-        "source", "primary", "reference", "alerts", "outcomes",
-    )]
-    return any(isinstance(holder, dict) for holder in holders)
+    return any(isinstance(holder, dict) and holder for holder in source_holders(params))
 
 
 # ---------------------------------------------------------------------------
@@ -1209,7 +1466,7 @@ def can_autonomously_deepen(question, finding):
 def arm_watch(connection, subject, analysis, trigger_verdicts=(VERDICT_MATERIAL,),
               question_id=None, note=None, armed_by="human", expires_days=180):
     now = iso_now()
-    expires = (utcnow() + dt.timedelta(days=int(expires_days))).isoformat()
+    expires = (utcnow() + dt.timedelta(days=as_int(expires_days, 180) or 180)).isoformat()
     connection.execute(
         """
         INSERT INTO watches(
@@ -1291,19 +1548,28 @@ def load_module(path, name):
 
 
 def discover_pack_paths(pack_dirs):
-    """Find `pack.py` files: one per domain, in any configured directory."""
+    """Find `pack.py` files: one per domain, in any configured directory.
+
+    Symlinked directories and pack files are skipped: discovery must not
+    follow a link out of the configured root into code nobody approved.
+    """
     paths = []
     for directory in pack_dirs:
-        base = Path(directory)
-        if not base.is_dir():
+        raw = str(directory or "").strip()
+        if not raw or raw == ".":
+            continue
+        base = Path(raw)
+        if base.is_symlink() or not base.is_dir():
             continue
         candidate = base / "pack.py"
-        if candidate.is_file():
+        if not candidate.is_symlink() and candidate.is_file():
             paths.append(candidate)
             continue
         for child in sorted(base.iterdir()):
+            if child.is_symlink() or not child.is_dir():
+                continue
             nested = child / "pack.py"
-            if child.is_dir() and nested.is_file():
+            if not nested.is_symlink() and nested.is_file():
                 paths.append(nested)
     return paths
 
@@ -1384,12 +1650,16 @@ def journal_finding(journal_path, finding, only_when_changed=True):
         "steps_run": 1,
         "steps_passed": 1 if finding.get("verdict") != VERDICT_INSUFFICIENT else 0,
     }
+    if finding.get("analysis") == "relationship_forecast":
+        predicted = (finding.get("metrics") or {}).get("predicted_day")
+        if predicted:
+            entry["id"] = f"research-{finding.get('id')}-{predicted}"
     try:
         path = Path(journal_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
-    except OSError:
+            handle.write(json_text(entry) + "\n")
+    except (OSError, ValueError):
         return False
     return True
 
@@ -1471,6 +1741,21 @@ def cycle(connection, registry, context, budget=None, scanners=(), journal_path=
     """
     limits = dict(DEFAULT_BUDGET)
     limits.update(budget or {})
+    # Direct callers (and JSON parameters) may hand in NaN or Infinity. A
+    # non-finite deadline would disable the cycle's wall-clock bound entirely.
+    for key in ("max_questions", "max_files", "max_lines"):
+        value = as_int(limits.get(key), DEFAULT_BUDGET[key])
+        limits[key] = DEFAULT_BUDGET[key] if value is None else value
+    for key in ("max_seconds", "max_scan_seconds", "min_interval_seconds"):
+        value = as_float(limits.get(key), DEFAULT_BUDGET[key])
+        limits[key] = DEFAULT_BUDGET[key] if value is None else value
+    for key in ("max_pair_checks",):
+        if key in limits:
+            value = as_int(limits[key], None)
+            if value is None:
+                limits.pop(key)
+            else:
+                limits[key] = value
     skip_reason = None
     if limits["max_questions"] <= 0 or limits["max_seconds"] <= 0:
         skip_reason = "no investigation budget"
@@ -1515,7 +1800,15 @@ def cycle(connection, registry, context, budget=None, scanners=(), journal_path=
             if question["id"] in attempted:
                 continue
             attempted.add(question["id"])
-            record = run_question(connection, question, registry, context)
+            try:
+                record = run_question(connection, question, registry, context)
+            except Exception as exc:  # a failed investigation must not abort the cycle
+                record = {
+                    "question_id": question["id"],
+                    "analysis": question["analysis"],
+                    "error": str(exc),
+                    "verdict": VERDICT_INSUFFICIENT,
+                }
             if follow_up_of is not None:
                 record["autonomous_follow_up_of"] = follow_up_of
             investigated.append(record)

@@ -108,6 +108,26 @@ def rounded(value, digits=1):
     return round(number, digits)
 
 
+def _int_param(value, default, minimum=None):
+    number = engine.as_int(value, default)
+    if number is None:
+        number = default
+    if minimum is not None:
+        number = max(minimum, number)
+    return number
+
+
+def _float_param(value, default, minimum=None, maximum=None):
+    number = engine.as_float(value, default)
+    if number is None:
+        number = default
+    if minimum is not None:
+        number = max(minimum, number)
+    if maximum is not None:
+        number = min(maximum, number)
+    return number
+
+
 def daily_values(ctx, source, key, time_key=None, statistic="max"):
     """{date: value} for one column of one declared source."""
     if not source or not key:
@@ -120,27 +140,50 @@ def daily_values(ctx, source, key, time_key=None, statistic="max"):
     for day, value in daily.items():
         parsed = as_day(day)
         if parsed is not None and parsed <= today and value is not None:
-            values[parsed] = float(value)
+            number = engine.as_float(value)
+            if number is not None:
+                values[parsed] = number
     return values
 
 
-def readings_hours(ctx, source, time_key=None):
-    """{date: distinct clock hours with a reading} from raw readings."""
-    records = analyses.load_records(source, ctx.get("limits"))
+def readings_hours(ctx, source, time_key=None, first=None, last=None,
+                   report_truncated=False):
+    """{date: distinct clock hours with a reading} from raw readings.
+
+    A bounded calendar window is read through the window reader so a long
+    journal or table is not silently reduced to its tail. When
+    ``report_truncated`` is true the result is ``(hours, truncated)``.
+    """
+    source = source or {}
     time_key = time_key or source.get("time_column")
+    if first is not None and last is not None:
+        records, truncated = analyses.load_window_records(
+            ctx, source, first, last, time_key,
+        )
+    else:
+        records = analyses.load_records(source, ctx.get("limits"))
+        truncated = False
     hours = {}
     for record in records:
         moment = analyses.record_moment(record, time_key)
         if moment is None:
             continue
+        if first is not None and moment.date() < first:
+            continue
+        if last is not None and moment.date() > last:
+            continue
         hours.setdefault(moment.date(), set()).add(moment.hour)
-    return hours
+    return (hours, truncated) if report_truncated else hours
 
 
 def hit(value, threshold, op=">="):
     if value is None or threshold is None:
         return False
-    return OPERATORS.get(op, OPERATORS[">="])(float(value), float(threshold))
+    value = engine.as_float(value)
+    threshold = engine.as_float(threshold)
+    if value is None or threshold is None:
+        return False
+    return OPERATORS.get(op, OPERATORS[">="])(value, threshold)
 
 
 def measure_window(values, first, last, measure, threshold=None, op=">="):
@@ -210,8 +253,8 @@ def period_comparison(ctx):
     measure = str(params.get("measure") or "mean")
     threshold = engine.as_float(params.get("threshold"))
     op = str(params.get("op") or ">=")
-    minimum_coverage = float(params.get("min_coverage") or 0.8)
-    history_seasons = int(params.get("history_seasons") or 12)
+    minimum_coverage = _float_param(params.get("min_coverage"), 0.8)
+    history_seasons = _int_param(params.get("history_seasons"), 12, 0)
     label = str(params.get("label") or key or "series")
     values = daily_values(
         ctx, source, key, params.get("time_key"), params.get("daily_statistic") or "max",
@@ -330,7 +373,14 @@ def period_comparison(ctx):
             patterns.append({
                 "kind": "persistent_high", "months": len(streak), "since": streak[-1],
             })
-        season_start = first.replace(month=int(params.get("season_start_month") or 1), day=1)
+        season_month = _int_param(params.get("season_start_month"), 1, 1)
+        if season_month > 12:
+            season_month = 1
+        season_start = first.replace(month=season_month, day=1)
+        if season_start > first:
+            # A season that begins later in the calendar year (November to
+            # February) started in the previous year when the anchor is early.
+            season_start = shift_years(season_start, -1)
         season = [
             summary for summary in months
             if summary["period"] >= season_start.strftime("%Y-%m")
@@ -374,7 +424,7 @@ def seasonal_anomaly(current, history, measure, days, params):
     of them, and its distance from their mean is large against their spread
     (allowing for the spread itself being an estimate from few seasons).
     """
-    minimum = int(params.get("min_anomaly_seasons") or MIN_ANOMALY_SEASONS)
+    minimum = _int_param(params.get("min_anomaly_seasons"), MIN_ANOMALY_SEASONS, 2)
     if current is None or len(history) < max(2, minimum):
         return None
     if min(history) <= current <= max(history):
@@ -386,7 +436,8 @@ def seasonal_anomaly(current, history, measure, days, params):
     floor = (1.0 / days) if measure == "days_at_or_above" and days else abs(mean) * 0.05
     spread = max(math.sqrt(variance), floor, 1e-9)
     score = (current - mean) / (spread * math.sqrt(1.0 + 1.0 / len(history)))
-    if abs(score) < float(params.get("anomaly_z") or ANOMALY_Z):
+    threshold_z = _float_param(params.get("anomaly_z"), ANOMALY_Z, 0.0)
+    if abs(score) < threshold_z:
         return None
     return {
         "direction": "above" if score > 0 else "below",
@@ -401,32 +452,50 @@ def seasonal_anomaly(current, history, measure, days, params):
 def resolve_side_window(kind, anchor, minimum_days):
     """Calendar window for a side, relative to the anchor day of side one.
 
-    Early in a month there is too little of it to compare, so month-based
-    windows move back to the last complete month; season windows do not.
+    Early in a month there is too little of it to compare, so every month-based
+    window (current, previous, same period last year) is resolved from the
+    same effective month: the last complete one. That keeps a current-vs-
+    previous comparison distinct and keeps a same-period-last-year window the
+    same length as the current one. Explicit day/season windows still end at
+    the original anchor.
     """
     kind = str(kind or "current_month")
     first = month_start(anchor)
-    if (anchor - first).days + 1 < minimum_days and not kind.startswith(
-        ("season_to_date", "last_days:")
-    ):
-        anchor = first - dt.timedelta(days=1)
-        first = month_start(anchor)
+    minimum = _int_param(minimum_days, MIN_COMPARISON_DAYS, 1)
+    month_based = (
+        kind == "current_month"
+        or kind == "previous_month"
+        or kind.startswith("same_period_previous_year")
+    )
+    effective_first = first
+    effective_anchor = anchor
+    if month_based and (anchor - first).days + 1 < minimum:
+        effective_anchor = first - dt.timedelta(days=1)
+        effective_first = month_start(effective_anchor)
     if kind == "current_month":
-        return first, anchor
+        return effective_first, effective_anchor
     if kind == "previous_month":
-        start = previous_month(first)
+        start = previous_month(effective_first)
         return start, month_end(start)
     if kind.startswith("same_period_previous_year"):
         years = 1
         if ":" in kind:
-            years = max(1, int(kind.split(":", 1)[1] or 1))
-        return shift_years(first, -years), shift_years(anchor, -years)
+            raw_years = engine.as_int(kind.split(":", 1)[1] or 1, 1)
+            years = max(1, raw_years or 1)
+        return (
+            shift_years(effective_first, -years),
+            shift_years(effective_anchor, -years),
+        )
     if kind.startswith("last_days:"):
-        days = max(1, int(kind.split(":", 1)[1] or 30))
+        raw_days = engine.as_int(kind.split(":", 1)[1] or 30, 30)
+        days = max(1, raw_days or 30)
         return anchor - dt.timedelta(days=days - 1), anchor
     if kind.startswith("season_to_date"):
         start_mm_dd = kind.split(":", 1)[1] if ":" in kind else "01-01"
-        start = dt.date.fromisoformat(f"{anchor.year}-{start_mm_dd}")
+        try:
+            start = dt.date.fromisoformat(f"{anchor.year}-{start_mm_dd}")
+        except ValueError:
+            raise ValueError(f"unknown window: {kind}")
         if start > anchor:
             start = shift_years(start, -1)
         return start, anchor
@@ -438,7 +507,9 @@ def side_coverage(ctx, side, coverage, first, last, compared=None):
 
     ``side["coverage"]`` is either a source (read with the shared ``coverage``
     settings) or its own ``{source, mode, key, min}`` specification, for two
-    sides whose records are kept differently.
+    sides whose records are kept differently. Every calendar day of the window
+    is checked, so a day that vanished from the outcome series is still a
+    missing day rather than an absent denominator.
     """
     declared = side.get("coverage")
     if not declared:
@@ -448,12 +519,21 @@ def side_coverage(ctx, side, coverage, first, last, compared=None):
         source = declared["source"]
     else:
         source = declared
-    minimum = float(coverage.get("min") or 20)
-    # Only the days that entered the comparison matter; a window may start
-    # before either record does.
-    checked = list(compared) if compared is not None else list(days_between(first, last))
+    minimum = _float_param(coverage.get("min"), 20.0, 0.0)
+    checked = list(days_between(first, last))
+    truncated = False
     if str(coverage.get("mode") or "column") == "readings":
-        hours = readings_hours(ctx, source, coverage.get("time_key"))
+        hours, truncated = readings_hours(
+            ctx, source, coverage.get("time_key"), first, last, report_truncated=True,
+        )
+        if truncated:
+            if hours:
+                # Earlier days are unknown because the read was cut short, not
+                # because the record lacked them.
+                earliest = min(hours)
+                checked = [day for day in checked if day >= earliest]
+            else:
+                checked = []
         per_day = {day: len(hours.get(day, ())) for day in checked}
         clock = sorted({hour for day in per_day for hour in hours.get(day, ())
                         if per_day[day] < minimum})
@@ -472,7 +552,8 @@ def side_coverage(ctx, side, coverage, first, last, compared=None):
         "first_incomplete": incomplete[0].isoformat() if incomplete else None,
         "last_incomplete": incomplete[-1].isoformat() if incomplete else None,
         "median_hours": rounded(sorted(covered)[len(covered) // 2], 1) if covered else None,
-        "expected_hours": coverage.get("expected") or 24,
+        "expected_hours": _float_param(coverage.get("expected"), 24.0, 0.0),
+        "read_truncated": truncated,
         "clock_hours_on_incomplete_days": (
             [clock[0], clock[-1]] if clock else None
         ),
@@ -512,9 +593,6 @@ def attribute(driver, sides, outcome_days, condition_days, window_days):
     pooled_met = [(side, day) for side in sides for day in strata[side][0]]
     pooled_unmet = [(side, day) for side in sides for day in strata[side][1]]
 
-    def pooled_rate(pairs):
-        return sum(1 for side, day in pairs if day in outcome_days[side]) / len(pairs)
-
     outcomes_total = sum(len([d for d in window_days[s] if d in outcome_days[s]]) for s in sides)
     with_condition = sum(
         1 for side in sides for day in window_days[side]
@@ -528,13 +606,14 @@ def attribute(driver, sides, outcome_days, condition_days, window_days):
     for own, pooled in ((strata[second][0], pooled_met), (strata[second][1], pooled_unmet)):
         if len(own) >= MIN_CONDITION_DAYS:
             rates.append(sum(1 for day in own if day in outcome_days[second]) / len(own))
-        elif len(pooled) >= MIN_CONDITION_DAYS:
-            rates.append(pooled_rate(pooled))
-        elif not pooled:
+        elif not own and not pooled:
             # The condition never held (or always held) on either side: that
             # stratum carries no weight in the substitution below.
             rates.append(0.0)
         else:
+            # The target side's rate must rest on its own days. Pooling the
+            # other side's outcomes into this rate would explain the gap with
+            # the other side's record, not with this condition.
             rejected = "too_few_days"
             rates.append(0.0)
     difference = (met1 / n1 - met2 / n2) if n1 and n2 else 0.0
@@ -666,7 +745,7 @@ def known_event_days(ctx, spec, first, last):
     source = spec.get("source") or {}
     records = analyses.load_records(source, ctx.get("limits"))
     time_key = spec.get("time_key") or source.get("time_column")
-    start = first - dt.timedelta(days=int(spec.get("lookback_days") or 0))
+    start = first - dt.timedelta(days=_int_param(spec.get("lookback_days"), 0, 0))
     days = set()
     for record in records:
         moment = analyses.record_moment(record, time_key)
@@ -694,7 +773,7 @@ def explain_difference(ctx):
     sides_spec = list(params.get("sides") or [])[:2]
     drivers = list(params.get("drivers") or [])
     coverage = params.get("coverage") or {}
-    minimum_days = int(params.get("min_days") or MIN_COMPARISON_DAYS)
+    minimum_days = _int_param(params.get("min_days"), MIN_COMPARISON_DAYS, 1)
     label = str(outcome.get("label") or outcome.get("key") or "outcome")
     finding = analyses.base_finding(
         ctx, "explain_difference",
@@ -729,26 +808,44 @@ def explain_difference(ctx):
     if params.get("anchor_day"):
         anchor = min(anchor, as_day(params["anchor_day"]) or anchor)
     windows = {}
-    window_days = {}
-    outcome_days = {}
-    summaries = {}
     shifts = {}
     for name, side in zip(names, sides_spec):
         first, last = resolve_side_window(side.get("window"), anchor, minimum_days)
         # The same span of another year: last season day for day.
-        shifts[name] = int(side.get("shift_years") or 0)
+        shifts[name] = _int_param(side.get("shift_years"), 0)
         if shifts[name]:
             first, last = shift_years(first, shifts[name]), shift_years(last, shifts[name])
         windows[name] = (first, last)
-        days = [day for day in days_between(first, last) if day in series[name]]
-        window_days[name] = days
-        outcome_days[name] = {day for day in days if hit(series[name][day], threshold, op)}
+    present = {
+        name: [day for day in days_between(*windows[name]) if day in series[name]]
+        for name in names
+    }
+    window_days = {name: list(days) for name, days in present.items()}
+    outcome_days = {
+        name: {day for day in days if hit(series[name][day], threshold, op)}
+        for name, days in window_days.items()
+    }
+    effective_first = {}
+    summaries = {}
+    for name, side in zip(names, sides_spec):
+        first, last = windows[name]
+        # Coverage is measured against the declared window, including its
+        # leading days. Deriving the start from observed rows would hide a
+        # missing prefix, especially in a disjoint-year season comparison.
+        start = first
+        calendar_days = list(days_between(start, last))
+        days = present[name]
+        effective_first[name] = start
         summaries[name] = {
             "label": side.get("label") or name,
             "window": side.get("window") or "current_month",
             "start": first.isoformat(),
             "end": last.isoformat(),
+            "evaluated_start": start.isoformat(),
             "days": len(days),
+            "calendar_days": len(calendar_days),
+            "missing_days": len(calendar_days) - len(days),
+            "coverage": rounded(len(days) / len(calendar_days), 3) if calendar_days else 0.0,
             "outcome_days": len(outcome_days[name]),
             "share": rounded(len(outcome_days[name]) / len(days), 3) if days else None,
         }
@@ -773,22 +870,14 @@ def explain_difference(ctx):
             "open_question": "which days are missing from one of the two records",
         })
         return finding
-    share1 = summaries[first_name]["share"] or 0.0
-    share2 = summaries[second_name]["share"] or 0.0
-    n1 = len(window_days[first_name])
-    gap_days = (share1 - share2) * n1
-    metrics["gap_share"] = rounded(share1 - share2, 3)
-    metrics["gap_days"] = rounded(gap_days, 1)
-    minimum_gap = max(
-        float(params.get("min_difference_days") or 4),
-        float(params.get("min_difference_share") or 0.2) * n1,
-    )
     # Completeness and an independent recomputation, for every side.
     completeness = {}
     references = {}
     for name, side in zip(names, sides_spec):
         first, last = windows[name]
-        check = side_coverage(ctx, side, coverage, first, last, window_days[name])
+        check = side_coverage(
+            ctx, side, coverage, effective_first[name], last,
+        )
         if check is not None:
             completeness[name] = check
         if side.get("reference_outcome"):
@@ -797,23 +886,111 @@ def explain_difference(ctx):
                 side.get("reference_key") or outcome.get("key"),
                 outcome.get("time_key"), outcome.get("daily_statistic") or "max",
             )
-            days = [day for day in days_between(first, last) if day in reference]
-            count = sum(1 for day in days if hit(reference[day], threshold, op))
+            ref_days = [day for day in days_between(first, last) if day in reference]
+            count = sum(1 for day in ref_days if hit(reference[day], threshold, op))
+            observed_hits_by_day = {
+                day: hit(series[name][day], threshold, op) for day in window_days[name]
+            }
+            observed_day_set = set(window_days[name])
+            matched = [day for day in ref_days if day in observed_hits_by_day]
+            matched_observed = [observed_hits_by_day[day] for day in matched]
+            matched_reference = [
+                hit(reference[day], threshold, op) for day in matched
+            ]
+            observed_hits = sum(matched_observed)
+            reference_hits = sum(matched_reference)
+            missed = [
+                day.isoformat() for day, observed_hit, reference_hit in zip(
+                    matched, matched_observed, matched_reference,
+                )
+                if observed_hit and not reference_hit
+            ]
+            extra = [
+                day.isoformat() for day, observed_hit, reference_hit in zip(
+                    matched, matched_observed, matched_reference,
+                )
+                if reference_hit and not observed_hit
+            ]
+            unmatched_reference = [
+                day.isoformat() for day in ref_days if day not in observed_day_set
+            ]
+            unmatched_observed = [
+                day.isoformat() for day in sorted(observed_day_set)
+                if day not in reference
+            ]
+            reference_share = (
+                rounded(reference_hits / len(matched), 3) if matched else None
+            )
+            observed_share = (
+                rounded(observed_hits / len(matched), 3) if matched else None
+            )
+            consistent = (
+                bool(matched)
+                and observed_hits == reference_hits
+                and not missed
+                and not extra
+                and not unmatched_reference
+                and not unmatched_observed
+            )
             references[name] = {
                 "label": side.get("reference_label") or "independent recomputation",
-                "days": len(days),
-                "outcome_days": count,
-                "share": rounded(count / len(days), 3) if days else None,
+                "days": len(matched),
+                "outcome_days": reference_hits,
+                "share": reference_share,
+                "reference_days": len(ref_days),
+                "reference_available_outcome_days": count,
+                "matched_days": len(matched),
+                "observed_outcome_days": observed_hits,
+                "reference_outcome_days": reference_hits,
+                "observed_share": observed_share,
+                "reference_share": reference_share,
+                "outcome_days_difference": observed_hits - reference_hits,
+                "share_difference": (
+                    rounded(observed_share - reference_share, 3)
+                    if observed_share is not None and reference_share is not None else None
+                ),
+                "missed_days": missed,
+                "extra_days": extra,
+                "unmatched_reference_days": unmatched_reference,
+                "unmatched_observed_days": unmatched_observed,
+                "consistent": consistent,
             }
     if completeness:
         metrics["completeness"] = completeness
     if references:
         metrics["references"] = references
+    minimum_coverage = _float_param(params.get("min_coverage"), 0.8)
+    low_coverage = [
+        name for name in names
+        if float(summaries[name].get("coverage") or 0.0) < minimum_coverage
+    ]
+    if low_coverage:
+        metrics["cause"] = "incomplete_coverage"
+        metrics["low_coverage_sides"] = low_coverage
+        finding.update({
+            "verdict": engine.VERDICT_INSUFFICIENT, "confidence": 0.2,
+            "metrics": metrics,
+            "headline": {"low_coverage": low_coverage},
+            "open_question": "which days are missing from one of the two records",
+        })
+        return finding
+    share1 = summaries[first_name]["share"] or 0.0
+    share2 = summaries[second_name]["share"] or 0.0
+    n1 = len(window_days[first_name])
+    gap_days = (share1 - share2) * n1
+    metrics["gap_share"] = rounded(share1 - share2, 3)
+    metrics["gap_days"] = rounded(gap_days, 1)
+    minimum_gap = max(
+        _float_param(params.get("min_difference_days"), 4.0, 0.0),
+        _float_param(params.get("min_difference_share"), 0.2, 0.0) * n1,
+    )
     # Month by month: differences of opposite sign cancel over a season.
     periods = []
     if str(params.get("breakdown") or "") == "month":
         delta = shifts[second_name] - shifts[first_name]
-        minimum_period_gap = float(params.get("min_period_difference_days") or MIN_PERIOD_GAP_DAYS)
+        minimum_period_gap = _float_param(
+            params.get("min_period_difference_days"), float(MIN_PERIOD_GAP_DAYS), 0.0,
+        )
         for start, end in month_periods(*windows[first_name]):
             other_start, other_end = shift_years(start, delta), shift_years(end, delta)
             days = {
@@ -905,11 +1082,17 @@ def explain_difference(ctx):
             })
     if known:
         metrics["known_events"] = known
+    mismatched_references = [
+        name for name, reference in references.items() if not reference.get("consistent")
+    ]
     if incomplete:
         metrics["cause"] = "incomplete_record"
         metrics["incomplete_sides"] = incomplete
     elif known:
         metrics["cause"] = "known_events"
+    elif mismatched_references:
+        metrics["cause"] = "recomputation_mismatch"
+        metrics["recomputation_mismatch_sides"] = mismatched_references
     elif overall_material:
         metrics["cause"] = explained_cause(attributions)
     else:
@@ -950,18 +1133,39 @@ def daily_completeness(ctx):
     """
     params = ctx.get("params") or {}
     source = params.get("source") or {}
-    window_days = int(params.get("window_days") or 45)
-    minimum = float(params.get("min_hours") or 20)
-    recent = int(params.get("exclude_recent_days") or 1)
+    window_days = _int_param(params.get("window_days"), 45, 1)
+    minimum = _float_param(params.get("min_hours"), 20.0, 0.0)
+    recent = _int_param(params.get("exclude_recent_days"), 1, 0)
     today = (ctx.get("now") or engine.utcnow()).date()
     last = today - dt.timedelta(days=recent)
     first = last - dt.timedelta(days=window_days - 1)
-    hours = readings_hours(ctx, source, params.get("time_key"))
     season = params.get("season_months")
-    days = [
+    if isinstance(season, (list, tuple, set)):
+        season = {
+            month for month in (engine.as_int(value, None) for value in season)
+            if month is not None and 1 <= month <= 12
+        }
+    elif season in (None, ""):
+        season = None
+    else:
+        month = engine.as_int(season, None)
+        season = {month} if month is not None and 1 <= month <= 12 else None
+    all_days = [
         day for day in days_between(first, last)
-        if not season or day.month in {int(month) for month in season}
+        if not season or day.month in season
     ]
+    hours, truncated = readings_hours(
+        ctx, source, params.get("time_key"), first, last, report_truncated=True,
+    )
+    if truncated and hours:
+        # The read reached only the tail of the window. Days before the oldest
+        # record we actually read are unknown, not empty.
+        earliest = min(hours)
+        days = [day for day in all_days if day >= earliest]
+    elif truncated:
+        days = []
+    else:
+        days = all_days
     finding = analyses.base_finding(
         ctx, "daily_completeness",
         ctx.get("claim") or "a daily record is missing hours",
@@ -971,7 +1175,18 @@ def daily_completeness(ctx):
         (first.isoformat(), last.isoformat()),
     )
     if not days:
-        finding.update({"verdict": engine.VERDICT_INSUFFICIENT, "confidence": 0.1})
+        finding.update({
+            "verdict": engine.VERDICT_INSUFFICIENT, "confidence": 0.1,
+            "metrics": {
+                "days": 0, "window_days": len(all_days),
+                "read_truncated": truncated,
+                "reason": (
+                    "the source read was truncated before the window"
+                    if truncated else "no days in the window"
+                ),
+            },
+            "headline": {"read_truncated": truncated},
+        })
         return finding
     per_day = {day: len(hours.get(day, ())) for day in days}
     incomplete = [day for day in days if per_day[day] < minimum]
@@ -990,6 +1205,8 @@ def daily_completeness(ctx):
     finding["metrics"] = {
         "label": params.get("label") or analyses.source_label(source),
         "days": len(days),
+        "read_truncated": truncated,
+        "window_start": (days[0].isoformat() if truncated else first.isoformat()),
         "incomplete_days": len(incomplete),
         "empty_days": sum(1 for day in incomplete if per_day[day] == 0),
         "incomplete_share": rounded(len(incomplete) / len(days), 3),
@@ -1003,8 +1220,10 @@ def daily_completeness(ctx):
         "min_hours": minimum,
     }
     material = (
-        best >= int(params.get("material_run_days") or 3)
-        or len(incomplete) / len(days) >= float(params.get("material_share") or INCOMPLETE_SHARE)
+        best >= _int_param(params.get("material_run_days"), 3, 1)
+        or len(incomplete) / len(days) >= _float_param(
+            params.get("material_share"), INCOMPLETE_SHARE, 0.0,
+        )
     )
     if material:
         finding.update({

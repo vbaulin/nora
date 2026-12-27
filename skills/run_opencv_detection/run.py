@@ -6,28 +6,193 @@ Provides enhanced, standard, and test modes for flexible object detection
 """
 import sys
 import json
+import math
 import os
+import re
+import stat
 import time
 
-def main():
+LEGACY_MEDIA_FILES = (
+    "/tmp/capture.jpg",
+    "/tmp/test_photo.jpg",
+    "/tmp/test_capture.jpg",
+    "/tmp/sync_frame.jpg",
+    "/tmp/frame.jpg",
+    "/tmp/vision_sync.jpg",
+)
+LEGACY_MEDIA_DIRS = ("/tmp/observations",)
+SYSTEM_ALIASES = set()
+for _alias, _target in (("/tmp", "/private/tmp"), ("/var", "/private/var")):
     try:
-        # Parse parameters with sensible defaults
-        params = {}
+        if (
+            os.path.islink(_alias)
+            and os.path.isdir(_target)
+            and not os.path.islink(_target)
+            and os.path.realpath(_alias) == _target
+            and os.readlink(_alias) in (_target, _target.lstrip("/"))
+        ):
+            SYSTEM_ALIASES.add(_alias)
+    except OSError:
+        pass
+
+
+def has_symlink_component(path):
+    current = "/"
+    for part in [p for p in os.path.normpath(path).split("/") if p and p != "."]:
+        current = os.path.join(current, part)
+        if current in SYSTEM_ALIASES:
+            continue
         try:
-            params = json.load(sys.stdin)
-        except:
-            pass  # Use defaults if no JSON input
-        
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode):
+            return True
+    return False
+
+
+def sanitize_root(candidate):
+    if not isinstance(candidate, str) or not candidate or any(ch in candidate for ch in ("\x00", "\n", "\r")):
+        return None
+    if not os.path.isabs(candidate) or ".." in candidate.split("/"):
+        return None
+    norm = os.path.normpath(candidate)
+    if norm == "/" or has_symlink_component(norm):
+        return None
+    try:
+        if os.path.lexists(norm) and not os.path.isdir(norm):
+            return None
+        return os.path.realpath(norm)
+    except OSError:
+        return None
+
+
+def split_env(name):
+    value = os.environ.get(name, "")
+    return [part.strip() for part in value.replace(",", os.pathsep).split(os.pathsep) if part.strip()]
+
+
+def resolve_roots(values):
+    resolved = []
+    for value in values:
+        real = sanitize_root(value)
+        if real and real not in resolved:
+            resolved.append(real)
+    return resolved
+
+
+def media_roots():
+    values = []
+    for env_name in ("NORA_TRUSTED_ROOTS", "NORA_MEDIA_DIRS", "NORA_MEDIA_DIR", "NORA_CAPTURE_DIR"):
+        values.extend(split_env(env_name))
+    state_dir = os.environ.get("NORA_STATE_DIR", "").strip()
+    if state_dir:
+        values.append(os.path.join(state_dir, "media"))
+    values.append("/tmp/nora")
+    values.extend(LEGACY_MEDIA_DIRS)
+    return resolve_roots(values)
+
+
+def safe_ascii_path(path):
+    if not isinstance(path, str) or not path or not path.isascii():
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        return False
+    if not os.path.isabs(path) or ".." in path.split("/"):
+        return False
+    return not os.path.basename(path).startswith("-")
+
+
+def confined_path(path, allowed, legacy_files=()):
+    if not safe_ascii_path(path) or path.endswith("/"):
+        return None
+    normalized = os.path.normpath(path)
+    if os.path.basename(normalized) in ("", ".", ".."):
+        return None
+    if has_symlink_component(normalized):
+        return None
+    try:
+        real = os.path.realpath(normalized)
+    except OSError:
+        return None
+    legacy = {os.path.normpath(item) for item in legacy_files}
+    if normalized in legacy:
+        if os.path.islink(normalized):
+            return None
+        try:
+            if os.path.isdir(normalized):
+                return None
+        except OSError:
+            return None
+        return normalized
+    for root in allowed:
+        try:
+            if os.path.commonpath([real, root]) == root and real != root:
+                return real
+        except ValueError:
+            continue
+    return None
+
+
+def parse_positive_ascii_int(value, name):
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a positive integer")
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+        number = int(value)
+    else:
+        raise ValueError(f"{name} must be a positive ASCII integer")
+    if number <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return number
+
+
+def parse_finite_number(value, name):
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number")
+    if isinstance(value, str):
+        if not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value):
+            raise ValueError(f"{name} must be a finite ASCII number")
+        number = float(value)
+    elif isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        raise ValueError(f"{name} must be a finite number")
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be a finite number")
+    return number
+
+
+def main():
+    params = {}
+    try:
+        raw = sys.stdin.read()
+        try:
+            params = json.loads(raw)
+        except Exception as exc:
+            raise ValueError(f"invalid JSON input: {exc}")
+        if not isinstance(params, dict):
+            raise ValueError("input must be a JSON object")
+
         mode = params.get("mode", "standard")  # enhanced, standard, test
-        threshold = float(params.get("threshold", 0.5))
-        width = int(params.get("width", 320))
-        height = int(params.get("height", 240))
+        if not isinstance(mode, str) or mode not in ["enhanced", "standard", "test"]:
+            raise ValueError("mode must be one of: enhanced, standard, test")
+
+        threshold = parse_finite_number(params.get("threshold", 0.5), "threshold")
+        width = parse_positive_ascii_int(params.get("width", 320), "width")
+        height = parse_positive_ascii_int(params.get("height", 240), "height")
         image_path = params.get("image_path", "/tmp/capture.jpg")
-        
-        # Validate mode
-        if mode not in ["enhanced", "standard", "test"]:
-            mode = "standard"  # fallback to safe default
-        
+        if not safe_ascii_path(image_path):
+            raise ValueError("image_path must be an absolute ASCII path without '..'")
+        image_real = confined_path(image_path, media_roots(), LEGACY_MEDIA_FILES)
+        if image_real is None:
+            raise ValueError("image_path is outside allowed media roots")
+        if mode != "test" and not os.path.isfile(image_real):
+            raise ValueError(f"image not found: {image_path}")
+
         # Route to appropriate detection method
         if mode == "enhanced":
             result = enhanced_detection(image_path, threshold, width, height)
@@ -41,26 +206,9 @@ def main():
             "mode": mode,
             "timestamp": int(time.time())
         })
-        
-        # Add mode-specific enhancements
-        if mode == "enhanced":
-            result.update({
-                "framework": "OpenCV + NumPy",
-                "model_used": "opencv_contour_analysis_enhanced"
-            })
-        elif mode == "standard":
-            result.update({
-                "framework": "OpenCV + NumPy", 
-                "model_used": "opencv_contour_analysis_standard"
-            })
-        else:  # test mode
-            result.update({
-                "framework": "Deterministic",
-                "model_used": "test_deterministic_hash"
-            })
-        
+
         print(json.dumps(result))
-        
+
         # Log summary to stderr for debugging
         if mode == "enhanced" and result.get("status") == "success":
             print(f"\n🔍 OPENCV DETECTION ({mode.upper()} MODE)", file=sys.stderr)
@@ -71,31 +219,41 @@ def main():
                 score = det.get('score', 0)
                 print(f"   [{i}] {name} ({score:.2f})", file=sys.stderr)
             print("", file=sys.stderr)
-        
+
+        if result.get("status") != "success":
+            sys.exit(1)
+
     except Exception as e:
-        import traceback
         print(json.dumps({
             "status": "error",
             "message": str(e),
-            "mode": params.get("mode", "unknown"),
-            "traceback": traceback.format_exc()
+            "mode": params.get("mode", "unknown") if isinstance(params, dict) else "unknown",
         }))
+        sys.exit(1)
 
 def enhanced_detection(image_path, threshold, width, height):
     """Enhanced detection with class names and detailed properties"""
     try:
-        import cv2
-        import numpy as np
-        
-        # Handle missing image gracefully
+        import contextlib
+        with contextlib.redirect_stdout(sys.stderr):
+            import cv2
+            import numpy as np
+
         if not os.path.exists(image_path):
-            # Create test image for consistent testing
-            image_path = create_test_image(width, height)
-        
+            return {
+                "status": "error",
+                "message": "image not found",
+                "image_path": image_path,
+            }
+
         # Load and process image
         img = cv2.imread(image_path)
         if img is None:
-            return create_test_detections_enhanced(image_path, threshold, width, height)
+            return {
+                "status": "error",
+                "message": "image could not be read (corrupt or unsupported format)",
+                "image_path": image_path,
+            }
         
         # Ensure correct dimensions
         if img.shape[1] != width or img.shape[0] != height:
@@ -164,28 +322,47 @@ def enhanced_detection(image_path, threshold, width, height):
             "image_path": image_path,
             "image_size_bytes": os.path.getsize(image_path),
             "image_width": width,
-            "image_height": height
+            "image_height": height,
+            "framework": "OpenCV + NumPy",
+            "model_used": "opencv_contour_analysis_enhanced",
         }
-        
-    except ImportError:
-        return opencv_unavailable_fallback(image_path, threshold, width, height, "enhanced")
+
+    except ImportError as e:
+        return {
+            "status": "error",
+            "message": f"OpenCV Python bindings are not available: {e}",
+            "image_path": image_path,
+        }
     except Exception as e:
-        return create_test_detections_enhanced(image_path, threshold, width, height)
+        return {
+            "status": "error",
+            "message": f"OpenCV detection failed: {e}",
+            "image_path": image_path,
+        }
 
 def standard_detection(image_path, threshold, width, height):
     """Standard detection - class IDs only (backward compatible)"""
     try:
-        import cv2
-        import numpy as np
-        
-        # Handle missing image
+        import contextlib
+        with contextlib.redirect_stdout(sys.stderr):
+            import cv2
+            import numpy as np
+
         if not os.path.exists(image_path):
-            image_path = create_test_image(width, height)
-        
+            return {
+                "status": "error",
+                "message": "image not found",
+                "image_path": image_path,
+            }
+
         # Load image
         img = cv2.imread(image_path)
         if img is None:
-            return create_test_detections_standard(image_path, threshold, width, height)
+            return {
+                "status": "error",
+                "message": "image could not be read (corrupt or unsupported format)",
+                "image_path": image_path,
+            }
         
         # Resize if needed
         if img.shape[1] != width or img.shape[0] != height:
@@ -234,13 +411,23 @@ def standard_detection(image_path, threshold, width, height):
             "status": "success",
             "message": "Standard OpenCV detection completed",
             "detections": detections[:10],
-            "count": len(detections[:10])
+            "count": len(detections[:10]),
+            "framework": "OpenCV + NumPy",
+            "model_used": "opencv_contour_analysis_standard",
         }
-        
-    except ImportError:
-        return opencv_unavailable_fallback(image_path, threshold, width, height, "standard")
+
+    except ImportError as e:
+        return {
+            "status": "error",
+            "message": f"OpenCV Python bindings are not available: {e}",
+            "image_path": image_path,
+        }
     except Exception as e:
-        return create_test_detections_standard(image_path, threshold, width, height)
+        return {
+            "status": "error",
+            "message": f"OpenCV detection failed: {e}",
+            "image_path": image_path,
+        }
 
 def test_detection(image_path, threshold, width, height):
     """Deterministic test detection for debugging"""
@@ -289,54 +476,6 @@ def calculate_detection_confidence(area, img_area, circularity, aspect_ratio, ex
     confidence = (area_score * 0.3 + shape_score * 0.4 + extent_score * 0.3)
     return max(0.1, min(0.95, confidence))
 
-def create_test_image(width, height):
-    """Create a standardized test image with geometric shapes"""
-    import cv2
-    import numpy as np
-    
-    # Create base image
-    img = np.full((height, width, 3), 128, dtype=np.uint8)  # Gray background
-    
-    # Add distinct geometric shapes
-    # Red rectangle (top-left)
-    cv2.rectangle(img, (20, 20), (100, 100), (0, 0, 255), -1)
-    # Green rectangle (top-right) 
-    cv2.rectangle(img, (width-120, 20), (width-20, 100), (0, 255, 0), -1)
-    # Blue circle (bottom-left)
-    cv2.circle(img, (100, height-80), 40, (255, 0, 0), -1)
-    # Yellow circle (bottom-right)
-    cv2.circle(img, (width-100, height-80), 30, (0, 255, 255), -1)
-    # Cyan rectangle (center)
-    cv2.rectangle(img, (width//2-50, height//2-30), (width//2+50, height//2+30), (255, 255, 0), -1)
-    
-    # Save test image
-    test_path = f"/tmp/test_pattern_{width}x{height}.jpg"
-    cv2.imwrite(test_path, img)
-    return test_path
-
-def create_test_detections_enhanced(image_path, threshold, width, height):
-    """Enhanced test detections with full properties"""
-    detections = create_deterministic_detections(image_path, threshold, width, height, include_properties=True)
-    return {
-        "status": "success",
-        "message": "Detection completed (deterministic test)",
-        "detections": detections,
-        "count": len(detections),
-        "image_path": image_path,
-        "image_width": width,
-        "image_height": height
-    }
-
-def create_test_detections_standard(image_path, threshold, width, height):
-    """Standard test detections - class IDs only"""
-    detections = create_deterministic_detections(image_path, threshold, width, height, include_properties=False)
-    return {
-        "status": "success",
-        "message": "Detection completed (deterministic test)", 
-        "detections": detections,
-        "count": len(detections)
-    }
-
 def create_test_detections_deterministic(image_path, threshold, width, height):
     """Fully deterministic test detections"""
     detections = create_deterministic_detections(image_path, threshold, width, height, include_properties=True)
@@ -345,8 +484,8 @@ def create_test_detections_deterministic(image_path, threshold, width, height):
         "message": "Detection completed (deterministic test)",
         "detections": detections,
         "count": len(detections),
-        "model_used": "deterministic_test",
-        "framework": "Deterministic"
+        "model_used": "test_deterministic_hash",
+        "framework": "Deterministic Hash-based"
     }
 
 def create_deterministic_detections(image_path, threshold, width, height, include_properties=False):
@@ -445,31 +584,6 @@ def create_deterministic_detections(image_path, threshold, width, height, includ
     # Sort by confidence (highest first)
     detections.sort(key=lambda d: d["score"], reverse=True)
     return detections
-
-def opencv_unavailable_fallback(image_path, threshold, width, height, mode):
-    """Fallback when OpenCV is not available"""
-    detections = create_deterministic_detections(image_path, threshold, width, height, 
-                                                include_properties=(mode == "enhanced"))
-    
-    result = {
-        "status": "success",
-        "message": f"Detection completed (OpenCV fallback - {mode} mode)",
-        "detections": detections,
-        "count": len(detections)
-    }
-    
-    if mode == "enhanced":
-        result.update({
-            "framework": "Deterministic Fallback",
-            "model_used": "deterministic_fallback_enhanced"
-        })
-    else:
-        result.update({
-            "framework": "Deterministic Fallback",
-            "model_used": "deterministic_fallback_standard"
-        })
-    
-    return result
 
 if __name__ == "__main__":
     main()

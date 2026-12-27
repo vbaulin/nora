@@ -12,8 +12,10 @@ folder, and only the Python standard library is used.
 
 import datetime as dt
 import json
+import os
 import random
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -21,6 +23,7 @@ from pathlib import Path
 
 SKILLS = Path(__file__).resolve().parents[1] / "skills"
 SAMPLE_SECONDS = 0.1
+CALL_TIMEOUT = 120
 
 LAMP = """#!/usr/bin/env python3
 import json, os
@@ -34,13 +37,104 @@ print(json.dumps({"status": "success", "lux": 900 * (1 - math.exp(-power / 40)) 
 """
 
 
-def call(skill, **params):
-    done = subprocess.run([str(SKILLS / skill / "run.sh")], input=json.dumps(params),
-                          text=True, capture_output=True, check=False)
-    answer = json.loads(done.stdout)
-    if answer["status"] == "error":
-        raise SystemExit(f"{skill}: {answer['error']}")
+def parse_skill_output(stdout):
+    """Read the JSON object a skill printed, tolerating log lines before it."""
+    text = (stdout or "").strip()
+    if not text:
+        raise ValueError("skill produced no output")
+    try:
+        answer = json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    else:
+        if isinstance(answer, dict):
+            return answer
+        raise ValueError("skill output JSON must be an object")
+    decoder = json.JSONDecoder()
+    found = None
+    index = 0
+    while True:
+        start = text.find("{", index)
+        if start == -1:
+            break
+        previous = start - 1
+        while previous >= 0 and text[previous] in " \t\r\n":
+            previous -= 1
+        if previous >= 0 and text[previous] in "[,":
+            index = start + 1
+            continue
+        try:
+            candidate, end = decoder.raw_decode(text, start)
+        except ValueError:
+            index = start + 1
+            continue
+        if isinstance(candidate, dict):
+            found = candidate
+        index = max(end, start + 1)
+    if found is not None:
+        return found
+    raise ValueError("skill output did not contain a JSON object")
+
+
+def _kill_process_group(process):
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+
+
+def run_skill_script(script, params, timeout=None, name=None):
+    label = name or Path(script).parent.name
+    limit = CALL_TIMEOUT if timeout is None else timeout
+    options = {}
+    if os.name == "posix":
+        options["start_new_session"] = True
+    process = subprocess.Popen(
+        [str(script)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        **options,
+    )
+    try:
+        stdout, stderr = process.communicate(input=json.dumps(params), timeout=limit)
+    except subprocess.TimeoutExpired as exc:
+        _kill_process_group(process)
+        try:
+            process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        raise SystemExit(f"{label}: timed out after {limit:g}s") from exc
+    if process.returncode != 0:
+        detail = (stderr or "").strip() or (stdout or "").strip()
+        suffix = f": {detail[-500:]}" if detail else ""
+        raise SystemExit(f"{label}: exited with code {process.returncode}{suffix}")
+    try:
+        answer = parse_skill_output(stdout)
+    except ValueError as exc:
+        detail = (stderr or "").strip()
+        suffix = f" (stderr: {detail[-500:]})" if detail else ""
+        raise SystemExit(f"{label}: invalid JSON output: {exc}{suffix}") from exc
+    if answer.get("status") == "error":
+        raise SystemExit(f"{label}: {answer.get('error')}")
     return answer
+
+
+def call(skill, timeout=None, **params):
+    return run_skill_script(SKILLS / skill / "run.sh", params, timeout=timeout, name=skill)
 
 
 def install(folder, name, script):
@@ -70,7 +164,7 @@ class Reactor:
 
 
 def main():
-    folder = Path(tempfile.mkdtemp(prefix="nora-bench-"))
+    folder = Path(tempfile.mkdtemp(prefix="nora-bench-", dir="/tmp"))
     try:
         learned = folder / "skills"
         (folder / "tables").mkdir()
@@ -88,9 +182,9 @@ def main():
         if not result["learned"]:
             raise SystemExit(f"   not learned: {result['problem']}")
         print(f"   learned after {result['experiments']} experiments, saved as the skill set_light")
-        answer = subprocess.run([str(learned / "set_light" / "run.sh")], input='{"target": 500}',
-                                text=True, capture_output=True, check=False)
-        answer = json.loads(answer.stdout)
+        answer = run_skill_script(
+            learned / "set_light" / "run.sh", {"target": 500}, name="set_light",
+        )
         print(f"   asked for 500 lux: power {answer['setting']:.1f}, measured {answer['measured']:.0f} lux")
 
         print("2. The reactor is connected and runs")

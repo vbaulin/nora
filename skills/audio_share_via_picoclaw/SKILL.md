@@ -12,8 +12,9 @@ returns:
 ---
 # audio_share_via_picoclaw
 
-Board-research fallback stub from `skills-old/`.
+Placeholder fallback for when local board audio capture is unavailable and
+picoClaw should coordinate audio sharing from the host-side environment.
 
-Use when local board audio capture is unavailable and picoClaw should coordinate
-audio sharing from the host-side environment instead of pretending the board
-microphone path is healthy.
+This skill does not capture, store or share audio itself. It returns
+`status: "unsupported"` and exits nonzero; the response is not evidence that
+audio was captured or sent.

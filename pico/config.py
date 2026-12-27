@@ -1,18 +1,53 @@
+from __future__ import annotations
+
 import logging
 import os
+import re
 
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
-LOG_LEVEL = os.environ.get("LOG_LEVEL", "DEBUG").upper()
+# DEBUG is intentional opt-in: third-party clients (websockets) log request
+# headers, including ``Authorization: Bearer ...``, at DEBUG.
+LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").upper()
+
+_BEARER_RE = re.compile(
+    r"(?i)(authorization[\"']?\s*[:=]\s*[\"']?bearer\s+)([^\s\"',}]+)"
+)
+_SENSITIVE_LOGGER_NAMES = ("websockets", "websockets.client", "websockets.server")
+
+
+class _RedactBearerFilter(logging.Filter):
+    """Defense-in-depth redaction for bearer credentials in log records."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True
+        redacted = _BEARER_RE.sub(r"\1[redacted]", message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = ()
+        return True
 
 
 def setup_logging() -> None:
+    level_name = os.environ.get("LOG_LEVEL", LOG_LEVEL).upper()
+    level = getattr(logging, level_name, logging.INFO)
     logging.basicConfig(
-        level=getattr(logging, LOG_LEVEL, logging.DEBUG),
+        level=level,
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
         datefmt="%H:%M:%S",
     )
+    # Keep upstream client debug records (which include Authorization headers)
+    # out of production logs even when LOG_LEVEL=DEBUG is explicitly requested.
+    for name in _SENSITIVE_LOGGER_NAMES:
+        logging.getLogger(name).setLevel(logging.WARNING)
+    root = logging.getLogger()
+    for handler in root.handlers:
+        if not any(isinstance(item, _RedactBearerFilter) for item in handler.filters):
+            handler.addFilter(_RedactBearerFilter())
 
 
 # ---------------------------------------------------------------------------

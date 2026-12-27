@@ -164,7 +164,8 @@ notification, scheduled risk-only alert, or "send this to Telegram" request.
 
 When Goidanich should work automatically every day:
 
-1. Schedule or run the application's `027_daily-vineyard-briefing.yaml` task.
+1. Schedule or run the daily briefing task in the application repository (its
+   `board/` folder; not bundled with nora).
 2. The task calls `daily-vineyard-briefing`, which runs daily update, creates a
    period plot, evaluates `risk-alert-policy`, and writes a `farmer-notify`
    outbox item only when risk is high enough or has changed enough.

@@ -5,15 +5,209 @@ from __future__ import annotations
 
 import argparse
 import html
+import os
 import re
 import shutil
+import stat
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import markdown
 
 
 REPO_URL = "https://github.com/vbaulin/nora"
+
+SITE_MARKER_NAME = ".nora-tutorial-site"
+SITE_MARKER_TEXT = "nora tutorial site v1\n"
+
+PROTECTED_OUTPUT_NAMES = {
+    ".git",
+    "assets",
+    "config",
+    "deploy",
+    "docs",
+    "examples",
+    "images",
+    "patches",
+    "pico",
+    "README.md",
+    "scripts",
+    "skills",
+    "tasks",
+    "tests",
+}
+
+ALLOWED_TAGS = {
+    "a", "abbr", "b", "blockquote", "br", "caption", "code", "dd", "del",
+    "div", "dl", "dt", "em", "figcaption", "figure", "h1", "h2", "h3", "h4",
+    "h5", "h6", "hr", "i", "img", "ins", "li", "mark", "ol", "p", "picture",
+    "pre", "q", "s", "small", "source", "span", "strong", "sub", "sup",
+    "table", "tbody", "td", "tfoot", "th", "thead", "tr", "u", "ul",
+}
+VOID_TAGS = {"br", "hr", "img", "source"}
+DROP_CONTENT_TAGS = {
+    "applet", "iframe", "math", "noscript", "object", "script", "style",
+    "svg", "template",
+}
+ALLOWED_ATTRIBUTES = {
+    "a": {"href", "title"},
+    "abbr": {"title"},
+    "code": {"class"},
+    "img": {"alt", "height", "sizes", "src", "srcset", "title", "width"},
+    "ol": {"start"},
+    "q": {"cite"},
+    "source": {"media", "sizes", "srcset", "type"},
+    "td": {"align", "colspan", "rowspan"},
+    "th": {"align", "colspan", "rowspan"},
+    "h1": {"id"},
+    "h2": {"id"},
+    "h3": {"id"},
+    "h4": {"id"},
+    "h5": {"id"},
+    "h6": {"id"},
+}
+
+
+def _safe_url(value: str, allow_mailto: bool = True) -> bool:
+    if not isinstance(value, str):
+        return False
+    url = value.strip()
+    if not url:
+        return True
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in url):
+        return False
+    lowered = url.lower()
+    if lowered.startswith(("javascript:", "data:", "vbscript:", "file:")):
+        return False
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    scheme = parsed.scheme.lower()
+    if scheme in {"http", "https"}:
+        return bool(parsed.netloc)
+    if scheme == "mailto":
+        return allow_mailto
+    if scheme:
+        return False
+    if url.startswith("//"):
+        try:
+            return bool(urlsplit("https:" + url).netloc)
+        except ValueError:
+            return False
+    return True
+
+
+def _safe_srcset(value: str) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    for candidate in value.split(","):
+        candidate = candidate.strip()
+        if not candidate:
+            return False
+        url = candidate.split()[0]
+        if not _safe_url(url, allow_mailto=False):
+            return False
+    return True
+
+
+class _SafeHTMLParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self.stack: list[str] = []
+        self.skip_depth = 0
+
+    def _render_attributes(self, tag: str, attrs: list[tuple[str, str | None]]) -> str:
+        allowed = ALLOWED_ATTRIBUTES.get(tag, set())
+        rendered = []
+        seen = set()
+        for raw_name, value in attrs:
+            name = str(raw_name).lower()
+            if name not in allowed or name in seen or value is None:
+                continue
+            if name in {"href", "src"}:
+                if not _safe_url(value, allow_mailto=(name == "href" and tag == "a")):
+                    continue
+            elif name == "srcset":
+                if not _safe_srcset(value):
+                    continue
+            seen.add(name)
+            rendered.append(f' {name}="{html.escape(value, quote=True)}"')
+        return "".join(rendered)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if self.skip_depth:
+            if tag in DROP_CONTENT_TAGS:
+                self.skip_depth += 1
+            return
+        if tag in DROP_CONTENT_TAGS:
+            self.skip_depth = 1
+            return
+        if tag not in ALLOWED_TAGS:
+            return
+        rendered = self._render_attributes(tag, attrs)
+        self.parts.append(f"<{tag}{rendered}>")
+        if tag not in VOID_TAGS:
+            self.stack.append(tag)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if self.skip_depth or tag in DROP_CONTENT_TAGS or tag not in ALLOWED_TAGS:
+            return
+        rendered = self._render_attributes(tag, attrs)
+        if tag in VOID_TAGS:
+            self.parts.append(f"<{tag}{rendered}>")
+        else:
+            self.parts.append(f"<{tag}{rendered}></{tag}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if self.skip_depth:
+            if tag in DROP_CONTENT_TAGS:
+                self.skip_depth -= 1
+            return
+        if tag not in ALLOWED_TAGS or tag in VOID_TAGS:
+            return
+        if tag not in self.stack:
+            return
+        while self.stack:
+            opened = self.stack.pop()
+            self.parts.append(f"</{opened}>")
+            if opened == tag:
+                break
+
+    def handle_data(self, data: str) -> None:
+        if self.skip_depth:
+            return
+        self.parts.append(html.escape(data, quote=False))
+
+    def handle_comment(self, data: str) -> None:
+        return
+
+    def handle_decl(self, decl: str) -> None:
+        return
+
+    def handle_pi(self, data: str) -> None:
+        return
+
+    def unknown_decl(self, data: str) -> None:
+        return
+
+    def result(self) -> str:
+        while self.stack:
+            self.parts.append(f"</{self.stack.pop()}>")
+        return "".join(self.parts)
+
+
+def sanitize_html(markup: str) -> str:
+    parser = _SafeHTMLParser()
+    parser.feed(markup)
+    parser.close()
+    return parser.result()
 
 
 @dataclass(frozen=True)
@@ -77,12 +271,13 @@ def rewrite_links(body: str) -> str:
 
 
 def render_markdown(body: str) -> str:
-    return markdown.markdown(
+    rendered = markdown.markdown(
         rewrite_links(strip_first_heading(body)),
         extensions=["extra", "sane_lists", "toc"],
         extension_configs={"toc": {"permalink": False}},
         output_format="html5",
     )
+    return sanitize_html(rendered)
 
 
 def reading_minutes(body: str) -> int:
@@ -219,7 +414,58 @@ def copy_assets(root: Path, output: Path) -> None:
         shutil.copy2(diagram, readme_assets / diagram.name)
 
 
+def validate_output(root: Path, output: Path) -> Path:
+    root = root.resolve()
+    raw_output = output if output.is_absolute() else root / output
+    if raw_output.is_symlink():
+        raise ValueError(f"refusing to use a symlink as output: {raw_output}")
+    resolved = raw_output.resolve()
+    if resolved == root or resolved in root.parents:
+        raise ValueError(f"refusing to replace the repository or its parent: {raw_output}")
+    source_dir = root / "docs" / "proactive-agent"
+    if resolved == source_dir or resolved in source_dir.parents:
+        raise ValueError(f"refusing to replace the tutorial source: {raw_output}")
+    if root in resolved.parents:
+        first_part = resolved.relative_to(root).parts[0]
+        if first_part in PROTECTED_OUTPUT_NAMES:
+            raise ValueError(f"refusing to replace repository path: {raw_output}")
+    if os.path.lexists(raw_output):
+        if not raw_output.is_dir():
+            raise ValueError(f"output is not a directory: {raw_output}")
+        entries = list(raw_output.iterdir())
+        if entries:
+            marker = raw_output / SITE_MARKER_NAME
+            try:
+                marker_info = os.lstat(marker)
+            except OSError:
+                marker_info = None
+            if (
+                marker_info is None
+                or stat.S_ISLNK(marker_info.st_mode)
+                or not stat.S_ISREG(marker_info.st_mode)
+            ):
+                raise ValueError(
+                    "refusing to delete a non-empty output directory that was not built by "
+                    f"this tutorial builder: {raw_output}"
+                )
+            try:
+                marker_text = marker.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise ValueError(
+                    "refusing to delete a non-empty output directory that was not built by "
+                    f"this tutorial builder: {raw_output}"
+                ) from exc
+            if marker_text != SITE_MARKER_TEXT:
+                raise ValueError(
+                    "refusing to delete a non-empty output directory that was not built by "
+                    f"this tutorial builder: {raw_output}"
+                )
+    return raw_output
+
+
 def build(root: Path, output: Path) -> list[Path]:
+    root = root.resolve()
+    output = validate_output(root, output)
     source_dir = root / "docs" / "proactive-agent"
     pages = sorted(
         (parse_frontmatter(path) for path in source_dir.glob("*.md")),
@@ -241,6 +487,7 @@ def build(root: Path, output: Path) -> list[Path]:
         destination.write_text(render_page(pages, page), encoding="utf-8")
         written.append(destination)
     (output / ".nojekyll").write_text("", encoding="utf-8")
+    (output / SITE_MARKER_NAME).write_text(SITE_MARKER_TEXT, encoding="utf-8")
     return written
 
 

@@ -97,6 +97,10 @@ This is where the board starts acting like an experimenter, not just a camera.
 
 ## Useful Skills
 
+> **Proposed interfaces.** Skill names listed here are application interfaces;
+> only those present under `skills/` ship in this repository. Build and
+> validate the rest before using them in tasks.
+
 - `experiment_protocol_runner`: timed protocol execution.
 - `sample_position_register`: learns fixed positions of cups/samples.
 - `well_plate_reader`: extracts per-well color/brightness.

@@ -4,6 +4,10 @@ Scientific reflexes are small universal skills that make every application smart
 
 ## Core Reflexes
 
+> **Proposed interfaces.** Skill names listed here are application interfaces;
+> only those present under `skills/` ship in this repository. Build and
+> validate the rest before using them in tasks.
+
 - `baseline_learn`: learn normal ranges for image, audio, and metrics.
 - `change_point_detect`: detect when a trend meaningfully shifts.
 - `anomaly_score`: compare current observation to baseline.
